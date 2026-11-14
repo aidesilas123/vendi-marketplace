@@ -13,9 +13,10 @@
 //
 // Impressions live in the same product_views table as opens, distinguished
 // by the `kind` column ('impression' vs 'open' — see product-views-kind.sql).
-// The feed/product counts (product_views(count)) therefore become
-// impressions + opens, which is the new meaning of "views". No query changes
-// were needed for that; the later ranking algorithm can split by kind.
+// "Views" means opens + impressions. The true total is read through the
+// SECURITY DEFINER product_engagement RPC (algorithm.sql) — a direct
+// product_views read only sees the caller's own rows under the
+// product_views_select_own RLS policy, so it can never show the total.
 
 import { useEffect } from 'react';
 import type { RefObject } from 'react';
@@ -64,17 +65,37 @@ async function flush() {
   const ids = [...queued];
   queued.clear();
   try {
-    const { data: { user } } = await supabase.auth.getUser();
-    // Anonymous impressions count too (the user's call, 2026-11-11): a
-    // logged-out viewer is recorded with a NULL viewer_id, exactly as
-    // before the H6 change. Logged-in views dedupe per (product,
-    // viewer, day) in the database; anonymous NULL rows are distinct,
-    // so they are never blocked by that dedupe.
-    const { error } = await supabase.from('product_views').insert(
-      ids.map((product_id) => ({ product_id, viewer_id: user?.id ?? null, kind: 'impression' })),
-    );
-    if (error) throw error;
+    // Local session read (no network round trip like getUser() — the same
+    // pattern as getUserId on the product page). A logged-out viewer is
+    // recorded with a NULL viewer_id, exactly as before the H6 change.
+    // Logged-in views dedupe per (product, viewer, day) in the database;
+    // anonymous NULL rows are distinct, so they are never blocked by it.
+    const { data: { session } } = await supabase.auth.getSession();
+    const viewerId = session?.user?.id ?? null;
+    const rows = ids.map((product_id) => ({ product_id, viewer_id: viewerId, kind: 'impression' }));
+    const { error } = await supabase.from('product_views').insert(rows);
+    if (error) {
+      // One already-viewed-today product (daily dedupe index, if live)
+      // aborts the whole batch statement — retry the ids one by one so
+      // the one conflict cannot poison the rest.
+      if (error.code === '23505') {
+        await Promise.all(
+          ids.map(async (product_id) => {
+            const { error: oneError } = await supabase
+              .from('product_views')
+              .insert({ product_id, viewer_id: viewerId, kind: 'impression' });
+            if (!oneError) {
+              markCounted(product_id);
+              notifyRecorded(product_id);
+            }
+          }),
+        );
+        return;
+      }
+      throw error;
+    }
     ids.forEach(markCounted);
+    ids.forEach(notifyRecorded);
   } catch (e) {
     // A missed batch is dropped, not retried in a loop. It is NOT marked
     // counted, so a later card mount in this session tries again — which is
@@ -113,15 +134,47 @@ export function recordImpression(productId: string) {
   scheduleFlush();
 }
 
+/** Callbacks run when an impression for a product is recorded (insert succeeded). Lets a card bump its displayed count at view time. */
+const recordedListeners = new Map<string, Set<() => void>>();
+
+export function onImpressionRecorded(productId: string, cb: () => void): () => void {
+  let set = recordedListeners.get(productId);
+  if (!set) {
+    set = new Set();
+    recordedListeners.set(productId, set);
+  }
+  set.add(cb);
+  return () => {
+    set.delete(cb);
+    if (set.size === 0) recordedListeners.delete(productId);
+  };
+}
+
+function notifyRecorded(productId: string) {
+  recordedListeners.get(productId)?.forEach((cb) => {
+    try {
+      cb();
+    } catch {
+      // A card's bump must never break the flush.
+    }
+  });
+}
+
 /**
  * Observe an element and record an impression once it stays at least half
  * visible for the dwell time. Disconnects after firing (one impression per
  * card mount) and cleans up on unmount. Pass the card's root element ref.
+ * `onRecorded` runs when the insert succeeds (not when queued).
  */
 export function useImpressionTracking(
   ref: RefObject<HTMLElement | null>,
   productId: string | undefined,
+  onRecorded?: () => void,
 ) {
+  useEffect(() => {
+    if (!onRecorded || !productId) return;
+    return onImpressionRecorded(productId, onRecorded);
+  }, [productId, onRecorded]);
   useEffect(() => {
     const el = ref.current;
     if (!el || !productId || alreadyCounted(productId)) return;

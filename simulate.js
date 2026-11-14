@@ -1,3 +1,4 @@
+// simulate.js
 const crypto = require('crypto');
 
 // ==========================================
@@ -5,7 +6,7 @@ const crypto = require('crypto');
 // ==========================================
 const SECRET_KEY = "72WWAS0K0A63RJTLVF9UC9FRBA2EG6VL"; 
 const WEBHOOK_URL = "https://cmwhefqflopywessgcwh.supabase.co/functions/v1/monnify-webhook";
-const ACCOUNT_NUMBER = "1005216362"; 
+const ACCOUNT_NUMBER = "3394130755"; 
 
 // ==========================================
 // 2. THE FAKE MONNIFY PAYLOAD
@@ -13,7 +14,8 @@ const ACCOUNT_NUMBER = "1005216362";
 const payload = JSON.stringify({
   eventType: "SUCCESSFUL_TRANSACTION",
   eventData: {
-    settlementAmount: 1000, // Simulating a ₦15,000 transfer
+    paymentStatus: "PAID",
+    settlementAmount: 1000, 
     transactionReference: "TEST_TX_" + Date.now(), // Random unique reference
     destinationAccountInformation: {
       accountNumber: ACCOUNT_NUMBER

@@ -90,7 +90,13 @@ const BuyerProductCardBase = ({ product, onUnsave }: BuyerProductCardProps) => {
 
   // Scroll-pass impression: once this card stays half visible for 500ms.
   const cardRef = useRef<HTMLDivElement | null>(null);
-  useImpressionTracking(cardRef, product.id);
+  // The feed never re-fetches views_count while scrolling (frozen feed),
+  // so the card bumps its own displayed count the moment its impression
+  // is recorded — the number rises when the card is viewed. The bump
+  // fires only after the insert succeeds.
+  const [extraViews, setExtraViews] = useState(0);
+  const bumpViews = useCallback(() => setExtraViews((v) => v + 1), []);
+  useImpressionTracking(cardRef, product.id, bumpViews);
 
   const isSaved = savedIds.has(product.id);
 
@@ -148,7 +154,7 @@ const BuyerProductCardBase = ({ product, onUnsave }: BuyerProductCardProps) => {
   const displayPrice = useMemo(() => calcFees(basePrice, settings).total, [basePrice, settings]);
 
   const rating = Number(product.seller?.average_rating);
-  const views = product.views_count || 0;
+  const views = (product.views_count || 0) + extraViews;
 
   return (
     <div

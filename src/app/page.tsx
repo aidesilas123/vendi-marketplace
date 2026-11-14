@@ -39,6 +39,44 @@ const EMPTY: any[] = [];
 // How many Official (admin) listings may sit pinned at the top of the feed.
 // More than this, and the boost crowds out everyone else's listings.
 /**
+ * True view counts for a page of products.
+ *
+ * The feed's `product_views(count)` embed is NOT the true count: the
+ * `product_views_select_own` RLS policy (rls-policies.sql) only lets a
+ * caller see their OWN view rows, so the embed counts 0 for a logged-out
+ * viewer and 0/1 for a logged-in one — the number never rises however
+ * many people viewed. The design (rls-policies.sql header) says counts
+ * come from the SECURITY DEFINER RPCs, never from a client read, so this
+ * asks `product_engagement` (algorithm.sql, SECURITY DEFINER, takes an
+ * array of ids, returns true opens + impressions per product) and falls
+ * back to the embedded count when the RPC is missing. SOLD listings
+ * inside 24h return no RPC row (its status filter) — they keep the
+ * embedded count.
+ */
+async function fetchTrueViewCounts(ids: string[]): Promise<Map<string, number>> {
+  const counts = new Map<string, number>();
+  if (ids.length === 0) return counts;
+  try {
+    const { data, error } = await supabase.rpc('product_engagement', { p_product_ids: ids });
+    if (error) throw error;
+    for (const row of data ?? []) {
+      counts.set(String(row.product_id), (Number(row.opens) || 0) + (Number(row.impressions) || 0));
+    }
+  } catch {
+    // RPC not run yet: callers keep the embedded product_views(count).
+  }
+  return counts;
+}
+
+/** Override views_count with the true RPC counts (fallback: embedded count). */
+async function withTrueViewCounts<T extends { id: string; views_count?: number }>(products: T[]): Promise<T[]> {
+  if (products.length === 0) return products;
+  const counts = await fetchTrueViewCounts(products.map((p) => p.id));
+  if (counts.size === 0) return products;
+  return products.map((p) => ({ ...p, views_count: counts.get(p.id) ?? p.views_count ?? 0 }));
+}
+
+/**
  * Server-side feed fetch. Calls the feed_products RPC (ranking + unseen +
  * per-refresh shuffle + admin/sponsored spread, all in SQL), which returns
  * product ids in final display order for one page; the app then fetches the
@@ -79,11 +117,11 @@ async function fetchRankedFeed(opts: {
       .order('created_at', { ascending: false })
       .range(opts.offset, opts.offset + opts.limit - 1);
     if (error) throw error;
-    return (data ?? []).map((product: any) => ({
+    return withTrueViewCounts((data ?? []).map((product: any) => ({
       ...product,
       views_count: product.product_views?.[0]?.count ?? 0,
       _trending: false,
-    }));
+    })));
   }
   const ids = (rows ?? []).map((r: any) => r.product_id);
   if (ids.length === 0) return [];
@@ -109,7 +147,7 @@ async function fetchRankedFeed(opts: {
   }));
   const order = new Map<string, number>(ids.map((id: string, idx: number) => [id, idx]));
   withViews.sort((a: any, b: any) => (order.get(a.id) ?? 99) - (order.get(b.id) ?? 99));
-  return withViews;
+  return withTrueViewCounts(withViews);
 }
 
 // Campus + university for the signed-in user, cached at module level so a
@@ -250,7 +288,7 @@ async function fetchProducts(
     });
     // Rank order from the RPC, not date order.
     filtered.sort((a: any, b: any) => (rank.get(a.id) ?? 99) - (rank.get(b.id) ?? 99));
-    return filtered;
+    return withTrueViewCounts(filtered);
   }
 
   // Non-search feed: ranked server-side (feed_products RPC). limitCount 0
