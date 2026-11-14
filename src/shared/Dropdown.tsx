@@ -1,3 +1,4 @@
+// src/shared/Dropdown.tsx
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -111,7 +112,10 @@ export const Dropdown = ({
       }
     };
     document.addEventListener('mousedown', handler);
-    document.addEventListener('touchstart', handler);
+    // Passive: this handler never calls preventDefault, it only closes the
+    // menu — a non-passive document touchstart forces the WebView to wait
+    // for JS on every touch while a dropdown is open.
+    document.addEventListener('touchstart', handler, { passive: true });
     return () => {
       document.removeEventListener('mousedown', handler);
       document.removeEventListener('touchstart', handler);

@@ -11,6 +11,11 @@ import androidx.core.view.WindowInsetsCompat;
 public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        // TEMPORARY diagnostic only (remove before launch): lets Chrome
+        // DevTools (chrome://inspect) attach to this WebView over USB so
+        // scroll/fling performance can be recorded. Release builds do not
+        // enable this by themselves.
+        WebView.setWebContentsDebuggingEnabled(true);
         // Edge-to-edge from the very first frame: the window extends under the
         // system bars immediately, so there is never an opaque-bar "shadow" that
         // vanishes a second later and resizes the page (the launch jerk).

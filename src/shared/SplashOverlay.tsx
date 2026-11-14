@@ -80,7 +80,7 @@ export function SplashOverlay() {
     <div
       aria-hidden
       className={`fixed inset-0 z-[100] flex flex-col items-center justify-center bg-black transition-opacity duration-500 will-change-opacity ${
-        fading ? "opacity-0" : "opacity-100"
+        fading ? "opacity-0 pointer-events-none" : "opacity-100"
       }`}
     >
       <img
