@@ -8,6 +8,7 @@ import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import { isBackNavigation } from '@/shared/hooks/useScrollRestore';
 import { StackContext, findPageScroller } from './StackOverlay';
+import { PausedSWR } from './PausedSWR';
 import type { StackMode } from './StackOverlay';
 import { Header } from './Header';
 import { Sidebar } from './Sidebar';
@@ -624,9 +625,16 @@ export const AppShell = ({ children }: AppShellProps) => {
                       pointerEvents: isCurrent ? 'auto' : 'none',
                     }}
                   >
-                    {React.isValidElement(e.element)
-                      ? React.cloneElement(e.element as React.ReactElement<{ pagePath?: string }>, { pagePath: e.pathname })
-                      : e.element}
+                    {/* PausedSWR: a kept (display:none) page must not
+                        revalidate — its SWR hooks would refetch on every
+                        reconnect and on every realtime-triggered mutate,
+                        burning main-thread time mid-fling on the visible
+                        page (see PausedSWR.tsx / 2026-11-15 trace). */}
+                    <PausedSWR active={isCurrent}>
+                      {React.isValidElement(e.element)
+                        ? React.cloneElement(e.element as React.ReactElement<{ pagePath?: string }>, { pagePath: e.pathname })
+                        : e.element}
+                    </PausedSWR>
                   </div>
                 );
               })}

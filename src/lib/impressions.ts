@@ -68,8 +68,9 @@ async function flush() {
     // Local session read (no network round trip like getUser() — the same
     // pattern as getUserId on the product page). A logged-out viewer is
     // recorded with a NULL viewer_id, exactly as before the H6 change.
-    // Logged-in views dedupe per (product, viewer, day) in the database;
-    // anonymous NULL rows are distinct, so they are never blocked by it.
+    // The per-day dedupe index is gone (removed 2026-11-15, his call), so
+    // a logged-in re-view the same day inserts a fresh row; anonymous NULL
+    // rows were always distinct and never blocked.
     const { data: { session } } = await supabase.auth.getSession();
     const viewerId = session?.user?.id ?? null;
     const rows = ids.map((product_id) => ({ product_id, viewer_id: viewerId, kind: 'impression' }));
@@ -84,7 +85,10 @@ async function flush() {
             const { error: oneError } = await supabase
               .from('product_views')
               .insert({ product_id, viewer_id: viewerId, kind: 'impression' });
-            if (!oneError) {
+            // A 23505 here means this product was already recorded today
+            // (dedupe index still live somewhere) — count it as done so
+            // it is never queued again, instead of 409ing on every mount.
+            if (!oneError || oneError.code === '23505') {
               markCounted(product_id);
               notifyRecorded(product_id);
             }

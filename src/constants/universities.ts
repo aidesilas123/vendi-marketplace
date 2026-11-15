@@ -5,7 +5,7 @@
 // src/shared/hooks/useInstitutions.ts). This list stands in while the DB
 // fetch is loading or fails on a slow/offline network, so signup and
 // badges never block on the network. New institutions are added in the
-// DB (admin dashboard / SQL editor), NOT here — keep these 5 entries in
+// DB (admin dashboard / SQL editor), NOT here — keep these 6 entries in
 // sync with the institutions seed only as the fallback snapshot.
 
 export interface University {
@@ -28,6 +28,15 @@ export const NIGERIAN_UNIVERSITIES: University[] = [
       'Samaru Campus (Main)', 
       'Kongo Campus', 
       'Shika Campus'
+    ]
+  },
+  {
+    id: 'bsu',
+    name: 'Benue State University',
+    shortName: 'BSU',
+    isActive: true,
+    campuses: [
+      'Makurdi Campus (Main)'
     ]
   },
   {
