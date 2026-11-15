@@ -61,33 +61,63 @@ type ChatPreview = {
 // to the local cache before returning, so the next open is instant. Called
 // by the cache-first wrapper below.
 async function fetchInboxFresh(userId: string): Promise<ChatPreview[]> {
-  // Bounded query: fetch latest 200 messages for this user
-  const { data: msgs, error } = await supabase
-    .from('messages')
-    .select(
-      `*,
-       sender:sender_id(id, full_name, avatar_url, is_verified),
-       receiver:receiver_id(id, full_name, avatar_url, is_verified)`
-    )
-    .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
-    .order('created_at', { ascending: false })
-    .limit(200);
+  // Batch 1 — four independent reads in parallel. The old code awaited
+  // six round trips one after another before first paint (messages,
+  // transactions, products, user transactions, admin threads, unread
+  // counts); on a slow hotspot that was seconds of spinner for a list
+  // the cache would have shown instantly. Only the messages read is
+  // load-bearing: if it fails the inbox errors (Retry button), exactly
+  // as before. The other three fail soft to empty lists, exactly as
+  // their try/catch blocks did.
+  const [msgsRes, userTxsRes, myThreadsRes, unreadRes] = await Promise.all([
+    supabase
+      .from('messages')
+      .select(
+        `*,
+         sender:sender_id(id, full_name, avatar_url, is_verified),
+         receiver:receiver_id(id, full_name, avatar_url, is_verified)`
+      )
+      .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
+      .order('created_at', { ascending: false })
+      .limit(200),
+    supabase
+      .from('transactions')
+      .select('reference')
+      .or(`user_id.eq.${userId},seller_id.eq.${userId}`)
+      .order('created_at', { ascending: false })
+      .limit(50)
+      .then((r) => r, () => ({ data: null })),
+    supabase
+      .from('admin_threads')
+      .select('id')
+      .or(`admin_id.eq.${userId},user_id.eq.${userId}`)
+      .order('created_at', { ascending: false })
+      .limit(50)
+      .then((r) => r, () => ({ data: null })),
+    supabase
+      .from('messages')
+      .select('transaction_ref, admin_thread_id')
+      .eq('receiver_id', userId)
+      .neq('status', 'read')
+      .then((r) => r, () => ({ data: null })),
+  ]);
 
+  const { data: msgs, error } = msgsRes as any;
   if (error) throw error;
 
   // Mark incoming messages as delivered when loaded by receiver.
   // The update is scoped to receiver_id == me: a broadcast alone never
   // marks anything delivered, only rows the database says are mine.
   const undelivered = (msgs ?? []).filter(
-    (m) => m.receiver_id === userId && m.status === 'sent'
+    (m: any) => m.receiver_id === userId && m.status === 'sent'
   );
   if (undelivered.length > 0) {
-    const ids = undelivered.map((m) => m.id);
+    const ids = undelivered.map((m: any) => m.id);
     supabase.from('messages').update({ status: 'delivered' }).in('id', ids).eq('receiver_id', userId).then(() => {
       // Room ref: the thread id for admin-thread messages, the
       // transaction reference for deal messages — the room listens on
       // `chat_<ref>` in both modes.
-      const refs = Array.from(new Set(undelivered.map((m) => m.admin_thread_id ?? m.transaction_ref)));
+      const refs = Array.from(new Set(undelivered.map((m: any) => m.admin_thread_id ?? m.transaction_ref)));
       refs.forEach((ref) => {
         supabase.channel(`chat_${ref}`).send({
           type: 'broadcast',
@@ -98,43 +128,9 @@ async function fetchInboxFresh(userId: string): Promise<ChatPreview[]> {
     });
   }
 
-  // Fetch product for each transaction reference so we show the purchased/inquired item
+  // Refs for the product lookup (batch 2): every transaction reference
+  // in the latest messages.
   const allRefs = Array.from(new Set((msgs ?? []).map((m: any) => m.transaction_ref).filter(Boolean)));
-  const productByRef = new Map<string, { id: string; title: string; image: string }>();
-
-  if (allRefs.length > 0) {
-    try {
-      const { data: txs } = await supabase
-        .from('transactions')
-        .select('reference, product_id')
-        .in('reference', allRefs);
-
-      const productIds = Array.from(new Set((txs ?? []).map((t: any) => t.product_id).filter(Boolean)));
-      if (productIds.length > 0) {
-        const { data: prods } = await supabase
-          .from('products')
-          .select('id, title, images')
-          .in('id', productIds);
-
-        const prodMap = new Map<string, any>();
-        (prods ?? []).forEach((p: any) => prodMap.set(p.id, p));
-
-        (txs ?? []).forEach((t: any) => {
-          const p = prodMap.get(t.product_id);
-          if (p) {
-            const imgs = parseImages(p.images);
-            productByRef.set(t.reference, {
-              id: p.id,
-              title: p.title || 'Product',
-              image: imgs[0] || '',
-            });
-          }
-        });
-      }
-    } catch (e) {
-      console.warn('[messages] failed to fetch products for inbox items:', e);
-    }
-  }
 
   const chatMap = new Map<string, ChatPreview>();
   const unreadByRef = new Map<string, number>();
@@ -153,112 +149,125 @@ async function fetchInboxFresh(userId: string): Promise<ChatPreview[]> {
         partner: msg.sender_id === userId ? msg.receiver : msg.sender,
         latestMessage: msg,
         unreadCount: 0,
-        product: productByRef.get(roomRef),
+        // Product is patched in after batch 2 (the lookup runs in
+        // parallel with the follow-ups below, not before them).
+        product: undefined,
       });
     }
   }
 
   // Preserve all conversations: check if user has other transactions not in the latest 200 msgs
-  try {
-    const { data: userTxs } = await supabase
-      .from('transactions')
-      .select('reference')
-      .or(`user_id.eq.${userId},seller_id.eq.${userId}`)
-      .order('created_at', { ascending: false })
-      .limit(50);
-
-    const missingRefs = (userTxs ?? [])
-      .map((t: any) => t.reference)
-      .filter((ref: string) => ref && !chatMap.has(ref));
-
-    if (missingRefs.length > 0) {
-      const { data: olderMsgs } = await supabase
-        .from('messages')
-        .select(
-          `*,
-           sender:sender_id(id, full_name, avatar_url, is_verified),
-           receiver:receiver_id(id, full_name, avatar_url, is_verified)`
-        )
-        .in('transaction_ref', missingRefs)
-        .order('created_at', { ascending: false });
-
-      for (const msg of olderMsgs ?? []) {
-        const roomRef = msg.admin_thread_id ?? msg.transaction_ref;
-        if (!chatMap.has(roomRef)) {
-          chatMap.set(roomRef, {
-            transaction_ref: roomRef,
-            admin_thread_id: msg.admin_thread_id ?? null,
-            partner: msg.sender_id === userId ? msg.receiver : msg.sender,
-            latestMessage: msg,
-            unreadCount: 0,
-            product: productByRef.get(roomRef),
-          });
-        }
-      }
-    }
-  } catch {}
+  const missingRefs = ((userTxsRes as any).data ?? [])
+    .map((t: any) => t.reference)
+    .filter((ref: string) => ref && !chatMap.has(ref));
 
   // Preserve admin-thread conversations the same way: a thread whose
   // messages are all older than the latest 200 would otherwise vanish
   // from the list. Threads are not transactions, so they need their own
   // lookup (threads the viewer is a party to, then their messages).
-  try {
-    const { data: myThreads } = await supabase
-      .from('admin_threads')
-      .select('id')
-      .or(`admin_id.eq.${userId},user_id.eq.${userId}`)
-      .order('created_at', { ascending: false })
-      .limit(50);
+  const threadIds = ((myThreadsRes as any).data ?? [])
+    .map((t: any) => t.id)
+    .filter((id: string) => id && !chatMap.has(id));
 
-    const threadIds = (myThreads ?? [])
-      .map((t: any) => t.id)
-      .filter((id: string) => id && !chatMap.has(id));
+  // Batch 2 — the three follow-ups in parallel (was: three more
+  // sequential trips). Products come back embedded
+  // (product:product_id — the same join the disputes/saved pages use),
+  // so the old transactions-then-products two-step is one trip.
+  const [txsRes, olderMsgsRes, threadMsgsRes]: any[] = await Promise.all([
+    allRefs.length > 0
+      ? supabase
+          .from('transactions')
+          .select('reference, product:product_id(id, title, images)')
+          .in('reference', allRefs)
+          .then((r) => r, (e) => {
+            console.warn('[messages] failed to fetch products for inbox items:', e);
+            return { data: null };
+          })
+      : Promise.resolve({ data: null }),
+    missingRefs.length > 0
+      ? supabase
+          .from('messages')
+          .select(
+            `*,
+             sender:sender_id(id, full_name, avatar_url, is_verified),
+             receiver:receiver_id(id, full_name, avatar_url, is_verified)`
+          )
+          .in('transaction_ref', missingRefs)
+          .order('created_at', { ascending: false })
+          .then((r) => r, () => ({ data: null }))
+      : Promise.resolve({ data: null }),
+    threadIds.length > 0
+      ? supabase
+          .from('messages')
+          .select(
+            `*,
+             sender:sender_id(id, full_name, avatar_url, is_verified),
+             receiver:receiver_id(id, full_name, avatar_url, is_verified)`
+          )
+          .in('admin_thread_id', threadIds)
+          .order('created_at', { ascending: false })
+          .then((r) => r, () => ({ data: null }))
+      : Promise.resolve({ data: null }),
+  ]);
 
-    if (threadIds.length > 0) {
-      const { data: threadMsgs } = await supabase
-        .from('messages')
-        .select(
-          `*,
-           sender:sender_id(id, full_name, avatar_url, is_verified),
-           receiver:receiver_id(id, full_name, avatar_url, is_verified)`
-        )
-        .in('admin_thread_id', threadIds)
-        .order('created_at', { ascending: false });
-
-      for (const msg of threadMsgs ?? []) {
-        const roomRef = msg.admin_thread_id ?? msg.transaction_ref;
-        if (!chatMap.has(roomRef)) {
-          chatMap.set(roomRef, {
-            transaction_ref: roomRef,
-            admin_thread_id: msg.admin_thread_id ?? null,
-            partner: msg.sender_id === userId ? msg.receiver : msg.sender,
-            latestMessage: msg,
-            unreadCount: 0,
-            product: undefined,
-          });
-        }
-      }
-    }
-  } catch {}
-
-  // Fetch full accurate unread counts
-  try {
-    const { data: unreadRows } = await supabase
-      .from('messages')
-      .select('transaction_ref, admin_thread_id')
-      .eq('receiver_id', userId)
-      .neq('status', 'read');
-
-    if (unreadRows) {
-      unreadByRef.clear();
-      unreadRows.forEach((r: any) => {
-        // Thread messages have no transaction_ref — count them under
-        // the thread id, like the grouping above.
-        const roomRef = r.admin_thread_id ?? r.transaction_ref;
-        unreadByRef.set(roomRef, (unreadByRef.get(roomRef) ?? 0) + 1);
+  // Products from batch 2, then patch them onto the rows built above
+  // (they were built before batch 2 ran, so their product was empty).
+  const productByRef = new Map<string, { id: string; title: string; image: string }>();
+  for (const t of (txsRes.data ?? []) as any[]) {
+    const p = t.product;
+    if (p) {
+      const imgs = parseImages(p.images);
+      productByRef.set(t.reference, {
+        id: p.id,
+        title: p.title || 'Product',
+        image: imgs[0] || '',
       });
     }
-  } catch {}
+  }
+  for (const chat of chatMap.values()) {
+    if (!chat.product) chat.product = productByRef.get(chat.transaction_ref);
+  }
+
+  for (const msg of (olderMsgsRes.data ?? []) as any[]) {
+    const roomRef = msg.admin_thread_id ?? msg.transaction_ref;
+    if (!chatMap.has(roomRef)) {
+      chatMap.set(roomRef, {
+        transaction_ref: roomRef,
+        admin_thread_id: msg.admin_thread_id ?? null,
+        partner: msg.sender_id === userId ? msg.receiver : msg.sender,
+        latestMessage: msg,
+        unreadCount: 0,
+        product: productByRef.get(roomRef),
+      });
+    }
+  }
+
+  for (const msg of (threadMsgsRes.data ?? []) as any[]) {
+    const roomRef = msg.admin_thread_id ?? msg.transaction_ref;
+    if (!chatMap.has(roomRef)) {
+      chatMap.set(roomRef, {
+        transaction_ref: roomRef,
+        admin_thread_id: msg.admin_thread_id ?? null,
+        partner: msg.sender_id === userId ? msg.receiver : msg.sender,
+        latestMessage: msg,
+        unreadCount: 0,
+        product: undefined,
+      });
+    }
+  }
+
+  // Fetch full accurate unread counts, from batch 1 (replaces the
+  // counts derived from the latest-200 loop above, as before).
+  const unreadRows = (unreadRes as any).data;
+  if (unreadRows) {
+    unreadByRef.clear();
+    unreadRows.forEach((r: any) => {
+      // Thread messages have no transaction_ref — count them under
+      // the thread id, like the grouping above.
+      const roomRef = r.admin_thread_id ?? r.transaction_ref;
+      unreadByRef.set(roomRef, (unreadByRef.get(roomRef) ?? 0) + 1);
+    });
+  }
 
   for (const chat of chatMap.values()) {
     chat.unreadCount = unreadByRef.get(chat.transaction_ref) ?? 0;

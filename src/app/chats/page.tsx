@@ -705,6 +705,22 @@ function DealRoomChat() {
     dedupingInterval: 60000,
   });
 
+  // Party check passed after mount: the open-loader layout effect below
+  // calls mutate() on txRef change, but on the first room it runs while
+  // partyOk is still false (key null — a no-op), and revalidateOnMount
+  // is false, so nothing else starts the history load. The channel
+  // SUBSCRIBED callback used to be the only starter, which waits out
+  // the whole websocket handshake on a slow network. Kick the load here,
+  // the moment the gate opens; SUBSCRIBED stays as a background
+  // gap-fill. Guarded to rooms with nothing to show, like the layout
+  // effect — a revisit with cached messages stays instant.
+  useEffect(() => {
+    if (partyOk && txRef && (!serverMessages || serverMessages.length === 0)) {
+      void mutate();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [partyOk, txRef, serverMessages]);
+
   // Partner header (name/avatar above the chat) loads through SWR, not
   // the init effect: on a recent revisit the cached profile renders
   // instantly instead of resetting to "Loading..." on every mount and

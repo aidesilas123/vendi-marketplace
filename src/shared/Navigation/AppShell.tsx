@@ -626,10 +626,14 @@ export const AppShell = ({ children }: AppShellProps) => {
                     }}
                   >
                     {/* PausedSWR: a kept (display:none) page must not
-                        revalidate — its SWR hooks would refetch on every
-                        reconnect and on every realtime-triggered mutate,
-                        burning main-thread time mid-fling on the visible
-                        page (see PausedSWR.tsx / 2026-11-15 trace). */}
+                        revalidate on focus/reconnect — its SWR hooks would
+                        refetch on every reconnect and burn main-thread time
+                        mid-fling on the visible page (see PausedSWR.tsx /
+                        2026-11-15 trace). Only focus/reconnect revalidation
+                        is suppressed, never the first fetch: the first
+                        version used isPaused and stranded pages that mounted
+                        while hidden, because SWR never retries a fetch whose
+                        key didn't change. */}
                     <PausedSWR active={isCurrent}>
                       {React.isValidElement(e.element)
                         ? React.cloneElement(e.element as React.ReactElement<{ pagePath?: string }>, { pagePath: e.pathname })

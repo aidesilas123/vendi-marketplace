@@ -1,3 +1,4 @@
+// supabase/functions/send-push/index.ts
 // Supabase Edge Function: send-push
 // Deploy: Dashboard -> Edge Functions -> New Function -> name `send-push` -> paste -> Deploy.
 // Secret needed: FIREBASE_SERVICE_ACCOUNT = full contents of the Firebase service-account JSON.
@@ -19,6 +20,20 @@
 
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+
+// CORS: the browser (localhost dev AND the Capacitor app on
+// https://localhost) preflights every invoke — supabase-js sends
+// Authorization + JSON content-type, so a plain POST never arrives
+// without an OPTIONS first. Without these headers the preflight fails
+// and notify.ts can never deliver a push (it retries 3x and fails 3x).
+// Same corsHeaders + OPTIONS pattern as the other functions
+// (release-escrow, process-escrow, ...). Server-to-server callers
+// (monnify-webhook) never preflight, so they were unaffected — which
+// is why this only showed up as missing client-triggered pushes.
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+};
 
 const TITLE_MAX = 100;
 const BODY_MAX = 300;
@@ -74,10 +89,11 @@ class AuthzError extends Error {
 }
 
 serve(async (req) => {
-  if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
+  if (req.method !== 'POST') return new Response('Method not allowed', { status: 405, headers: corsHeaders });
   try {
     const { user_id, type, title, body, route, data } = await req.json();
-    if (!user_id || !title) return Response.json({ error: 'user_id and title required' }, { status: 400 });
+    if (!user_id || !title) return Response.json({ error: 'user_id and title required' }, { status: 400, headers: corsHeaders });
 
     const sa = JSON.parse(Deno.env.get('FIREBASE_SERVICE_ACCOUNT') || 'null');
     if (!sa?.project_id) throw new Error('FIREBASE_SERVICE_ACCOUNT secret missing');
@@ -92,9 +108,9 @@ serve(async (req) => {
     const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
     const isInternal = token !== '' && serviceRoleKey !== '' && token === serviceRoleKey;
     if (!isInternal) {
-      if (!token) return Response.json({ error: 'Missing Authorization header' }, { status: 401 });
+      if (!token) return Response.json({ error: 'Missing Authorization header' }, { status: 401, headers: corsHeaders });
       const { data: { user }, error: authError } = await supabase.auth.getUser(token);
-      if (authError || !user) return Response.json({ error: 'Unauthorized access' }, { status: 401 });
+      if (authError || !user) return Response.json({ error: 'Unauthorized access' }, { status: 401, headers: corsHeaders });
       const callerId = user.id;
       const recipientId = String(user_id);
       const dataObj = (data ?? {}) as Record<string, unknown>;
@@ -239,11 +255,11 @@ serve(async (req) => {
       data: stringData,
     });
 
-    if (!pushAllowed) return Response.json({ sent: 0, reason: 'disabled by preferences', stored: true });
+    if (!pushAllowed) return Response.json({ sent: 0, reason: 'disabled by preferences', stored: true }, { headers: corsHeaders });
 
     // 2. Push via FCM.
     const { data: tokens } = await supabase.from('user_push_tokens').select('token').eq('user_id', user_id);
-    if (!tokens?.length) return Response.json({ sent: 0, reason: 'no tokens', stored: true });
+    if (!tokens?.length) return Response.json({ sent: 0, reason: 'no tokens', stored: true }, { headers: corsHeaders });
 
     const accessToken = await getAccessToken(sa);
     let sent = 0;
@@ -264,11 +280,11 @@ serve(async (req) => {
       }
     }
     if (dead.length) await supabase.from('user_push_tokens').delete().in('token', dead);
-    return Response.json({ sent, cleaned: dead.length, stored: true });
+    return Response.json({ sent, cleaned: dead.length, stored: true }, { headers: corsHeaders });
   } catch (e: any) {
     if (e instanceof AuthzError) {
-      return Response.json({ error: e.message }, { status: e.status });
+      return Response.json({ error: e.message }, { status: e.status, headers: corsHeaders });
     }
-    return Response.json({ error: String(e) }, { status: 500 });
+    return Response.json({ error: String(e) }, { status: 500, headers: corsHeaders });
   }
 });
