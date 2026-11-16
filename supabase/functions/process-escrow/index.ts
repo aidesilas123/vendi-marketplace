@@ -173,9 +173,12 @@ Deno.serve(async (req) => {
     let buyerFee = 0;
     let sellerFee = 0;
     let platformRevenue = 0;
+    // Hoisted so the snapshot below can record the rate itself, not
+    // just the amounts it produced (audit: which % applied to this deal).
+    let platformFeePercent = 0;
 
     if (!settings.is_launch_promo_active) {
-        const platformFeePercent = Number(settings.platform_fee_percentage) || 0;
+        platformFeePercent = Number(settings.platform_fee_percentage) || 0;
 
         // Full percentage applied to BOTH sides separately, exactly as discussed
         buyerFee = Math.floor(itemPrice * (platformFeePercent / 100));
@@ -230,6 +233,7 @@ Deno.serve(async (req) => {
           buyer_fee_paid: buyerFee,
           seller_fee_owed: sellerFee,
           platform_revenue: platformRevenue,
+          platform_fee_percentage: platformFeePercent,
           is_promo: settings.is_launch_promo_active,
           was_negotiated: offerPrice !== null,
           // L9: wallet-funded escrows are already settled — the buyer

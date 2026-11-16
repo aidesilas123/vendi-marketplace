@@ -354,7 +354,10 @@ Deno.serve(async (req) => {
       return await refundBuyer(supabase, row, meta, gatewayTotal, 'item_sold');
     }
 
-    const orderRef = `ESC-${Date.now().toString().substring(5)}`;
+    // L10 (same as process-escrow): random ref, not Date-based — two
+    // reconciles in the same millisecond used to build the same ref and
+    // collide on the unique transactions.reference index.
+    const orderRef = `ESC-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`;
     const { error: escrowError } = await supabase.from('transactions').insert({
       wallet_id: row.wallet_id,
       user_id: row.user_id,
@@ -370,6 +373,7 @@ Deno.serve(async (req) => {
         buyer_fee_paid: meta.buyer_fee_paid,
         seller_fee_owed: meta.seller_fee_owed,
         platform_revenue: meta.platform_revenue,
+        platform_fee_percentage: meta.platform_fee_percentage,
         is_promo: meta.is_promo,
         was_negotiated: meta.was_negotiated,
         provider: 'monnify',

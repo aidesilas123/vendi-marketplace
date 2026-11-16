@@ -5,9 +5,12 @@
 //
 // POST { scope: 'global' | 'institution', university_id?, fee } with
 // the admin's JWT. Requires users.is_admin = true for the caller.
-//   scope 'global' — updates platform_settings (id = 1). This is the
-//     fee the Overview shows when "All institutions" is picked, and
-//     the fallback the app uses when an institution has no row.
+//   scope 'global' — the master switch: updates platform_settings
+//     (id = 1) AND every institution_settings row to the same fee, so
+//     "All institutions" means all of them. The cascade runs once,
+//     now — an institution set differently afterwards keeps its own
+//     fee until the next master change. Only platform_fee_percentage
+//     changes; the rows' other flags are untouched.
 //   scope 'institution' — updates that institution's
 //     institution_settings row (university_id is the lowercase
 //     institutions.id). If the row does not exist yet it is created
@@ -69,6 +72,10 @@ Deno.serve(async (req) => {
     }
 
     if (scope === 'global') {
+      // The master switch: the global row AND every institution row
+      // move together. If the cascade below fails after the global
+      // row was saved, the error says so plainly — re-running the
+      // same change finishes it (the write is idempotent).
       const { data: updated, error: updateError } = await supabase
         .from('platform_settings')
         .update({ platform_fee_percentage: fee })
@@ -76,7 +83,23 @@ Deno.serve(async (req) => {
         .select('id');
       if (updateError) throw new Error(`Failed to update the global fee: ${updateError.message}`);
       if (!updated || updated.length === 0) throw new Error('No global settings row (id = 1) found');
-      return json({ ok: true, scope, fee, message: `Global platform fee set to ${fee}%.` });
+
+      const { data: instRows, error: instListError } = await supabase
+        .from('institution_settings')
+        .select('university_id');
+      if (instListError) throw new Error(`Global fee saved, but the institution rows could not be read: ${instListError.message}`);
+      const ids = (instRows ?? []).map((r) => r.university_id).filter(Boolean);
+      let cascaded = 0;
+      if (ids.length > 0) {
+        const { data: cascadedRows, error: cascadeError } = await supabase
+          .from('institution_settings')
+          .update({ platform_fee_percentage: fee })
+          .in('university_id', ids)
+          .select('university_id');
+        if (cascadeError) throw new Error(`Global fee saved, but the cascade to institutions failed: ${cascadeError.message}`);
+        cascaded = cascadedRows?.length ?? 0;
+      }
+      return json({ ok: true, scope, fee, institutions_updated: cascaded, message: `Global platform fee set to ${fee}% — all ${cascaded} institution${cascaded === 1 ? '' : 's'} updated.` });
     }
 
     // Institution scope: the institution must exist, and its settings
