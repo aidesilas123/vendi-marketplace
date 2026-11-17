@@ -144,7 +144,7 @@ Deno.serve(async (req) => {
     //    'pending', so two taps (or two devices) can never both get a refund.
     const { data: claimed, error: claimError } = await supabase
       .from('transactions')
-      .update({ status: 'cancelled' })
+      .update({ status: 'cancelled', updated_at: new Date().toISOString() })
       .eq('id', transaction.id)
       .eq('status', 'pending')
       .select('id');
@@ -157,7 +157,7 @@ Deno.serve(async (req) => {
     }
 
     const revertClaim = async () => {
-      const { error } = await supabase.from('transactions').update({ status: 'pending' }).eq('id', transaction.id);
+      const { error } = await supabase.from('transactions').update({ status: 'pending', updated_at: new Date().toISOString() }).eq('id', transaction.id);
       if (error) console.error('[cancel-escrow] could not revert claim:', error.message);
     };
 

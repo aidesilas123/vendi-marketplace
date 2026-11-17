@@ -159,6 +159,9 @@ Deno.serve(async (req) => {
         amount: -VERIFICATION_FEE,
         title: 'Verification fee',
         reference,
+        // The whole fee is platform revenue — the dashboard reads this
+        // snapshot instead of estimating a % of the amount.
+        metadata: { platform_revenue: VERIFICATION_FEE },
       });
       if (txError) throw new Error('Could not record the fee payment');
 

@@ -37,7 +37,7 @@ const DELIVERY_AREAS = [
 const QUANTITY_OPTIONS = [...Array.from({ length: 10 }, (_, i) => String(i + 1)), 'Bulk'];
 
 const TOTAL_STEPS = 5;
-const ACTIVE_WINDOW_DAYS = 7;   // a listing is "Active" for its first 7 days
+const ACTIVE_WINDOW_DAYS = 30;   // a listing is "Active" for its first 30 days
 const SLIDE_MS = 180;           // swipe slide animation length
 const SWIPE_THRESHOLD = 60;     // px the finger must travel to change tab
 const TAB_STORAGE_KEY = 'seller_active_tab'; // remembers the tab when you come back from a details page
@@ -128,9 +128,9 @@ async function fetchSellerListings(userId: string, tab: string, limit: number) {
   let query = supabase.from('products').select(LISTING_COLUMNS).eq('seller_id', userId);
 
   if (tab === 'Active') {
-    // Live listings posted within the last 7 days
+    // ACTIVE only, posted within the last 30 days.
     const cutoff = new Date(Date.now() - ACTIVE_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
-    query = query.in('status', ['ACTIVE', 'APPROVED']).gte('created_at', cutoff);
+    query = query.eq('status', 'ACTIVE').gte('created_at', cutoff);
   } else if (tab === 'Approved') {
     // Everything the seller has posted that got approved, of any age
     query = query.in('status', ['ACTIVE', 'APPROVED', 'SOLD']);

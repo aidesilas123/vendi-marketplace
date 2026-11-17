@@ -1,3 +1,4 @@
+// src/app/dispute/DisputeStatus.tsx
 "use client";
 // src/app/dispute/DisputeStatus.tsx
 
@@ -30,18 +31,28 @@ interface DisputeStatusProps {
     buyer_id?: string | null;
   } | null;
   canCancel?: boolean;
+  /** The viewer is the seller of this order (sees the return-confirm button). */
+  isSeller?: boolean;
+  /** The viewer's admin thread id, when one exists (for "Message the admin"). */
+  adminThreadId?: string | null;
   onBack: () => void;
+  /** Called after the dispute changes (cancel / return confirmed) so the page re-fetches. */
+  onDisputeChanged?: () => void;
 }
 
 type StepState = 'done' | 'current' | 'next';
 
-// Timeline states derived from the dispute status:
-// open → raised done, review current, decision next
-// under_review → raised + review done, decision current
-// resolved → all done
-function stepsFor(status: string): { title: string; note: string; state: StepState }[] {
+// Timeline states derived from the dispute status + the transaction status
+// (a resolved dispute was either a release — transaction 'successful',
+// buyer keeps the item — or a refund — transaction 'cancelled', item
+// returned). 'awaiting_return' adds a fourth step: the admin decided
+// refund, and the seller must collect the item and confirm it is back
+// before the refund moves.
+function stepsFor(status: string, txStatus: string): { title: string; note: string; state: StepState }[] {
   const s = status.toLowerCase();
-  return [
+  const t = txStatus.toLowerCase();
+  const refundPath = s === 'awaiting_return' || (s === 'resolved' && t === 'cancelled');
+  const steps: { title: string; note: string; state: StepState }[] = [
     { title: 'Dispute raised', note: 'The report has been received.', state: 'done' },
     {
       title: 'Admin review',
@@ -51,12 +62,20 @@ function stepsFor(status: string): { title: string; note: string; state: StepSta
     {
       title: 'Final decision',
       note: 'An admin decides where the funds go.',
-      state: s === 'resolved' ? 'done' : s === 'under_review' ? 'current' : 'next',
+      state: s === 'resolved' ? 'done' : s === 'under_review' ? 'current' : s === 'awaiting_return' ? 'done' : 'next',
     },
   ];
+  if (refundPath) {
+    steps.push({
+      title: 'Item returned & refunded',
+      note: 'The seller confirms the item is back, then the buyer is refunded in full.',
+      state: s === 'resolved' ? 'done' : 'current',
+    });
+  }
+  return steps;
 }
 
-export const DisputeStatus: React.FC<DisputeStatusProps> = ({ transaction, product, dispute, canCancel, onBack }) => {
+export const DisputeStatus: React.FC<DisputeStatusProps> = ({ transaction, product, dispute, canCancel, isSeller, adminThreadId, onBack, onDisputeChanged }) => {
   const bounceRef = useRef<HTMLDivElement>(null);
   const router = useRouter();
 
@@ -64,6 +83,8 @@ export const DisputeStatus: React.FC<DisputeStatusProps> = ({ transaction, produ
   const [viewerIndex, setViewerIndex] = useState(0);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [returnOpen, setReturnOpen] = useState(false);
+  const [confirmingReturn, setConfirmingReturn] = useState(false);
 
   // Evidence images are stored as a JSON string array
   const evidenceImages = useMemo<string[]>(() => {
@@ -80,11 +101,39 @@ export const DisputeStatus: React.FC<DisputeStatusProps> = ({ transaction, produ
   const amount = Math.abs(transaction.amount);
 
   const disputeState = (dispute?.status || 'open').toLowerCase();
-  const STEPS = stepsFor(disputeState);
+  const STEPS = stepsFor(disputeState, transaction.status ?? '');
   const isResolved = disputeState === 'resolved';
   const isReviewing = disputeState === 'under_review';
+  // 'awaiting_return' = the admin decided the buyer should be refunded;
+  // the money stays held until the seller collects the item and confirms.
+  const isAwaitingReturn = disputeState === 'awaiting_return';
   // 'withdrawn' = the buyer cancelled the dispute; escrow resumed, no decision.
   const isWithdrawn = disputeState === 'withdrawn';
+
+  // The seller confirms the returned item is back in their hands. This
+  // is what moves the refund — nothing else does.
+  const handleConfirmReturn = async () => {
+    if (confirmingReturn) return;
+    setConfirmingReturn(true);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/confirm-return`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${session?.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transactionRef: transaction.reference }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to confirm the return');
+
+      showGlobalToast('Return confirmed. The buyer has been refunded in full.', 'success');
+      setReturnOpen(false);
+      onDisputeChanged?.();
+    } catch (error: any) {
+      showGlobalToast(error.message || 'Could not confirm the return', 'error');
+    } finally {
+      setConfirmingReturn(false);
+    }
+  };
 
   const handleCancelDispute = async () => {
     if (cancelling) return;
@@ -150,40 +199,50 @@ export const DisputeStatus: React.FC<DisputeStatusProps> = ({ transaction, produ
           <div className={`flex gap-3 rounded-2xl p-4 mt-6 ${
             isWithdrawn
               ? 'bg-gray-100 dark:bg-gray-800/60'
-              : isResolved
-                ? 'bg-green-500/10 dark:bg-green-500/10'
-                : isReviewing
-                  ? 'bg-blue-500/10 dark:bg-blue-500/10'
-                  : 'bg-orange-50 dark:bg-orange-900/20'
+              : isAwaitingReturn
+                ? 'bg-violet-500/10 dark:bg-violet-500/10'
+                : isResolved
+                  ? 'bg-green-500/10 dark:bg-green-500/10'
+                  : isReviewing
+                    ? 'bg-blue-500/10 dark:bg-blue-500/10'
+                    : 'bg-orange-50 dark:bg-orange-900/20'
           }`}>
             <IonIcon
               icon={isWithdrawn ? closeCircleOutline : isResolved ? checkmarkCircle : hourglassOutline}
               className={`text-2xl flex-shrink-0 ${
                 isWithdrawn
                   ? 'text-gray-400'
-                  : isResolved ? 'text-green-500' : isReviewing ? 'text-blue-500' : 'text-orange-500'
+                  : isAwaitingReturn ? 'text-violet-500' : isResolved ? 'text-green-500' : isReviewing ? 'text-blue-500' : 'text-orange-500'
               }`}
             />
             <div>
               <p className={`text-sm font-black ${
                 isWithdrawn
                   ? 'text-gray-600 dark:text-gray-300'
-                  : isResolved
-                    ? 'text-green-600 dark:text-green-400'
-                    : isReviewing
-                      ? 'text-blue-600 dark:text-blue-400'
-                      : 'text-orange-600 dark:text-orange-400'
+                  : isAwaitingReturn
+                    ? 'text-violet-600 dark:text-violet-400'
+                    : isResolved
+                      ? 'text-green-600 dark:text-green-400'
+                      : isReviewing
+                        ? 'text-blue-600 dark:text-blue-400'
+                        : 'text-orange-600 dark:text-orange-400'
               }`}>
-                {isWithdrawn ? 'Dispute cancelled' : isResolved ? 'Dispute resolved' : isReviewing ? 'Under review' : 'Pending admin review'}
+                {isWithdrawn ? 'Dispute cancelled' : isAwaitingReturn ? 'Return requested' : isResolved ? 'Dispute resolved' : isReviewing ? 'Under review' : 'Pending admin review'}
               </p>
               <p className="text-xs text-gray-600 dark:text-gray-400 font-medium leading-relaxed mt-1">
                 {isWithdrawn
                   ? 'The buyer cancelled this dispute. The escrow has resumed and the funds are no longer frozen.'
-                  : isResolved
-                    ? 'An admin has made a final decision on this dispute.'
-                    : isReviewing
-                      ? 'An admin is actively investigating your dispute. The funds stay frozen until a final decision.'
-                      : 'A dispute has been raised on this order. The funds stay frozen in escrow until an admin makes a final decision.'}
+                  : isAwaitingReturn
+                    ? isSeller
+                      ? 'The admin decided the buyer should be refunded. Please arrange to collect the item and confirm in the app once you have it back — the refund moves only after your confirmation.'
+                      : 'The admin decided you should be refunded in full. The seller has been asked to collect the item — once they confirm they have it back, the refund goes straight to your wallet. The money stays held until then.'
+                    : isResolved
+                      ? transaction.status === 'cancelled'
+                        ? 'An admin decided the buyer was right. The seller confirmed the item is back and the buyer was refunded in full.'
+                        : 'An admin decided the seller was right. The buyer keeps the item and the seller was paid.'
+                      : isReviewing
+                        ? 'An admin is actively investigating your dispute. The funds stay frozen until a final decision.'
+                        : 'A dispute has been raised on this order. The funds stay frozen in escrow until an admin makes a final decision.'}
               </p>
             </div>
           </div>
@@ -242,6 +301,41 @@ export const DisputeStatus: React.FC<DisputeStatusProps> = ({ transaction, produ
                   </div>
                 )}
               </div>
+            </div>
+          )}
+
+          {/* Return & collection — the admin decided refund; the seller must
+              collect the item and confirm it is back before the refund moves. */}
+          {isAwaitingReturn && (
+            <div className="mt-6 px-2">
+              <h3 className="text-[13px] font-black text-gray-500 dark:text-gray-400 uppercase tracking-widest mb-3">
+                Return &amp; collection
+              </h3>
+              <p className="text-sm text-gray-700 dark:text-gray-300 leading-relaxed">
+                {isSeller
+                  ? 'Arrange a meetup with the buyer to collect the item (chat, WhatsApp and calls stay open). Once it is back in your hands, confirm below — that is what releases the buyer\u2019s refund in full.'
+                  : 'You keep the item until the seller collects it. Arrange the handover in chat — once the seller confirms the item is back, your refund goes straight to your wallet in full.'}
+              </p>
+              {isSeller && (
+                <Button
+                  onClick={() => setReturnOpen(true)}
+                  className="w-full !bg-green-500 hover:!bg-green-600 !py-3.5 !rounded-full text-xs font-bold mt-4 active:scale-[0.98]"
+                >
+                  I received the item back
+                </Button>
+              )}
+              {adminThreadId ? (
+                <button
+                  onClick={() => router.push(`/chats?ref=${adminThreadId}`)}
+                  className="w-full text-center text-sm font-bold text-orange-500 active:opacity-70 transition-opacity mt-4"
+                >
+                  Message the admin about this dispute
+                </button>
+              ) : (
+                <p className="text-[11px] text-gray-400 dark:text-gray-500 text-center mt-4">
+                  The admin will message you here when there is an update — your chat with the admin appears in your inbox.
+                </p>
+              )}
             </div>
           )}
 
@@ -308,7 +402,7 @@ export const DisputeStatus: React.FC<DisputeStatusProps> = ({ transaction, produ
       <Modal isOpen={confirmOpen} onClose={() => !cancelling && setConfirmOpen(false)} title="Cancel dispute?">
         <div className="px-6 py-5">
           <p className="text-sm text-gray-600 dark:text-gray-300 leading-relaxed">
-            The dispute will be closed and the escrow will resume. The seller can receive the funds once you confirm the order.
+            The dispute will be closed and the escrow will resume. The money will release when the inspection window ends, unless you raise a new dispute.
           </p>
           <div className="flex gap-3 mt-6">
             <Button
@@ -324,6 +418,32 @@ export const DisputeStatus: React.FC<DisputeStatusProps> = ({ transaction, produ
               className="flex-1 !bg-red-500 !text-white !py-3.5 !rounded-full text-xs font-bold active:scale-[0.98] disabled:opacity-60"
             >
               {cancelling ? 'Cancelling…' : 'Yes, cancel'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Return confirmation — the seller confirms the item is back; this
+          releases the buyer's full refund and closes the dispute. */}
+      <Modal isOpen={returnOpen} onClose={() => !confirmingReturn && setReturnOpen(false)} title="Item back with you?">
+        <div className="px-6 py-5">
+          <p className="text-sm text-gray-600 dark:text-gray-300 leading-relaxed">
+            Confirming means the item is back in your hands. The buyer will be refunded in full straight away and this dispute will close. Only confirm once you actually have the item.
+          </p>
+          <div className="flex gap-3 mt-6">
+            <Button
+              onClick={() => setReturnOpen(false)}
+              disabled={confirmingReturn}
+              className="flex-1 !bg-gray-200 dark:!bg-gray-800 !text-gray-900 dark:!text-white !py-3.5 !rounded-full text-xs font-bold active:scale-[0.98]"
+            >
+              Not yet
+            </Button>
+            <Button
+              onClick={handleConfirmReturn}
+              disabled={confirmingReturn}
+              className="flex-1 !bg-green-500 !text-white !py-3.5 !rounded-full text-xs font-bold active:scale-[0.98] disabled:opacity-60"
+            >
+              {confirmingReturn ? 'Confirming…' : 'Yes, I have it back'}
             </Button>
           </div>
         </div>

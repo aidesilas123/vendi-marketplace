@@ -108,6 +108,9 @@ Deno.serve(async (req) => {
       metadata: {
         ...meta,
         fee,
+        // The whole fee is platform revenue (the gateway fee on top
+        // goes to Monnify) — the dashboard reads this snapshot.
+        platform_revenue: fee,
         gateway_fee: gatewayFee,
         gateway_total: gatewayTotal,
         payment_reference: paymentReference,

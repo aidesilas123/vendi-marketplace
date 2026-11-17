@@ -66,6 +66,15 @@ const parseImages = (raw: unknown): string[] => {
   return [];
 };
 
+/** "18h 23m left" for an inspection deadline (static — re-rendered on revalidate). */
+const windowLeftLabel = (endsAtIso: string): string => {
+  const ms = new Date(endsAtIso).getTime() - Date.now();
+  if (ms <= 0) return 'ended';
+  const h = Math.floor(ms / 3_600_000);
+  const m = Math.floor((ms % 3_600_000) / 60_000);
+  return h > 0 ? `${h}h ${m}m left` : `${m}m left`;
+};
+
 // Returns null when the order doesn't exist, throws when the request itself fails
 const fetchOrder = async (ref: string): Promise<OrderBundle | null> => {
   const { data: transaction, error: txError } = await supabase
@@ -206,6 +215,20 @@ export default function OrderDetails() {
   const isCompleted = status === 'successful' || status === 'completed';
   const contactLocked = isCompleted || isCancelled;
 
+  // The 24-hour inspection window (stamped when the buyer confirms receipt).
+  const inspectionEndsAt: string | null = (transaction?.metadata as any)?.inspection_ends_at ?? null;
+  // A sponsorship / verification fee is not a product order: no item, no
+  // seller, no delivery. It gets a receipt view, not the order layout.
+  const isFeeTx = !!transaction && (/^(MONFEE|VERFEE)-/.test(String(transaction.reference)) || !transaction.product_id);
+
+  // Ticks the "Xh Ym left" label once a minute while the window is running.
+  const [, setWindowTick] = useState(0);
+  useEffect(() => {
+    if (!inspectionEndsAt || status !== 'pending') return;
+    const t = window.setInterval(() => setWindowTick((n) => n + 1), 60_000);
+    return () => window.clearInterval(t);
+  }, [inspectionEndsAt, status]);
+
   const images: string[] = product?.images?.length > 0 ? product.images : [];
 
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) =>
@@ -326,6 +349,66 @@ export default function OrderDetails() {
     return null;
   }
 
+  // FEE RECEIPT — a sponsorship or verification fee is not a product order.
+  // It gets a simple receipt (no item, no seller, no delivery, no Confirm
+  // or Raise buttons) instead of the order layout.
+  if (isFeeTx) {
+    const feeKind = String(transaction.reference).startsWith('VERFEE-') ? 'Verification fee' : 'Sponsorship fee';
+    const feeTitle = String(transaction.title || feeKind);
+    const feeStatus = status === 'pending' ? 'Processing' : status === 'successful' || status === 'completed' ? 'Paid' : status;
+    return (
+      <div className="w-full min-h-screen bg-gray-50 dark:bg-background text-gray-900 dark:text-white pb-32 selection:bg-orange-500/30">
+        <Toast {...toast} onClose={hideToast} />
+        <header className="sticky top-0 left-0 right-0 z-50 w-full bg-gray-50 dark:bg-background">
+          <div className="flex w-full items-center justify-between px-3 py-1.5">
+            <div className="flex items-center gap-1 min-w-0">
+              <button onClick={() => safeBack(router)} aria-label="Back" className="p-1.5 -ml-1.5 text-gray-900 dark:text-white active:scale-95 transition-transform">
+                <IonIcon icon={chevronBackOutline} className="text-2xl block" />
+              </button>
+              <div className="min-w-0">
+                <h1 className="text-[13px] font-bold leading-tight text-gray-900 dark:text-white">Receipt</h1>
+                <p className="text-[10px] leading-tight text-gray-500 dark:text-gray-400 font-medium tracking-wide truncate">{transaction.reference}</p>
+              </div>
+            </div>
+            <span className="text-[10px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+              {feeStatus}
+            </span>
+          </div>
+        </header>
+
+        <div className="max-w-2xl mx-auto w-full px-4 mt-6 space-y-5">
+          <div className="px-1">
+            <div className="flex items-start gap-3">
+              <IonIcon icon={receiptOutline} className="text-4xl text-orange-500 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <h2 className="text-xl font-black tracking-tight text-gray-900 dark:text-white">{feeTitle}</h2>
+                <p className="mt-1.5 text-2xl font-black text-orange-500 tracking-tight">₦{Math.abs(transaction.amount).toLocaleString()}</p>
+                <p className="text-sm text-gray-600 dark:text-gray-300 mt-2 leading-relaxed">
+                  This is a {feeKind.toLowerCase()} — a platform fee, not a product purchase. There is no item to inspect, no seller to meet, and nothing to confirm or dispute.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="px-1 space-y-3">
+            <div className="flex items-center justify-between text-sm">
+              <span className="text-gray-500 dark:text-gray-400 font-medium">Date</span>
+              <span className="font-bold text-gray-900 dark:text-white">{new Date(transaction.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</span>
+            </div>
+            <div className="flex items-center justify-between text-sm">
+              <span className="text-gray-500 dark:text-gray-400 font-medium">Reference</span>
+              <span className="font-bold text-gray-900 dark:text-white break-all text-right">{transaction.reference}</span>
+            </div>
+            <div className="flex items-center justify-between text-sm">
+              <span className="text-gray-500 dark:text-gray-400 font-medium">Status</span>
+              <span className="font-bold text-gray-900 dark:text-white">{feeStatus}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const chatPartnerId = currentUser?.id === transaction.seller_id
     ? (transaction.buyer_id || transaction.user_id)
     : transaction.seller_id;
@@ -391,7 +474,7 @@ export default function OrderDetails() {
                 <h2 className="text-xl font-black tracking-tight text-gray-900 dark:text-white">Your item has been sold!</h2>
                 <p className="text-sm text-gray-600 dark:text-gray-300 mt-1 leading-relaxed">
                   {buyerFirstName} has paid — your payout is <span className="font-bold text-gray-900 dark:text-white">₦{sellerPayout}</span>
-                  {sellerFee > 0 ? ` (after the ₦${sellerFee.toLocaleString()} Vendi fee)` : ''}, released once they confirm receipt.
+                  {sellerFee > 0 ? ` (after the ₦${sellerFee.toLocaleString()} Vendi fee)` : ''}, released 24 hours after they confirm receipt, if no dispute is raised.
                 </p>
               </div>
             </div>
@@ -430,6 +513,25 @@ export default function OrderDetails() {
                 >
                   View dispute
                 </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* INSPECTION WINDOW — the buyer confirmed; the money releases when it ends */}
+        {status === 'pending' && inspectionEndsAt && (
+          <div className="px-1">
+            <div className="flex gap-3 rounded-2xl p-4 bg-orange-50 dark:bg-orange-900/20">
+              <IonIcon icon={timeOutline} className="text-2xl text-orange-500 flex-shrink-0" />
+              <div>
+                <p className="text-sm font-black text-orange-600 dark:text-orange-400">
+                  Inspection window — {windowLeftLabel(inspectionEndsAt)}
+                </p>
+                <p className="text-xs text-gray-600 dark:text-gray-400 font-medium leading-relaxed mt-1">
+                  {isSeller
+                    ? 'The buyer confirmed receipt. Your payout releases automatically when the window ends, if no dispute is raised.'
+                    : 'You confirmed receipt. The money releases to the seller automatically when the window ends, if you raise no dispute. Something wrong? Raise a dispute before then — the payout freezes while the admin reviews it.'}
+                </p>
               </div>
             </div>
           </div>
@@ -497,6 +599,7 @@ export default function OrderDetails() {
               {[
                 { icon: chatbubbleEllipsesOutline, title: `Chat ${buyerFirstName}`, sub: 'Arrange inspection and agree on a meetup spot.' },
                 { icon: checkmarkCircle, title: 'Buyer confirms receipt', sub: 'They confirm in the app after inspecting the item.' },
+                { icon: timeOutline, title: '24-hour inspection window', sub: 'The buyer can still raise a dispute in this time. No dispute? The payout releases on its own.' },
                 { icon: walletOutline, title: 'You get paid', sub: `₦${sellerPayout} is released to your wallet.` },
               ].map((step, i) => (
                 <div key={i} className="flex items-start gap-3">
@@ -610,23 +713,45 @@ export default function OrderDetails() {
             )}
           </div>
         )}
+
+        {/* No counterparty loaded (e.g. the contact lookup has not run yet):
+            say so instead of hiding the whole section silently. */}
+        {!contactPerson && product && (
+          <div className="px-1 pt-2">
+            <p className="text-[10px] text-gray-500 dark:text-gray-400 font-bold uppercase tracking-widest mb-3">
+              {isSeller ? 'Meet The Buyer' : 'Meet The Seller'}
+            </p>
+            <p className="text-sm text-gray-500 dark:text-gray-400">Contact details are unavailable right now.</p>
+            <button onClick={retry} className="text-sm font-bold text-orange-500 active:opacity-70 transition-opacity mt-2">Try again</button>
+          </div>
+        )}
       </div>
 
       </div>
 
-      {/* BOTTOM ACTION NAV — buyer only. The seller never confirms receipt or raises disputes.
-          Portaled to <body>: AppShell's rubber-band wrapper gets a CSS transform during
-          overscroll, and a transformed ancestor hijacks `fixed` positioning — that is why
+      {/* BOTTOM ACTION NAV — buyer only, pending orders only. The seller never
+          confirms receipt or raises disputes. Confirm Receipt shows only
+          before the buyer confirms; once the window is running, the bar
+          shows the countdown + Raise Dispute. A disputed order has no bar
+          (the dispute hero above links to it). Portaled to <body>: AppShell's
+          rubber-band wrapper gets a CSS transform during overscroll, and a
+          transformed ancestor hijacks `fixed` positioning — that is why
           the bar used to ride up with the page. Safe-area padding is unchanged. */}
-      {mounted && !isSeller && status === 'pending' && createPortal(
+      {mounted && !isSeller && status === 'pending' && !isFeeTx && createPortal(
         <div className="fixed bottom-0 left-0 right-0 z-[90] bg-gray-50 dark:bg-background p-4 pt-3 pb-[max(1rem,var(--sab))]">
           <div className="max-w-2xl mx-auto space-y-3">
-            <Button
-              onClick={() => router.push(`/order/confirm?ref=${transaction.reference}`)}
-              className="w-full !bg-green-500 hover:!bg-green-600 !rounded-full !py-3.5 !text-base !font-bold transition-all active:scale-[0.98]"
-            >
-              Confirm Receipt
-            </Button>
+            {inspectionEndsAt ? (
+              <p className="text-center text-xs font-bold text-orange-500">
+                Inspection window — {windowLeftLabel(inspectionEndsAt)} · the money releases automatically if no dispute is raised
+              </p>
+            ) : (
+              <Button
+                onClick={() => router.push(`/order/confirm?ref=${transaction.reference}`)}
+                className="w-full !bg-green-500 hover:!bg-green-600 !rounded-full !py-3.5 !text-base !font-bold transition-all active:scale-[0.98]"
+              >
+                Confirm Receipt
+              </Button>
+            )}
 
             <div className="flex gap-3">
               <button onClick={() => router.push(`/dispute?ref=${transaction.reference}`)} className="flex-1 !bg-gray-100 dark:!bg-gray-800/60 text-gray-600 dark:text-gray-300 font-bold !py-3 !rounded-full text-sm transition-all active:scale-[0.98]">

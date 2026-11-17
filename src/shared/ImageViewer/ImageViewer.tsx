@@ -1,7 +1,7 @@
 // src/shared/ImageViewer/ImageViewer.tsx
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import IonIcon from '@/shared/Icon/Icon';
-import { closeOutline, downloadOutline } from 'ionicons/icons';
+import { closeOutline, downloadOutline, imageOutline } from 'ionicons/icons';
 import { registerBackHandler } from '@/shared/HardwareBackButton';
 import { Capacitor } from '@capacitor/core';
 import { Filesystem, Directory } from '@capacitor/filesystem';
@@ -85,6 +85,41 @@ export const ImageViewer = ({ images, isOpen, onClose, initialIndex = 0, originR
   // React state is only used for things that need a re-render (dots, which images are mounted).
   // Everything that changes on every pointer move is written straight to the DOM for 60fps.
   const [index, setIndex] = useState(initialIndex);
+
+  // Per-image load state (keyed by image index): a pulsing skeleton shows
+  // until the image is fully ready, then fades out; a failed image shows
+  // "Couldn't load this image" + Try again (re-issues that image only).
+  const [loaded, setLoaded] = useState<Record<number, boolean>>({});
+  const [failed, setFailed] = useState<Record<number, boolean>>({});
+  const [reloads, setReloads] = useState<Record<number, number>>({});
+
+  const markLoaded = (i: number) => {
+    setLoaded((prev) => (prev[i] ? prev : { ...prev, [i]: true }));
+    setFailed((prev) => {
+      if (!prev[i]) return prev;
+      const next = { ...prev };
+      delete next[i];
+      return next;
+    });
+  };
+  const markFailed = (i: number) => {
+    setFailed((prev) => (prev[i] ? prev : { ...prev, [i]: true }));
+  };
+  const retryImage = (i: number) => {
+    setFailed((prev) => {
+      if (!prev[i]) return prev;
+      const next = { ...prev };
+      delete next[i];
+      return next;
+    });
+    setLoaded((prev) => {
+      if (!prev[i]) return prev;
+      const next = { ...prev };
+      delete next[i];
+      return next;
+    });
+    setReloads((prev) => ({ ...prev, [i]: (prev[i] ?? 0) + 1 }));
+  };
 
   const rootRef = useRef<HTMLDivElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
@@ -465,6 +500,10 @@ export const ImageViewer = ({ images, isOpen, onClose, initialIndex = 0, originR
     });
     s.pointers.clear();
     setIndex(start);
+    // Fresh load state for this open (a re-opened viewer re-shows skeletons).
+    setLoaded({});
+    setFailed({});
+    setReloads({});
     render(false);
     playHeroOpen(); // no-op (plain fade) when there's no usable origin rect
     return () => {
@@ -805,20 +844,52 @@ export const ImageViewer = ({ images, isOpen, onClose, initialIndex = 0, originR
           {images.map((src, i) => (
             <div
               key={i}
-              className="flex h-full w-full flex-none items-center justify-center overflow-hidden"
+              className="relative flex h-full w-full flex-none items-center justify-center overflow-hidden"
               aria-hidden={i !== index}
             >
               {/* Only mount the current image and its neighbours */}
               {Math.abs(i - index) <= 1 && (
-                <img
-                  ref={(el) => {
-                    imgRefs.current[i] = el;
-                  }}
-                  src={src}
-                  alt={`Fullscreen view ${i + 1} of ${images.length}`}
-                  draggable={false}
-                  className="pointer-events-none h-full w-full select-none object-contain will-change-transform"
-                />
+                <>
+                  <img
+                    key={reloads[i] ?? 0}
+                    ref={(el) => {
+                      imgRefs.current[i] = el;
+                      // Cached image: already complete when the ref lands.
+                      if (el && el.complete && el.naturalWidth > 0) markLoaded(i);
+                    }}
+                    src={src}
+                    alt={`Fullscreen view ${i + 1} of ${images.length}`}
+                    draggable={false}
+                    onLoad={() => markLoaded(i)}
+                    onError={() => markFailed(i)}
+                    className="pointer-events-none h-full w-full select-none object-contain will-change-transform"
+                    style={{ opacity: loaded[i] ? 1 : 0, transition: 'opacity 200ms ease' }}
+                  />
+                  {/* Loading skeleton until the image is fully ready */}
+                  {!loaded[i] && !failed[i] && (
+                    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3">
+                      <div className="h-24 w-24 animate-pulse rounded-3xl bg-white/10 flex items-center justify-center">
+                        <IonIcon icon={imageOutline} className="text-4xl text-white/40" />
+                      </div>
+                      <span className="text-xs font-medium text-white/50">Loading photo…</span>
+                    </div>
+                  )}
+                  {/* Failed image: plain message + retry (re-issues that image only) */}
+                  {failed[i] && (
+                    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/60">
+                      <IonIcon icon={imageOutline} className="text-4xl text-white/40" />
+                      <p className="text-sm font-medium text-white/70">Couldn&apos;t load this image</p>
+                      <button
+                        type="button"
+                        data-no-gesture
+                        onClick={() => retryImage(i)}
+                        className="pointer-events-auto rounded-full bg-white/15 px-5 py-2 text-sm font-bold text-white active:scale-95 transition-transform"
+                      >
+                        Try again
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           ))}

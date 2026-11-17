@@ -114,7 +114,7 @@ Deno.serve(async (req) => {
         amount: -SPONSOR_PRICE,
         title: `Sponsored: ${product.title}`,
         reference,
-        metadata: { product_id: productId, sponsor_days: SPONSOR_DAYS },
+        metadata: { product_id: productId, sponsor_days: SPONSOR_DAYS, platform_revenue: SPONSOR_PRICE },
       }).select('id').single();
       if (txError || !txRow) throw new Error('Could not record the sponsorship payment');
       txRowId = txRow.id;

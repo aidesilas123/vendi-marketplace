@@ -699,3 +699,80 @@ entrypoint = "./functions/admin-update-fee/index.ts"
 # Specifies static files to be bundled with the function. Supports glob patterns.
 # For example, if you want to serve static HTML pages in your function:
 # static_files = [ "./functions/admin-update-fee/*.html" ]
+
+[functions.confirm-receipt]
+enabled = true
+verify_jwt = true
+import_map = "./functions/confirm-receipt/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/confirm-receipt/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/confirm-receipt/*.html" ]
+
+[functions.release-due-escrows]
+enabled = true
+verify_jwt = false
+import_map = "./functions/release-due-escrows/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/release-due-escrows/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/release-due-escrows/*.html" ]
+
+[functions.confirm-return]
+enabled = true
+verify_jwt = false
+import_map = "./functions/confirm-return/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/confirm-return/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/confirm-return/*.html" ]
+
+[functions.admin-nudge-dispute-nudg]
+enabled = true
+verify_jwt = false
+import_map = "./functions/admin-nudge-dispute-nudg/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/admin-nudge-dispute-nudg/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/admin-nudge-dispute-nudg/*.html" ]
+
+[functions.admin-update-terms]
+enabled = true
+verify_jwt = false
+import_map = "./functions/admin-update-terms/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/admin-update-terms/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/admin-update-terms/*.html" ]
+
+[functions.dispute-reminder-sweep]
+enabled = true
+verify_jwt = false
+import_map = "./functions/dispute-reminder-sweep/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/dispute-reminder-sweep/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/dispute-reminder-sweep/*.html" ]
+
+[functions.admin-nudge-dispute]
+enabled = true
+verify_jwt = false
+import_map = "./functions/admin-nudge-dispute/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/admin-nudge-dispute/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/admin-nudge-dispute/*.html" ]

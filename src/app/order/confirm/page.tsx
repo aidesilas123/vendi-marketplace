@@ -1,5 +1,5 @@
-"use client";
 // src/app/order/confirm/page.tsx
+"use client";
 
 import React, { useEffect, useRef, useState } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
@@ -7,11 +7,10 @@ import { safeBack } from '@/shared/safeBack';
 import useSWR from 'swr';
 import { keys, fetchAuthUser, refreshAfterOrderWrite } from '@/lib/swr-orders';
 import { supabase } from '@/lib/supabase';
-import { notify } from '@/lib/notify';
 import { Button } from '@/shared/Button';
 import { Skeleton } from '@/shared/Skeleton/Skeleton';
-import { IonIcon } from '@ionic/react';
-import { chevronBackOutline, shieldCheckmarkOutline, warningOutline } from 'ionicons/icons';
+import IonIcon from '@/shared/Icon/Icon';
+import { chevronBackOutline, shieldCheckmarkOutline, timeOutline, chatbubbleEllipsesOutline } from 'ionicons/icons';
 
 // Lightweight fetcher to get just what the Confirm page needs to show
 const fetchOrderSlim = async (ref: string) => {
@@ -20,7 +19,7 @@ const fetchOrderSlim = async (ref: string) => {
     .select('*')
     .eq('reference', ref)
     .maybeSingle();
-    
+
   if (txError) throw txError;
   if (!transaction) return null;
 
@@ -31,6 +30,18 @@ const fetchOrderSlim = async (ref: string) => {
   return { transaction, product };
 };
 
+/** "23h 15m left" / "ends tomorrow, 10:00" for an inspection deadline. */
+function windowLabel(endsAtIso: string): { left: string; ends: string } {
+  const ends = new Date(endsAtIso);
+  const ms = ends.getTime() - Date.now();
+  const endsStr = ends.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
+    + ', ' + ends.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  if (ms <= 0) return { left: 'ended', ends: endsStr };
+  const h = Math.floor(ms / 3_600_000);
+  const m = Math.floor((ms % 3_600_000) / 60_000);
+  return { left: h > 0 ? `${h}h ${m}m left` : `${m}m left`, ends: endsStr };
+}
+
 export default function ConfirmReceiptPage() {
   const params = useSearchParams();
   const txRef = params.get('ref');
@@ -39,11 +50,13 @@ export default function ConfirmReceiptPage() {
   const [agreed, setAgreed] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  // Ticks the "Xh Ym left" label once a minute while the window is running.
+  const [, setTick] = useState(0);
 
   // 1) SWR Auth Fetching
   const { data: currentUser, error: authError, isLoading: userLoading } = useSWR(
-    keys.authUser(), 
-    fetchAuthUser, 
+    keys.authUser(),
+    fetchAuthUser,
     { revalidateOnFocus: false }
   );
 
@@ -54,10 +67,10 @@ export default function ConfirmReceiptPage() {
   const transaction = order?.transaction ?? null;
   const product = order?.product ?? null;
 
-  const showSkeleton = 
-    order === undefined && 
-    !orderError && 
-    !authError && 
+  const showSkeleton =
+    order === undefined &&
+    !orderError &&
+    !authError &&
     (userLoading || currentUser === null || !!orderKey);
 
   // 3) iOS Rubber-band effect
@@ -67,6 +80,22 @@ export default function ConfirmReceiptPage() {
     if (currentUser === null) router.push('/login');
   }, [currentUser, router]);
 
+  // The window this order is in (set once the buyer confirms). null = not confirmed yet.
+  const md = (transaction?.metadata ?? {}) as any;
+  const inspectionEndsAt: string | null = md.inspection_ends_at ?? null;
+  const isDisputed = transaction?.status === 'disputed';
+  const isDone = transaction && transaction.status !== 'pending';
+
+  useEffect(() => {
+    if (!inspectionEndsAt || isDisputed) return;
+    const t = window.setInterval(() => setTick((n) => n + 1), 60_000);
+    return () => window.clearInterval(t);
+  }, [inspectionEndsAt, isDisputed]);
+
+  // Confirming starts the 24-hour inspection window — it does NOT move
+  // any money. The payout releases automatically when the window expires
+  // with no dispute (release-due-escrows, cron). The seller is told by
+  // push from the function itself.
   const handleConfirm = async () => {
     if (!agreed) return;
     setIsProcessing(true);
@@ -74,48 +103,20 @@ export default function ConfirmReceiptPage() {
 
     try {
       const { data: { session } } = await supabase.auth.getSession();
-      const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/release-escrow`, {
+      const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/confirm-receipt`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${session?.access_token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ transactionRef: txRef })
       });
 
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to release funds');
+      if (!res.ok) throw new Error(data.error || 'Failed to confirm receipt');
 
       // Purge the stale cached data for this specific order across the app
       refreshAfterOrderWrite(txRef!);
 
-      // Payout released -> seller (net of the Vendi fee, from the escrow snapshot)
-      if (transaction?.seller_id) {
-        void (async () => {
-          let buyerName = 'The buyer';
-          try {
-            const { data: me } = await supabase.from('users').select('full_name').eq('id', currentUser?.id).maybeSingle();
-            if (me?.full_name) buyerName = me.full_name.split(' ')[0];
-          } catch { /* fallback stands; never block the notification */ }
-          const md = (transaction.metadata ?? {}) as any;
-          const net = Math.max(0, Number(md.item_price ?? 0) - Number(md.seller_fee_owed ?? 0));
-          const itemTitle = product?.title ?? 'your item';
-          await notify({
-            userId: transaction.seller_id,
-            type: 'order',
-            title: `₦${net.toLocaleString()} released to your wallet`,
-            body: `${buyerName} confirmed receipt of "${itemTitle}". The money is now yours.`,
-            route: `/order?ref=${txRef}`,
-            data: {
-              transaction_ref: txRef ?? '',
-              amount: String(net),
-              direction: 'credit',
-              itemTitle,
-              counterparty: buyerName,
-              reference: txRef ?? '',
-            },
-          });
-        })();
-      }
-
-      router.push('/transactions');
+      // The order page now shows the inspection window counting down.
+      router.push(`/order?ref=${txRef}`);
     } catch (error: any) {
       setErrorMsg(error.message);
       setIsProcessing(false);
@@ -144,7 +145,7 @@ export default function ConfirmReceiptPage() {
   if (!transaction) {
     return (
       <div className="w-full h-screen flex flex-col items-center justify-center text-gray-500 pb-20 px-4 text-center bg-gray-50 dark:bg-background">
-        <IonIcon icon={warningOutline} className="text-5xl mb-4 text-gray-300 dark:text-gray-600" />
+        <IonIcon icon={shieldCheckmarkOutline} className="text-5xl mb-4 text-gray-300 dark:text-gray-600" />
         <p className="text-base font-bold text-gray-800 dark:text-gray-200">Order not found.</p>
         <Button onClick={() => router.back()} className="mt-6 px-8 !py-3 !rounded-full text-sm">Go Back</Button>
       </div>
@@ -153,9 +154,88 @@ export default function ConfirmReceiptPage() {
 
   const itemPrice = Math.abs(transaction.amount);
 
+  // Already confirmed: show the running window instead of the form.
+  if (inspectionEndsAt && !isDisputed) {
+    const { left, ends } = windowLabel(inspectionEndsAt);
+    return (
+      <div className="w-full min-h-screen bg-gray-50 dark:bg-background text-gray-900 dark:text-white pb-32">
+        <header className="sticky top-0 left-0 right-0 z-50 w-full bg-gray-50 dark:bg-background">
+          <div className="flex w-full items-center px-3 h-12 max-w-2xl mx-auto">
+            <button onClick={() => safeBack(router)} aria-label="Back" className="p-1.5 -ml-1.5 text-gray-900 dark:text-white active:scale-95 transition-transform rounded-full">
+              <IonIcon icon={chevronBackOutline} className="text-2xl block" />
+            </button>
+            <h1 className="text-[13px] font-black uppercase tracking-widest leading-tight text-gray-900 dark:text-white ml-2">
+              Confirm Receipt
+            </h1>
+          </div>
+        </header>
+
+        <div className="max-w-2xl mx-auto px-4 mt-2 space-y-6">
+          <div className="p-2 text-center mt-4">
+            <IonIcon icon={shieldCheckmarkOutline} className="text-6xl text-green-500 mb-3" />
+            <h2 className="text-xl font-black mb-2 text-gray-900 dark:text-white">Receipt confirmed</h2>
+            {product?.title && (
+              <p className="text-orange-500 font-black text-lg mb-3 leading-snug">
+                {product.title} • ₦{itemPrice.toLocaleString()}
+              </p>
+            )}
+            <p className="text-gray-500 dark:text-gray-400 font-medium text-[13px] leading-relaxed">
+              Your 24-hour inspection window is running. The money releases to the seller automatically when it ends, if you do not raise a dispute.
+            </p>
+          </div>
+
+          <div className="flex gap-3 rounded-2xl p-4 bg-orange-50 dark:bg-orange-900/20">
+            <IonIcon icon={timeOutline} className="text-2xl text-orange-500 flex-shrink-0" />
+            <div>
+              <p className="text-sm font-black text-orange-600 dark:text-orange-400">{left}</p>
+              <p className="text-xs text-gray-600 dark:text-gray-400 font-medium leading-relaxed mt-1">
+                Inspection window ends {ends}. If something is wrong with the item, raise a dispute before then — the payout freezes while the admin reviews it.
+              </p>
+            </div>
+          </div>
+
+          <div className="px-2 flex gap-3">
+            <Button
+              onClick={() => router.push(`/dispute?ref=${transaction.reference}`)}
+              className="flex-1 !bg-gray-100 dark:!bg-gray-800 !text-gray-900 dark:!text-white !py-3.5 !rounded-full text-xs font-bold active:scale-[0.98]"
+            >
+              Raise Dispute
+            </Button>
+            <Button
+              onClick={() => router.push(`/order?ref=${transaction.reference}`)}
+              className="flex-1 !py-3.5 !rounded-full text-xs font-bold active:scale-[0.98]"
+            >
+              View Order
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Disputed (or already processed): confirming makes no sense — point at the dispute.
+  if (isDone) {
+    return (
+      <div className="w-full h-screen flex flex-col items-center justify-center text-gray-500 pb-20 px-4 text-center bg-gray-50 dark:bg-background">
+        <IonIcon icon={shieldCheckmarkOutline} className="text-5xl mb-4 text-gray-300 dark:text-gray-600" />
+        <p className="text-base font-bold text-gray-800 dark:text-gray-200">
+          {isDisputed ? 'This order is under dispute.' : 'This order has already been processed.'}
+        </p>
+        <p className="text-xs text-gray-400 mt-1 max-w-[260px]">
+          {isDisputed
+            ? 'The funds stay frozen while the admin reviews it.'
+            : 'There is nothing left to confirm on this order.'}
+        </p>
+        <Button onClick={() => router.push(isDisputed ? `/dispute?ref=${transaction.reference}` : `/order?ref=${transaction.reference}`)} className="mt-6 px-8 !py-3 !rounded-full text-sm">
+          {isDisputed ? 'View Dispute' : 'View Order'}
+        </Button>
+      </div>
+    );
+  }
+
   return (
     <div className="w-full min-h-screen bg-gray-50 dark:bg-background text-gray-900 dark:text-white pb-32">
-      
+
       {/* HEADER: Solid theme colour, flush to the top, h-12 compact size, strictly frozen */}
       <header className="sticky top-0 left-0 right-0 z-50 w-full bg-gray-50 dark:bg-background">
         <div className="flex w-full items-center px-3 h-12 max-w-2xl mx-auto">
@@ -171,11 +251,11 @@ export default function ConfirmReceiptPage() {
       {/* Main Content wrapped in Rubber Band ref */}
       <div ref={bounceRef} className="w-full h-full">
         <div className="max-w-2xl mx-auto px-4 mt-2 space-y-6">
-          
+
           {/* FLOATING HEADER (No BG, No Border) */}
           <div className="p-2 text-center mt-4">
             <IonIcon icon={shieldCheckmarkOutline} className="text-6xl text-orange-500 mb-3" />
-            <h2 className="text-xl font-black mb-2 text-gray-900 dark:text-white">Finalize Purchase</h2>
+            <h2 className="text-xl font-black mb-2 text-gray-900 dark:text-white">Confirm Receipt</h2>
             {product?.title && (
               <p className="text-orange-500 font-black text-lg mb-3 leading-snug">
                 {product.title} • ₦{itemPrice.toLocaleString()}
@@ -186,25 +266,36 @@ export default function ConfirmReceiptPage() {
             </p>
           </div>
 
-          {/* FLOATING WARNING (No BG, No Border) */}
-          <div className="px-2 flex gap-3 mt-4">
-            <IonIcon icon={warningOutline} className="text-2xl text-red-500 flex-shrink-0" />
-            <p className="text-xs text-red-600 dark:text-red-400 font-bold leading-relaxed">
-              <span className="uppercase tracking-wider text-[10px] block mb-1 opacity-80">Warning</span>
-              Once confirmed, the funds will be permanently disbursed to the seller. This action cannot be undone, and Vendi cannot issue refunds after this point.
-            </p>
+          {/* WHAT HAPPENS NEXT — the 24-hour inspection window, in plain language */}
+          <div className="px-2 space-y-4">
+            <p className="text-[10px] text-gray-500 dark:text-gray-400 font-bold uppercase tracking-widest">What happens next</p>
+            {[
+              { icon: shieldCheckmarkOutline, title: 'A 24-hour inspection window starts', sub: 'Confirming starts the clock — it does not pay the seller yet.' },
+              { icon: timeOutline, title: 'The money releases automatically', sub: 'If you raise no dispute in 24 hours, the payout goes to the seller on its own. You do not need to do anything else.' },
+              { icon: chatbubbleEllipsesOutline, title: 'Something wrong? Raise a dispute', sub: 'You can dispute any time inside the 24 hours. The payout freezes and an admin reviews it — the money stays held until the admin decides.' },
+            ].map((step, i) => (
+              <div key={i} className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-full bg-orange-500/10 flex items-center justify-center shrink-0">
+                  <IonIcon icon={step.icon} className="text-xl text-orange-500" />
+                </div>
+                <div className="min-w-0 pt-0.5">
+                  <p className="text-sm font-bold text-gray-900 dark:text-white leading-tight">{step.title}</p>
+                  <p className="text-[13px] text-gray-500 dark:text-gray-400 mt-0.5 leading-snug">{step.sub}</p>
+                </div>
+              </div>
+            ))}
           </div>
 
           {/* FLOATING CHECKBOX (No BG, No Border) */}
           <label className="flex items-start gap-3 px-2 py-4 mt-2 cursor-pointer active:opacity-70 transition-opacity">
-            <input 
-              type="checkbox" 
+            <input
+              type="checkbox"
               checked={agreed}
               onChange={(e) => setAgreed(e.target.checked)}
               className="w-5 h-5 mt-0.5 rounded-md border-gray-400 text-orange-500 focus:ring-orange-500 bg-transparent"
             />
             <span className="text-xs font-bold text-gray-600 dark:text-gray-300 leading-relaxed">
-              I confirm that I have received and inspected the item, and I authorize the release of funds to the seller.
+              I confirm that I have received and inspected the item, and I understand the 24-hour inspection window starts now.
             </span>
           </label>
 
@@ -222,12 +313,12 @@ export default function ConfirmReceiptPage() {
           <Button onClick={() => router.back()} className="flex-1 !bg-gray-200 dark:!bg-gray-800 !text-gray-900 dark:!text-white !py-3.5 !rounded-full text-xs font-bold active:scale-[0.98]">
             Cancel
           </Button>
-          <Button 
-            onClick={handleConfirm} 
+          <Button
+            onClick={handleConfirm}
             disabled={!agreed || isProcessing}
             className={`flex-[2] !py-3.5 !rounded-full text-xs font-bold transition-all duration-300 ${agreed ? '!bg-orange-500 active:scale-[0.98]' : '!bg-gray-300 dark:!bg-gray-700 !text-gray-500'}`}
           >
-            {isProcessing ? 'Processing...' : 'Confirm & Release'}
+            {isProcessing ? 'Processing...' : 'Confirm Receipt'}
           </Button>
         </div>
       </div>
