@@ -879,12 +879,18 @@ export default function BuyPage() {
     <>
       <Toast {...toast} onClose={hideToast} />
 
-      {isProcessingTx && (
-        <div className="fixed inset-0 z-[200] flex flex-col items-center justify-center p-4 bg-black/60 backdrop-blur-md animate-in fade-in">
+      {/* Processing overlay: portaled to document.body at z-300. The in-page
+          fixed z-200 version sat UNDER the PIN sheet (portaled, panel
+          z-210), so the PIN pad covered the loader and the page looked idle
+          while the PIN was being verified and the payment secured. z-300
+          sits above the PIN sheet, the checkout sheet and the bottom bar. */}
+      {isProcessingTx && barMounted && createPortal(
+        <div className="fixed inset-0 z-[300] flex flex-col items-center justify-center p-4 bg-black/60 backdrop-blur-md animate-in fade-in">
           <div className="w-16 h-16 border-4 border-orange-500 border-t-transparent rounded-full animate-spin mb-6 shadow-[0_0_20px_rgba(249,115,22,0.6)]"></div>
           <p className="text-white font-black text-xl animate-pulse tracking-wide">Securing Payment...</p>
           <p className="text-gray-300 text-sm mt-2">Please do not close this app.</p>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* Rubber-band wrapper: stays mounted in every state so the bounce always has its element */}

@@ -822,7 +822,21 @@ export default function ProductDetails() {
         return false;
       }
 
-      // Refetch the review list and the seller's rating/total (a trigger may update them)
+      // Recalculate the seller's rating via the service-role edge function.
+      // The old DB trigger did this as the caller and the users
+      // privilege-escalation trigger blocked it, failing the whole insert
+      // (the "is_admin / is_verified / average_rating / total_reviews"
+      // error). The edge function runs as the service role, so the write
+      // is allowed. Best-effort: a failed recalc must not fail the review
+      // — the rating catches up on the next load. Awaited so the refetch
+      // below already sees the new rating.
+      try {
+        await supabase.functions.invoke('recalc-seller-rating', {
+          body: { seller_id: product.seller_id },
+        });
+      } catch { /* best-effort */ }
+
+      // Refetch the review list and the seller's rating/total.
       await Promise.all([
         mutateReviews(),
         globalMutate(['product-seller', product.seller_id])
