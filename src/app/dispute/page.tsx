@@ -428,7 +428,10 @@ export default function DisputePage() {
   }
 
   const { transaction, dispute, userId } = detail ?? {};
-  if (!transaction) {
+  // `transaction` only exists when `detail` loaded, but TypeScript cannot
+  // see that through the `?? {}` above — the `!detail` narrows it so the
+  // DisputeStatus / RaiseDisputeForm uses below type-check.
+  if (!detail || !transaction) {
     return (
       <InfoCard
         icon={shieldCheckmarkOutline}
