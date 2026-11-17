@@ -1109,10 +1109,14 @@ export default function HomeFeed() {
               type="button"
               onClick={() => setShowPhotoSheet(true)}
               aria-label="Search with an image"
-              // !-prefixed: globals.css sets `a, button { height: auto !important }`,
-              // which flattens a plain h-9/rounded-full on a <button> (it was a
-              // <label> before, so it used to be round).
-              className="flex-shrink-0 !w-9 !h-9 !rounded-full bg-white dark:bg-[#171717] border border-gray-200 dark:border-gray-700 shadow-sm flex items-center justify-center text-orange-500 cursor-pointer active:scale-95 transition-transform"
+              // Round, always: globals.css sets `a, button { height: auto !important }`,
+              // which flattens a plain h-9 on a <button> (it was a <label> before,
+              // so it used to be round). The `!`-PREFIX important (Tailwind v3
+              // syntax) does not beat that rule in Tailwind v4 — the important
+              // modifier is a SUFFIX in v4 (`h-9!`), so use that, plus
+              // aspect-square as a belt-and-braces so the height follows the
+              // width even if the height rule ever wins again.
+              className="flex-shrink-0 w-9! h-9! aspect-square rounded-full! bg-white dark:bg-[#171717] border border-gray-200 dark:border-gray-700 shadow-sm flex items-center justify-center text-orange-500 cursor-pointer active:scale-95 transition-transform"
             >
               <span suppressHydrationWarning className="flex items-center justify-center">
                 <IonIcon icon={cameraOutline} className="text-lg" />

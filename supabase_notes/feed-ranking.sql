@@ -100,6 +100,10 @@ as $$
     -- compatibility but are NOT trusted: they are used only as a fallback
     -- when the caller is anonymous (auth.uid() IS NULL) or the viewer's
     -- users row has no campus / university set. p_limit is clamped to 50.
+    -- SCOPING (2026-11-17): per INSTITUTION only. The campus filter was
+    -- removed — students at the same institution see each other's listings
+    -- regardless of campus (a Kongo student sees Samaru listings). The
+    -- campus value is still derived here but no longer filters anything.
     select
       coalesce(auth.uid(), p_viewer_id) as viewer_id,
       coalesce(
@@ -124,7 +128,6 @@ as $$
     cross join params prm
     left join public.product_views pv on pv.product_id = p.id
     where (p.status = 'ACTIVE' or (p.status = 'SOLD' and p.updated_at > now() - interval '24 hours'))
-      and (prm.campus is null or p.campus = prm.campus)
       and (prm.university is null or p.university_id = prm.university)
       and (p_category = 'All' or p.category = p_category)
       and (p_min_price is null or p.base_price >= p_min_price)
@@ -184,7 +187,6 @@ as $$
     left join questions q on q.product_id = p.id
     left join seen sn on sn.product_id = p.id
     where (p.status = 'ACTIVE' or (p.status = 'SOLD' and p.updated_at > now() - interval '24 hours'))
-      and (prm.campus is null or p.campus = prm.campus)
       and (prm.university is null or p.university_id = prm.university)
       and (p_category = 'All' or p.category = p_category)
       and (p_min_price is null or p.base_price >= p_min_price)

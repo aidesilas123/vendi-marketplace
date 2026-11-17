@@ -2,6 +2,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import useSWR, { useSWRConfig } from 'swr';
 import { useRouter } from 'next/navigation';
 import { IonIcon } from '@/shared/Icon/Icon';
@@ -13,6 +14,7 @@ import { Dropdown } from '@/shared/Dropdown';
 import { ToggleSwitch } from '@/shared/ToggleSwitch';
 import { ImageUploader } from '@/shared/ImageUploader/ImageUploader';
 import { ProductCard } from '@/shared/Card/ProductCard';
+import { Badge } from '@/shared/Badge/Badge';
 import { PullSpinner } from '@/shared/Loaders/PullSpinner';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 import { submitProductAction } from './actions';
@@ -37,7 +39,7 @@ const DELIVERY_AREAS = [
 const QUANTITY_OPTIONS = [...Array.from({ length: 10 }, (_, i) => String(i + 1)), 'Bulk'];
 
 const TOTAL_STEPS = 5;
-const ACTIVE_WINDOW_DAYS = 30;   // a listing is "Active" for its first 30 days
+const ACTIVE_WINDOW_DAYS = 7;   // a listing is "Active" for its first 7 days
 const SLIDE_MS = 180;           // swipe slide animation length
 const SWIPE_THRESHOLD = 60;     // px the finger must travel to change tab
 const TAB_STORAGE_KEY = 'seller_active_tab'; // remembers the tab when you come back from a details page
@@ -124,13 +126,24 @@ async function fetchSellerUniversity(userId: string): Promise<string> {
   return normalizeUniversityId(data?.university_id);
 }
 
+// The seller's display name, for the "get verified" prompt preview (their
+// name + the badge, as buyers will see it in the feed once verified).
+async function fetchSellerProfile(userId: string): Promise<{ full_name: string | null; username: string | null }> {
+  const { data } = await supabase
+    .from('users')
+    .select('full_name, username')
+    .eq('id', userId)
+    .maybeSingle();
+  return { full_name: data?.full_name ?? null, username: data?.username ?? null };
+}
+
 async function fetchSellerListings(userId: string, tab: string, limit: number) {
   let query = supabase.from('products').select(LISTING_COLUMNS).eq('seller_id', userId);
 
   if (tab === 'Active') {
-    // ACTIVE only, posted within the last 30 days.
+    // Live listings posted within the last 7 days
     const cutoff = new Date(Date.now() - ACTIVE_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
-    query = query.eq('status', 'ACTIVE').gte('created_at', cutoff);
+    query = query.in('status', ['ACTIVE', 'APPROVED']).gte('created_at', cutoff);
   } else if (tab === 'Approved') {
     // Everything the seller has posted that got approved, of any age
     query = query.in('status', ['ACTIVE', 'APPROVED', 'SOLD']);
@@ -468,6 +481,10 @@ const AmountInput = ({
 
 export default function SellerDashboard() {
   const router = useRouter();
+  // Mounted guard for the portaled overlays (submitting spinner): createPortal
+  // needs document.body, which does not exist during server rendering.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => { setMounted(true); }, []);
   // Always starts on 'Post Item' so server and client render the same thing.
   // The real tab (URL param or last saved) is applied in the mount effect below.
   const [activeTab, setActiveTab] = useState('Post Item');
@@ -530,6 +547,13 @@ export default function SellerDashboard() {
   const { data: sellerUniversity } = useSWR(
     userId ? (['seller-university', userId] as const) : null,
     ([, uid]) => fetchSellerUniversity(uid),
+    { revalidateOnFocus: false, dedupingInterval: 10 * 60 * 1000 }
+  );
+
+  // The seller's display name, for the "get verified" prompt preview.
+  const { data: sellerProfile } = useSWR(
+    userId ? (['seller-profile', userId] as const) : null,
+    ([, uid]) => fetchSellerProfile(uid),
     { revalidateOnFocus: false, dedupingInterval: 10 * 60 * 1000 }
   );
   const { settings, error: settingsError } = usePlatformSettings(sellerUniversity ?? null);
@@ -1296,6 +1320,26 @@ export default function SellerDashboard() {
           <p className="text-sm text-gray-600 dark:text-gray-300 leading-relaxed mb-4">
             You&apos;ve posted {verifyPrompt?.count ?? 2} items on Vendi. Verified sellers earn more trust — buyers see the badge on your listings and your items sell faster.
           </p>
+          {/* Preview: how your name will look in the feed once verified — the
+              same name + badge + "Verified student" the feed renders for
+              verified sellers. isVerified is forced true here: this is the
+              look the badge buys, not the seller's current state. */}
+          {sellerProfile && (
+            <div className="flex flex-col gap-0.5 mb-4 rounded-2xl bg-gray-50 dark:bg-white/5 px-4 py-3">
+              <span className="text-[10px] font-bold uppercase tracking-[0.1em] text-gray-400 dark:text-gray-500">
+                How you&apos;ll appear once verified
+              </span>
+              <span className="flex items-center gap-1.5 min-w-0">
+                <span className="text-sm font-bold text-gray-900 dark:text-white truncate">
+                  {sellerProfile.username ? `@${sellerProfile.username}` : (sellerProfile.full_name || 'You')}
+                </span>
+                <Badge isVerified={true} size={18} className="flex-shrink-0" />
+              </span>
+              <span className="text-[10px] font-bold uppercase tracking-[0.1em] text-green-600/80 dark:text-green-400/80">
+                Verified student
+              </span>
+            </div>
+          )}
           <div className="flex flex-col gap-2.5 mb-6">
             {['Verified badge on every listing', 'Buyers trust you more — faster sales', 'One-time ₦1,500 — badge lasts until revoked'].map((b) => (
               <div key={b} className="flex items-center gap-2.5 text-sm text-gray-700 dark:text-gray-200">
@@ -1370,15 +1414,19 @@ export default function SellerDashboard() {
         onCancel={() => setPendingAction(null)}
       />
 
-      {/* Submitting: spinner centered over a slightly blurred page */}
-      {isSubmitting && (
+      {/* Submitting: spinner centered over a slightly blurred page. Portaled
+          to document.body at z-200: the in-page fixed z-60 version sat UNDER
+          the sticky header (also z-60, later in the DOM), so the header
+          showed on top of the loading screen while the rest blurred below. */}
+      {isSubmitting && mounted && createPortal(
         <div
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/10 backdrop-blur-[3px]"
+          className="fixed inset-0 z-[200] flex items-center justify-center bg-black/10 backdrop-blur-[3px]"
           role="status"
           aria-live="polite"
         >
           <PullSpinner spinning size={44} />
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* Rubber-band wrapper: header + page content bounce together at the top and bottom */}

@@ -4,7 +4,10 @@
 -- plus search suggestions. RUN in the Supabase SQL editor. Re-runnable.
 -- No backfill needed: search_vector is a generated column, so it is computed
 -- for existing listings automatically and stays in sync on every insert/update.
--- Listings are scoped to the searcher's campus (campus_filter).
+-- Listings are scoped to the searcher's institution (university_filter) —
+-- NOT campus: students at the same institution see each other's listings
+-- regardless of campus (2026-11-17). Campus still matches location terms
+-- ("phones in samaru") and weights the search index, but it is not a scope filter.
 
 create extension if not exists pg_trgm;
 
@@ -39,7 +42,7 @@ create index if not exists products_description_trgm_idx
 -- Ranked search: full-text relevance + trigram similarity (typo tolerance).
 -- Returns product ids in rank order (best match first). Security definer so
 -- it reads past RLS. Same listing set as the feed: ACTIVE, plus SOLD within
--- the last 24 hours. Scoped to the searcher's campus when campus_filter is set.
+-- the last 24 hours. Scoped to the searcher's institution when university_filter is set (campus is NOT a scope filter — same institution, any campus).
 create or replace function public.search_products(
   query_text text,
   category_name text default 'All',
@@ -88,7 +91,6 @@ as $$
       p.status = 'ACTIVE'
       or (p.status = 'SOLD' and p.updated_at > now() - interval '24 hours')
     )
-    and (prm.campus is null or p.campus = prm.campus)
     and (prm.university is null or p.university_id = prm.university)
     and (category_name = 'All' or p.category = category_name)
     and (max_price is null or p.base_price <= max_price)
@@ -118,7 +120,7 @@ as $$
 $$;
 
 -- Search suggestions: distinct values from listing fields that match what the
--- user typed, scoped to the searcher's campus. Titles first, then condition,
+-- user typed, scoped to the searcher's institution. Titles first, then condition,
 -- specifications, location and campus. The app adds matching categories
 -- client-side (fixed list) and the user's recent searches.
 create or replace function public.search_suggestions(
@@ -152,7 +154,6 @@ as $$
     (select distinct p.title as suggestion, 'title'::text as kind, p.base_price as price
      from public.products p cross join params prm
      where p.status = 'ACTIVE'
-       and (prm.campus is null or p.campus = prm.campus)
        and (prm.university is null or p.university_id = prm.university)
        and (
          p.title ilike '%' || query_text || '%'
@@ -164,7 +165,6 @@ as $$
     (select distinct p.condition as suggestion, 'condition'::text as kind, null::numeric as price
      from public.products p cross join params prm
      where p.status = 'ACTIVE'
-       and (prm.campus is null or p.campus = prm.campus)
        and (prm.university is null or p.university_id = prm.university)
        and p.condition ilike '%' || query_text || '%'
      limit 2)
@@ -172,7 +172,6 @@ as $$
     (select distinct p.specifications as suggestion, 'specification'::text as kind, null::numeric as price
      from public.products p cross join params prm
      where p.status = 'ACTIVE'
-       and (prm.campus is null or p.campus = prm.campus)
        and (prm.university is null or p.university_id = prm.university)
        and p.specifications is not null and p.specifications <> ''
        and p.specifications ilike '%' || query_text || '%'
@@ -181,7 +180,6 @@ as $$
     (select distinct p.specific_location as suggestion, 'location'::text as kind, null::numeric as price
      from public.products p cross join params prm
      where p.status = 'ACTIVE'
-       and (prm.campus is null or p.campus = prm.campus)
        and (prm.university is null or p.university_id = prm.university)
        and p.specific_location is not null and p.specific_location <> ''
        and p.specific_location ilike '%' || query_text || '%'
@@ -190,7 +188,6 @@ as $$
     (select distinct p.campus as suggestion, 'campus'::text as kind, null::numeric as price
      from public.products p cross join params prm
      where p.status = 'ACTIVE'
-       and (prm.campus is null or p.campus = prm.campus)
        and (prm.university is null or p.university_id = prm.university)
        and p.campus ilike '%' || query_text || '%'
      limit 2)

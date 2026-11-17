@@ -16,7 +16,7 @@ import { optimizeImageUrl } from '@/lib/images';
 import { useSavedIds } from '@/shared/hooks/useSavedIds';
 import { usePlatformSettings } from '@/shared/hooks/usePlatformSettings';
 import { useImpressionTracking } from '@/lib/impressions';
-import { imageOutline, schoolOutline, timeOutline, eyeOutline, bookmarkOutline, bookmark, star, flameOutline, megaphoneOutline } from 'ionicons/icons';
+import { imageOutline, locationOutline, timeOutline, eyeOutline, bookmarkOutline, bookmark, star, flameOutline, megaphoneOutline } from 'ionicons/icons';
 import { VanIcon } from '@/shared/Icon/VanIcon';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 
@@ -79,6 +79,10 @@ const BuyerProductCardBase = ({ product, onUnsave }: BuyerProductCardProps) => {
 
   // Institution short name: from the DB list (all institutions, so a stored
   // id still resolves after deactivation); hardcoded list as fallback.
+  // Only a fallback for the card's location line — the line shows the
+  // product's own campus (from the products table) first, so a buyer can
+  // tell which campus the item is on; the institution is the same for
+  // every card in the feed now that scoping is per-institution.
   const { institutions } = useInstitutions();
   const uniShort = institutions.find((u) => u.id === normalizeUniversityId(product.university_id))?.shortName
     ?? getUniversityShortName(product.university_id);
@@ -268,8 +272,8 @@ const BuyerProductCardBase = ({ product, onUnsave }: BuyerProductCardProps) => {
 
         <div className="flex flex-wrap items-center justify-between gap-y-1 gap-x-2 text-[10px] font-bold text-gray-500 tracking-wider mb-2 border-b border-gray-100 dark:border-gray-800 pb-2">
           <div className="flex items-center gap-1 uppercase min-w-0">
-            <IonIcon icon={schoolOutline} className="text-xs flex-shrink-0" />
-            <span className="truncate">{uniShort || product.campus}</span>
+            <IonIcon icon={locationOutline} className="text-xs flex-shrink-0" />
+            <span className="truncate">{product.campus || uniShort}</span>
           </div>
           <div className="flex items-center gap-1 flex-shrink-0">
             <IonIcon icon={timeOutline} className="text-xs" />

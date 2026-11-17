@@ -9,12 +9,14 @@ const corsHeaders = {
 // Your current model stays first. Set the GEMINI_MODEL secret to change it without redeploying.
 // If it fails (wrong name, quota, outage) the function tries the fallback before giving up.
 // 2026-11-11: gemini-2.5-flash is retired (404), so it is no longer the fallback.
-// Primary stays gemini-3.1-flash-lite (the higher free-tier limit is why it was
-// picked); fallback is now gemini-3.8-flash (the model Google's 404 message
-// points to). The lite model was overloaded (503) in the 2026-11-10 logs, so
-// when it is busy the call falls back to 3.8-flash instead of manual review.
+// 2026-11-17: fallback is gemini-3.5-flash-lite, NOT gemini-3.8-flash. Both Lite
+// models share the most generous free-tier limits (15 RPM / 500 requests per
+// day); 3.8-flash only allows 20/day AND 503'd with "high demand" in the
+// 2026-11-17 logs, so it was the weakest link. Primary stays
+// gemini-3.1-flash-lite for the same reason. When the primary is busy the call
+// falls back to 3.5-flash-lite instead of manual review.
 const PRIMARY_MODEL = Deno.env.get('GEMINI_MODEL') ?? 'gemini-3.1-flash-lite';
-const FALLBACK_MODEL = 'gemini-3.8-flash';
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 const GEMINI_TIMEOUT_MS = 15000;
 
 // Service-role client at module scope (the catch block also needs it, to
@@ -157,14 +159,18 @@ async function callGemini(model: string, apiKey: string, prompt: string): Promis
         // pass, and the model's own prompt only rejects its 4 listing
         // rules / 3 message rules, so genuinely dangerous or harassing
         // content that matched none of those rules could be APPROVED.
-        // BLOCK_MEDIUM is the standard middle ground: it blocks content
-        // Google rates as clearly harmful, while ordinary campus content
-        // (kitchen knives, gas cylinders, hostel gear — explicitly allowed
-        // by the prompt) passes. A safety block is already handled below
-        // as a REJECTED decision, never as PENDING_REVIEW.
+        // BLOCK_MEDIUM_AND_ABOVE is the standard middle ground: it blocks
+        // content Google rates as clearly harmful, while ordinary campus
+        // content (kitchen knives, gas cylinders, hostel gear —
+        // explicitly allowed by the prompt) passes. A safety block is
+        // already handled below as a REJECTED decision, never as
+        // PENDING_REVIEW. NOTE: 'BLOCK_MEDIUM' is NOT a valid Gemini
+        // threshold enum — it 400s the whole request, so both models
+        // fail and every listing falls back to manual review. The
+        // valid middle value is BLOCK_MEDIUM_AND_ABOVE.
         safetySettings: [
-          { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_MEDIUM' },
-          { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_MEDIUM' },
+          { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_MEDIUM_AND_ABOVE' },
+          { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_MEDIUM_AND_ABOVE' },
         ],
       }),
       signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
