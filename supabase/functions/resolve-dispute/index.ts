@@ -54,11 +54,15 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // Monnify settlement (copied from release-escrow): a bank transfer settles
-// the same day by 22:00 WAT, a card the next day (T+1, excluding weekends).
+// the same day by 22:00 WAT, a card the next day (T+1, excluding weekends),
+// and a wallet-funded payout at once (the money was already settled when
+// the buyer funded their wallet).
 // Disputes are usually resolved days after payment, so available_at is
 // normally already in the past — the payout is withdrawable at once.
 function settlementTime(paymentMethod: string, paidAt: Date): Date {
-  const isTransfer = String(paymentMethod ?? '').toUpperCase().includes('TRANSFER');
+  const method = String(paymentMethod ?? '').toUpperCase();
+  if (method === 'WALLET') return paidAt;
+  const isTransfer = method.includes('TRANSFER');
   if (isTransfer) {
     const today = new Date(Date.UTC(paidAt.getUTCFullYear(), paidAt.getUTCMonth(), paidAt.getUTCDate(), 21, 0, 0));
     return paidAt.getTime() >= today.getTime() ? paidAt : today;

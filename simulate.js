@@ -6,7 +6,7 @@ const crypto = require('crypto');
 // ==========================================
 const SECRET_KEY = "72WWAS0K0A63RJTLVF9UC9FRBA2EG6VL"; 
 const WEBHOOK_URL = "https://cmwhefqflopywessgcwh.supabase.co/functions/v1/monnify-webhook";
-const ACCOUNT_NUMBER = "0018063244"; 
+const ACCOUNT_NUMBER = "3394130755"; 
 
 // ==========================================
 // 2. THE FAKE MONNIFY PAYLOAD

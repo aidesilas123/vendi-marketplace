@@ -30,7 +30,9 @@ const fetchOrderSlim = async (ref: string) => {
   return { transaction, product };
 };
 
-/** "23h 15m left" / "ends tomorrow, 10:00" for an inspection deadline. */
+/** "23h 15m left" / "1m 23s left" / "ends tomorrow, 10:00" for an inspection deadline.
+    Seconds show while under an hour, so the countdown visibly ticks — the
+    buyer shows this screen to the seller as proof of confirmation. */
 function windowLabel(endsAtIso: string): { left: string; ends: string } {
   const ends = new Date(endsAtIso);
   const ms = ends.getTime() - Date.now();
@@ -39,7 +41,9 @@ function windowLabel(endsAtIso: string): { left: string; ends: string } {
   if (ms <= 0) return { left: 'ended', ends: endsStr };
   const h = Math.floor(ms / 3_600_000);
   const m = Math.floor((ms % 3_600_000) / 60_000);
-  return { left: h > 0 ? `${h}h ${m}m left` : `${m}m left`, ends: endsStr };
+  const s = Math.floor((ms % 60_000) / 1000);
+  if (h > 0) return { left: `${h}h ${m}m left`, ends: endsStr };
+  return { left: `${m}m ${s}s left`, ends: endsStr };
 }
 
 export default function ConfirmReceiptPage() {
@@ -50,7 +54,7 @@ export default function ConfirmReceiptPage() {
   const [agreed, setAgreed] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  // Ticks the "Xh Ym left" label once a minute while the window is running.
+  // Ticks the live countdown every second while the window is running.
   const [, setTick] = useState(0);
 
   // 1) SWR Auth Fetching
@@ -85,12 +89,18 @@ export default function ConfirmReceiptPage() {
   const inspectionEndsAt: string | null = md.inspection_ends_at ?? null;
   const isDisputed = transaction?.status === 'disputed';
   const isDone = transaction && transaction.status !== 'pending';
+  // Released by the sweep: the money has moved, the deal is finished.
+  const isReleased = transaction?.status === 'successful' || transaction?.status === 'completed';
+  // Only the buyer confirms or disputes; the seller sees this page
+  // read-only, as proof the buyer confirmed.
+  const buyerId = (transaction as any)?.buyer_id || (transaction as any)?.user_id;
+  const isBuyer = !!currentUser && !!transaction && currentUser.id === buyerId;
 
   useEffect(() => {
-    if (!inspectionEndsAt || isDisputed) return;
-    const t = window.setInterval(() => setTick((n) => n + 1), 60_000);
+    if (!inspectionEndsAt || isDisputed || isReleased) return;
+    const t = window.setInterval(() => setTick((n) => n + 1), 1_000);
     return () => window.clearInterval(t);
-  }, [inspectionEndsAt, isDisputed]);
+  }, [inspectionEndsAt, isDisputed, isReleased]);
 
   // Confirming starts the 24-hour inspection window — it does NOT move
   // any money. The payout releases automatically when the window expires
@@ -154,9 +164,12 @@ export default function ConfirmReceiptPage() {
 
   const itemPrice = Math.abs(transaction.amount);
 
-  // Already confirmed: show the running window instead of the form.
+  // Already confirmed: the receipt status screen. It renders for BOTH
+  // parties — the buyer shows it to the seller as proof of confirmation —
+  // but only the buyer can act on it (Raise Dispute, while the window runs).
   if (inspectionEndsAt && !isDisputed) {
     const { left, ends } = windowLabel(inspectionEndsAt);
+    const windowEnded = left === 'ended';
     return (
       <div className="w-full min-h-screen bg-gray-50 dark:bg-background text-gray-900 dark:text-white pb-32">
         <header className="sticky top-0 left-0 right-0 z-50 w-full bg-gray-50 dark:bg-background">
@@ -173,35 +186,49 @@ export default function ConfirmReceiptPage() {
         <div className="max-w-2xl mx-auto px-4 mt-2 space-y-6">
           <div className="p-2 text-center mt-4">
             <IonIcon icon={shieldCheckmarkOutline} className="text-6xl text-green-500 mb-3" />
-            <h2 className="text-xl font-black mb-2 text-gray-900 dark:text-white">Receipt confirmed</h2>
+            <h2 className="text-xl font-black mb-2 text-gray-900 dark:text-white">{isReleased ? 'Transaction completed' : 'Receipt confirmed'}</h2>
             {product?.title && (
               <p className="text-orange-500 font-black text-lg mb-3 leading-snug">
                 {product.title} • ₦{itemPrice.toLocaleString()}
               </p>
             )}
+            {/* TEST ONLY — revert the "2-minute" wording below to "24-hour" before launch */}
             <p className="text-gray-500 dark:text-gray-400 font-medium text-[13px] leading-relaxed">
-              {/* TEST ONLY — revert to "24-hour" before launch */}
-              Your 2-minute inspection window is running. The money releases to the seller automatically when it ends, if you do not raise a dispute.
+              {isReleased
+                ? 'The money has been released to the seller. Thank you for using Vendi.'
+                : windowEnded
+                  ? 'The inspection window has ended. The money releases to the seller automatically within 15 minutes.'
+                  : isBuyer
+                    ? 'Your 2-minute inspection window is running. The money releases to the seller automatically when it ends, if you do not raise a dispute.'
+                    : 'The buyer confirmed receipt. The inspection window is running — your payout releases automatically when it ends, if no dispute is raised.'}
             </p>
           </div>
 
-          <div className="flex gap-3 rounded-2xl p-4 bg-orange-50 dark:bg-orange-900/20">
-            <IonIcon icon={timeOutline} className="text-2xl text-orange-500 flex-shrink-0" />
-            <div>
-              <p className="text-sm font-black text-orange-600 dark:text-orange-400">{left}</p>
-              <p className="text-xs text-gray-600 dark:text-gray-400 font-medium leading-relaxed mt-1">
-                Inspection window ends {ends}. If something is wrong with the item, raise a dispute before then — the payout freezes while the admin reviews it.
-              </p>
+          {!isReleased && (
+            <div className="flex gap-3 rounded-2xl p-4 bg-orange-50 dark:bg-orange-900/20">
+              <IonIcon icon={timeOutline} className="text-2xl text-orange-500 flex-shrink-0" />
+              <div>
+                <p className="text-sm font-black text-orange-600 dark:text-orange-400">{windowEnded ? 'Window ended' : left}</p>
+                <p className="text-xs text-gray-600 dark:text-gray-400 font-medium leading-relaxed mt-1">
+                  {windowEnded
+                    ? `Inspection window ended ${ends}. The payout releases automatically within 15 minutes.`
+                    : isBuyer
+                      ? `Inspection window ends ${ends}. If something is wrong with the item, raise a dispute before then — the payout freezes while the admin reviews it.`
+                      : `Inspection window ends ${ends}. If the buyer raises a dispute before then, the payout freezes while an admin reviews it.`}
+                </p>
+              </div>
             </div>
-          </div>
+          )}
 
           <div className="px-2 flex gap-3">
-            <Button
-              onClick={() => router.push(`/dispute?ref=${transaction.reference}`)}
-              className="flex-1 !bg-gray-100 dark:!bg-gray-800 !text-gray-900 dark:!text-white !py-3.5 !rounded-full text-xs font-bold active:scale-[0.98]"
-            >
-              Raise Dispute
-            </Button>
+            {isBuyer && !windowEnded && !isReleased && (
+              <Button
+                onClick={() => router.push(`/dispute?ref=${transaction.reference}`)}
+                className="flex-1 !bg-gray-100 dark:!bg-gray-800 !text-gray-900 dark:!text-white !py-3.5 !rounded-full text-xs font-bold active:scale-[0.98]"
+              >
+                Raise Dispute
+              </Button>
+            )}
             <Button
               onClick={() => router.push(`/order?ref=${transaction.reference}`)}
               className="flex-1 !py-3.5 !rounded-full text-xs font-bold active:scale-[0.98]"
@@ -229,6 +256,23 @@ export default function ConfirmReceiptPage() {
         </p>
         <Button onClick={() => router.push(isDisputed ? `/dispute?ref=${transaction.reference}` : `/order?ref=${transaction.reference}`)} className="mt-6 px-8 !py-3 !rounded-full text-sm">
           {isDisputed ? 'View Dispute' : 'View Order'}
+        </Button>
+      </div>
+    );
+  }
+
+  // The seller can open this page before the buyer confirms, but only the
+  // buyer can confirm: show a waiting state, not the confirm form.
+  if (currentUser && !isBuyer) {
+    return (
+      <div className="w-full h-screen flex flex-col items-center justify-center text-gray-500 pb-20 px-4 text-center bg-gray-50 dark:bg-background">
+        <IonIcon icon={shieldCheckmarkOutline} className="text-5xl mb-4 text-gray-300 dark:text-gray-600" />
+        <p className="text-base font-bold text-gray-800 dark:text-gray-200">Waiting for the buyer to confirm receipt.</p>
+        <p className="text-xs text-gray-400 mt-1 max-w-[260px]">
+          Once the buyer confirms, the inspection window starts and your payout releases automatically when it ends.
+        </p>
+        <Button onClick={() => router.push(`/order?ref=${transaction.reference}`)} className="mt-6 px-8 !py-3 !rounded-full text-sm">
+          View Order
         </Button>
       </div>
     );

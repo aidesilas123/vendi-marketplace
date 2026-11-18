@@ -552,6 +552,7 @@ export default function ProfilePage() {
                     status={product.status}
                     createdAt={product.created_at}
                     imageUrl={product.images?.[0]}
+                    sponsoredUntil={product.sponsored_until}
                     onEdit={(id) => router.push(`/seller?edit=${id}`)}
                     onDelete={(id) => setItemToDelete(id)}
                     onDuplicate={handleDuplicate}

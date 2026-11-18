@@ -199,13 +199,37 @@ export default function BuyPage() {
   // when the order itself flips the listing to SOLD.
   const paymentDone = useRef(false);
 
-  // Sold (including while you sit on this page): tell the user and go back
+  // Sold (including while you sit on this page): show an inline "already
+  // sold" state instead of navigating away. The old version did
+  // router.back() here, and that is what swallowed the success screen on
+  // web: the webhook flips the listing to SOLD the moment the buyer pays,
+  // a product refetch observes it before this page's reconcile finishes
+  // and sets paymentDone, and the guard bounced the buyer back to the
+  // product page. Staying on the page lets the reconcile's router.replace
+  // to the success screen still land; the pay bar is hidden while soldOut,
+  // so a sold item can never be paid for from here.
+  const [soldOut, setSoldOut] = useState(false);
   const soldHandled = useRef(false);
   useEffect(() => {
-    if (product?.status !== 'SOLD' || paymentDone.current || soldHandled.current) return;
+    if (product?.status !== 'SOLD') {
+      // Listed again (or a different product): the sold state no longer applies.
+      if (soldOut) setSoldOut(false);
+      soldHandled.current = false;
+      return;
+    }
+    if (paymentDone.current || soldHandled.current) return;
+    // A payment is in flight for THIS item — the Monnify modal is open or
+    // reconciling (onlinePendingRef set), the wallet is charging
+    // (isProcessingTx), or this page just loaded with a payment reference
+    // in the URL (deep-link return: the effect that claims it runs after
+    // this one, so the param is the only signal on a fresh mount).
+    // That SOLD is the buyer's OWN purchase, not someone else's.
+    // The check sits before soldHandled is set, so a skipped evaluation
+    // doesn't consume the guard.
+    if (onlinePendingRef !== null || isProcessingTx || paymentRefParam) return;
     soldHandled.current = true;
+    setSoldOut(true);
     showToast('Sorry, this item is already sold.', 'error');
-    router.back();
   }, [product?.status, router]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* --------------------------- math (pricing logic) --------------------------- */
@@ -257,6 +281,11 @@ export default function BuyPage() {
   /* --------------------------------- actions ---------------------------------- */
 
   const handleProceedToPin = () => {
+    // Sold while the sheet was open: never start a wallet charge for it.
+    if (soldOut) {
+      showToast('Sorry, this item is already sold.', 'error');
+      return;
+    }
     if (!hasEnoughFunds) {
       router.push('/wallet');
       return;
@@ -300,6 +329,12 @@ export default function BuyPage() {
   // webhook. No system browser, no redirect: the buyer never leaves Vendi.
   const handlePayOnline = async () => {
     if (!product || isProcessingTx) return;
+
+    // Sold while the sheet was open: never start a Monnify charge for it.
+    if (soldOut) {
+      showToast('Sorry, this item is already sold.', 'error');
+      return;
+    }
 
     // A payment is already running for this order — check it instead of
     // starting (and charging) a second one.
@@ -768,6 +803,18 @@ export default function BuyPage() {
         </div>
       </div>
     );
+  } else if (soldOut) {
+    content = (
+      <div className="flex h-full w-full flex-col items-center justify-center pt-32 text-center px-6">
+        <IonIcon icon={warningOutline} className="mb-4 text-6xl text-gray-300" />
+        <p className="font-bold text-gray-800 dark:text-gray-200">This item is already sold.</p>
+        <p className="text-sm text-gray-500 dark:text-gray-400 mt-2 max-w-[280px] leading-relaxed">Someone else completed this purchase. If you just paid for it, your order is in your orders list — the payment is secured in escrow.</p>
+        <div className="mt-6 flex flex-col gap-3 items-center">
+          <Button onClick={() => router.push(`/product?id=${productId}`)} className="px-8 !py-3 !rounded-full text-sm">Back to item</Button>
+          <button onClick={() => router.push('/')} className="text-orange-500 font-bold text-sm">Return to Feed</button>
+        </div>
+      </div>
+    );
   } else {
     content = (
       <>
@@ -930,7 +977,7 @@ export default function BuyPage() {
           the bar is portaled to <body> at z-100, so it paints above in-page sheets and
           would otherwise cover the sheet's bottom buttons (Top Up Wallet). The sheet has
           its own buttons, so the bar is redundant while it is open. */}
-      {ready && barMounted && activeModal === 'none' && !isProcessingTx && createPortal(
+      {ready && barMounted && activeModal === 'none' && !isProcessingTx && !soldOut && createPortal(
           <div className="fixed bottom-0 left-0 right-0 z-[100] bg-white dark:bg-black border-t border-gray-200 dark:border-gray-800 px-4 pt-4 pb-[max(1.5rem,var(--sab))] shadow-[0_-4px_20px_rgba(0,0,0,0.05)] pointer-events-auto">
             <div className="max-w-xl mx-auto relative z-[110]">
               <button

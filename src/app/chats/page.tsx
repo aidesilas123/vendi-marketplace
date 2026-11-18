@@ -584,7 +584,11 @@ function DealRoomChat() {
   useEffect(() => { setPartyOk(false); }, [txRef]);
 
   const txStatus = txData ? effectiveTxStatus(txData) : 'pending';
-  const isDealClosed = txStatus !== 'pending';
+  // A disputed deal is still open: contact stays active through a dispute
+  // so buyer and seller can arrange the return — the same reason the order
+  // page already shows contact details for disputed deals. Only a finished
+  // deal (released, refunded, cancelled) closes the room.
+  const isDealClosed = txStatus !== 'pending' && txStatus !== 'disputed';
 
   /* ------------------------------------------------------------------ */
   /*  Messages via SWR. Server truth lives in the SWR cache; in-flight   */

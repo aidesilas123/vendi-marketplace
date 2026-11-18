@@ -67,14 +67,16 @@ function constantTimeEqual(a: string, b: string): boolean {
 
 // Monnify settlement (copied from release-escrow): a bank transfer
 // settles the same day by 22:00 WAT, a card the next day (T+1,
-// excluding weekends), and a wallet-funded escrow the same day (the
-// money was already settled when the buyer funded their wallet).
+// excluding weekends), and a wallet-funded escrow at once (the money was
+// already settled when the buyer funded their wallet).
 // WAT is UTC+1, so 22:00 WAT = 21:00 UTC.
 function settlementTime(paymentMethod: string, paidAt: Date): Date {
   const method = String(paymentMethod ?? '').toUpperCase();
   if (method === 'WALLET') {
-    const today = new Date(Date.UTC(paidAt.getUTCFullYear(), paidAt.getUTCMonth(), paidAt.getUTCDate(), 21, 0, 0));
-    return paidAt.getTime() >= today.getTime() ? paidAt : today;
+    // Available at once, not held to 22:00 like a bank transfer. paidAt is
+    // the payment time (in the past by release time), so settle_wallet
+    // moves the credit to the withdrawable balance on the next wallet load.
+    return paidAt;
   }
   const isTransfer = method.includes('TRANSFER');
   if (isTransfer) {

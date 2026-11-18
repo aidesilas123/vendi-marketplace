@@ -481,6 +481,12 @@ Deno.serve(async (req) => {
         is_promo: meta.is_promo,
         was_negotiated: meta.was_negotiated,
         provider: 'monnify',
+        // The release sweep reads this to pick the settlement time
+        // (transfer = same day 22:00, card = T+1). Without it a reconciled
+        // escrow falls through to the card branch and the seller waits a
+        // day longer. The webhook stamps the same field from its event;
+        // the verify response carries it too.
+        payment_method: verified.paymentMethod ?? null,
         payment_reference: paymentReference,
         gateway_fee: meta.gateway_fee,
         gateway_total: gatewayTotal,

@@ -61,7 +61,7 @@ Deno.serve(async (req) => {
     // 3. Find the original pending transaction to verify ownership
     const { data: transaction, error: txError } = await supabase
       .from('transactions')
-      .select('user_id, seller_id, product_id, status, title')
+      .select('user_id, seller_id, product_id, status, title, metadata')
       .eq('reference', transactionRef)
       .eq('type', 'escrow_hold')
       .single();
@@ -78,6 +78,16 @@ Deno.serve(async (req) => {
     // You can only dispute a pending transaction
     if (transaction.status !== 'pending') {
       throw new Error(`Cannot dispute a transaction that is already ${transaction.status}`);
+    }
+
+    // The inspection window is the only time a dispute can be raised. Without
+    // this, a dispute raised in the gap between window end and the release
+    // sweep (up to 15 min) would still be accepted — the deal is still
+    // 'pending' until the sweep releases it. No window yet (not confirmed)
+    // keeps the old behaviour: the button is still shown pre-confirm.
+    const inspectionEndsAt = (transaction as any)?.metadata?.inspection_ends_at as string | undefined;
+    if (inspectionEndsAt && new Date(inspectionEndsAt).getTime() <= Date.now()) {
+      throw new Error('The inspection window has ended. Disputes can only be raised while the window is open.');
     }
 
     // 4. Update the transaction status to 'disputed' to freeze the auto-cancel timer (atomic: only if still 'pending')

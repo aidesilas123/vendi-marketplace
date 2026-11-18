@@ -2,7 +2,6 @@
 // src/shared/Card/TransactionCard.tsx
 
 import React from 'react';
-import { useRouter } from 'next/navigation';
 import { IonIcon } from '@/shared/Icon/Icon';
 import { 
   arrowDownOutline, 
@@ -21,18 +20,15 @@ interface TransactionCardProps {
 }
 
 export const TransactionCard: React.FC<TransactionCardProps> = ({ tx, onClick }) => {
-  const router = useRouter();
   const isDisputed = tx.status === 'disputed';
   // _isSale is set by the transactions page for escrow rows where I'm the seller.
   const isSale = !!tx._isSale;
   const isCompletedStatus = tx.status === 'completed' || tx.status === 'successful' || tx.status === 'success';
 
-  // A disputed order skips the order details and opens the dispute progress page
+  // Every row opens the order details page — including disputed orders.
+  // The order page already has the dispute button, so the dispute page is
+  // one tap away from there instead of being the landing page.
   const handleClick = () => {
-    if (isDisputed && tx.reference) {
-      router.push(`/dispute?ref=${encodeURIComponent(tx.reference)}`);
-      return;
-    }
     onClick?.();
   };
 

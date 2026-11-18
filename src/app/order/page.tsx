@@ -217,6 +217,10 @@ export default function OrderDetails() {
 
   // The 24-hour inspection window (stamped when the buyer confirms receipt).
   const inspectionEndsAt: string | null = (transaction?.metadata as any)?.inspection_ends_at ?? null;
+  // The window has ended when the stamped deadline has passed. The existing
+  // once-a-minute tick below re-renders this page, so the label, the banner
+  // and the Raise Dispute button flip without a refresh.
+  const windowEnded = inspectionEndsAt ? new Date(inspectionEndsAt).getTime() <= Date.now() : false;
   // A sponsorship / verification fee is not a product order: no item, no
   // seller, no delivery. It gets a receipt view, not the order layout.
   const isFeeTx = !!transaction && (/^(MONFEE|VERFEE)-/.test(String(transaction.reference)) || !transaction.product_id);
@@ -418,9 +422,20 @@ export default function OrderDetails() {
     : isCompleted ? 'text-green-500'
     : 'text-red-500';
 
-  // The seller's "pending" is money secured, not goods awaited.
+  // 'successful' is what release-due-escrows stamps — show it as Completed,
+  // never the raw status string. While the inspection is running the buyer
+  // already has the item, so "Awaiting Delivery" is wrong: the money is
+  // what is awaited now.
   const statusLabel =
-    status === 'pending' ? (isSeller ? 'Payment Secured' : 'Awaiting Delivery') : status;
+    isCompleted ? 'Completed'
+    : status === 'pending'
+      ? inspectionEndsAt
+        ? windowEnded
+          ? 'Awaiting Release'
+          : (isSeller ? 'Payment Secured' : 'In Inspection')
+        : (isSeller ? 'Payment Secured' : 'Awaiting Delivery')
+      : status === 'disputed' ? 'Disputed'
+      : status;
   const isDisputed = status === 'disputed';
 
   const disabledBtn = 'opacity-40 cursor-not-allowed pointer-events-none';
@@ -525,12 +540,14 @@ export default function OrderDetails() {
               <IonIcon icon={timeOutline} className="text-2xl text-orange-500 flex-shrink-0" />
               <div>
                 <p className="text-sm font-black text-orange-600 dark:text-orange-400">
-                  Inspection window — {windowLeftLabel(inspectionEndsAt)}
+                  {windowEnded ? 'Inspection window — ended' : `Inspection window — ${windowLeftLabel(inspectionEndsAt)}`}
                 </p>
                 <p className="text-xs text-gray-600 dark:text-gray-400 font-medium leading-relaxed mt-1">
-                  {isSeller
-                    ? 'The buyer confirmed receipt. Your payout releases automatically when the window ends, if no dispute is raised.'
-                    : 'You confirmed receipt. The money releases to the seller automatically when the window ends, if you raise no dispute. Something wrong? Raise a dispute before then — the payout freezes while the admin reviews it.'}
+                  {windowEnded
+                    ? 'The window has ended. The payout releases automatically within 15 minutes.'
+                    : isSeller
+                      ? 'The buyer confirmed receipt. Your payout releases automatically when the window ends, if no dispute is raised.'
+                      : 'You confirmed receipt. The money releases to the seller automatically when the window ends, if you raise no dispute. Something wrong? Raise a dispute before then — the payout freezes while the admin reviews it.'}
                 </p>
               </div>
             </div>
@@ -742,7 +759,9 @@ export default function OrderDetails() {
           <div className="max-w-2xl mx-auto space-y-3">
             {inspectionEndsAt ? (
               <p className="text-center text-xs font-bold text-orange-500">
-                Inspection window — {windowLeftLabel(inspectionEndsAt)} · the money releases automatically if no dispute is raised
+                {windowEnded
+                  ? 'Inspection window ended · the money releases to the seller within 15 minutes'
+                  : `Inspection window — ${windowLeftLabel(inspectionEndsAt)} · the money releases automatically if no dispute is raised`}
               </p>
             ) : (
               <Button
@@ -753,11 +772,13 @@ export default function OrderDetails() {
               </Button>
             )}
 
-            <div className="flex gap-3">
-              <button onClick={() => router.push(`/dispute?ref=${transaction.reference}`)} className="flex-1 !bg-gray-100 dark:!bg-gray-800/60 text-gray-600 dark:text-gray-300 font-bold !py-3 !rounded-full text-sm transition-all active:scale-[0.98]">
-                Raise Dispute
-              </button>
-            </div>
+            {(!inspectionEndsAt || !windowEnded) && (
+              <div className="flex gap-3">
+                <button onClick={() => router.push(`/dispute?ref=${transaction.reference}`)} className="flex-1 !bg-gray-100 dark:!bg-gray-800/60 text-gray-600 dark:text-gray-300 font-bold !py-3 !rounded-full text-sm transition-all active:scale-[0.98]">
+                  Raise Dispute
+                </button>
+              </div>
+            )}
           </div>
         </div>,
         document.body
