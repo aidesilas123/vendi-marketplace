@@ -31,7 +31,12 @@ const corsHeaders = {
 };
 
 // The inspection window: 24 hours, flat, for every seller.
-const INSPECTION_WINDOW_MS = 24 * 60 * 60 * 1000;
+// TEST ONLY (2026-11-18): 2 minutes so the flow can be tested end to end.
+// REVERT BEFORE LAUNCH: back to 24 * 60 * 60 * 1000, and restore the
+// "24-hour" wording in the seller push below and in the app
+// (src/app/order/confirm/page.tsx, src/app/order/page.tsx,
+// src/app/dispute/page.tsx — grep for "2-minute").
+const INSPECTION_WINDOW_MS = 2 * 60 * 1000;
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -148,15 +153,16 @@ Deno.serve(async (req) => {
       return json({ success: false, error: 'This order was already confirmed or processed' }, 409);
     }
 
-    // Tell the seller: the buyer confirmed, the 24-hour clock is running,
-    // and the payout lands automatically if no dispute is raised.
+    // Tell the seller: the buyer confirmed, the 2-minute clock is running
+    // (TEST ONLY — normally 24 hours), and the payout lands automatically
+    // if no dispute is raised.
     const itemTitle = String(transaction.title ?? '').replace('Escrow Hold: ', '') || 'your item';
     if (transaction.seller_id) {
       await sendPush(supabaseUrl, serviceRoleKey, {
         userId: transaction.seller_id,
         type: 'order',
         title: 'Buyer confirmed receipt',
-        body: `The 24-hour inspection window has started for "${itemTitle}". Your payout releases automatically if no dispute is raised.`,
+        body: `The 2-minute inspection window has started for "${itemTitle}". Your payout releases automatically if no dispute is raised.`,
         route: `/order?ref=${transactionRef}`,
         data: { transaction_ref: transactionRef, reference: transactionRef },
       });

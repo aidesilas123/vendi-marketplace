@@ -180,7 +180,8 @@ export default function ConfirmReceiptPage() {
               </p>
             )}
             <p className="text-gray-500 dark:text-gray-400 font-medium text-[13px] leading-relaxed">
-              Your 24-hour inspection window is running. The money releases to the seller automatically when it ends, if you do not raise a dispute.
+              {/* TEST ONLY — revert to "24-hour" before launch */}
+              Your 2-minute inspection window is running. The money releases to the seller automatically when it ends, if you do not raise a dispute.
             </p>
           </div>
 
@@ -266,13 +267,14 @@ export default function ConfirmReceiptPage() {
             </p>
           </div>
 
-          {/* WHAT HAPPENS NEXT — the 24-hour inspection window, in plain language */}
+          {/* WHAT HAPPENS NEXT — the inspection window, in plain language.
+              TEST ONLY: 2 minutes — revert all "2-minute" wording below to "24-hour" before launch. */}
           <div className="px-2 space-y-4">
             <p className="text-[10px] text-gray-500 dark:text-gray-400 font-bold uppercase tracking-widest">What happens next</p>
             {[
-              { icon: shieldCheckmarkOutline, title: 'A 24-hour inspection window starts', sub: 'Confirming starts the clock — it does not pay the seller yet.' },
-              { icon: timeOutline, title: 'The money releases automatically', sub: 'If you raise no dispute in 24 hours, the payout goes to the seller on its own. You do not need to do anything else.' },
-              { icon: chatbubbleEllipsesOutline, title: 'Something wrong? Raise a dispute', sub: 'You can dispute any time inside the 24 hours. The payout freezes and an admin reviews it — the money stays held until the admin decides.' },
+              { icon: shieldCheckmarkOutline, title: 'A 2-minute inspection window starts', sub: 'Confirming starts the clock — it does not pay the seller yet.' },
+              { icon: timeOutline, title: 'The money releases automatically', sub: 'If you raise no dispute in 2 minutes, the payout goes to the seller on its own. You do not need to do anything else.' },
+              { icon: chatbubbleEllipsesOutline, title: 'Something wrong? Raise a dispute', sub: 'You can dispute any time inside the 2 minutes. The payout freezes and an admin reviews it — the money stays held until the admin decides.' },
             ].map((step, i) => (
               <div key={i} className="flex items-start gap-3">
                 <div className="w-9 h-9 rounded-full bg-orange-500/10 flex items-center justify-center shrink-0">
@@ -295,7 +297,7 @@ export default function ConfirmReceiptPage() {
               className="w-5 h-5 mt-0.5 rounded-md border-gray-400 text-orange-500 focus:ring-orange-500 bg-transparent"
             />
             <span className="text-xs font-bold text-gray-600 dark:text-gray-300 leading-relaxed">
-              I confirm that I have received and inspected the item, and I understand the 24-hour inspection window starts now.
+              I confirm that I have received and inspected the item, and I understand the 2-minute inspection window starts now.
             </span>
           </label>
 

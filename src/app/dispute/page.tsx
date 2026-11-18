@@ -122,11 +122,12 @@ async function uploadEvidenceFile(file: File): Promise<string> {
 }
 
 function windowLabel(endsAtIso: string): string {
+  // TEST ONLY — revert "2-minute" to "24-hour" before launch.
   const ms = new Date(endsAtIso).getTime() - Date.now();
-  if (ms <= 0) return 'The 24-hour window has ended';
+  if (ms <= 0) return 'The 2-minute window has ended';
   const h = Math.floor(ms / 3_600_000);
   const m = Math.floor((ms % 3_600_000) / 60_000);
-  return h > 0 ? `${h}h ${m}m left of the 24-hour window` : `${m}m left of the 24-hour window`;
+  return h > 0 ? `${h}h ${m}m left of the 2-minute window` : `${m}m left of the 2-minute window`;
 }
 
 function RaiseDisputeForm({
@@ -254,7 +255,7 @@ function RaiseDisputeForm({
               {inspectionEndsAt
                 ? inWindow
                   ? windowLabel(inspectionEndsAt)
-                  : 'The 24-hour window has ended'
+                  : 'The 2-minute window has ended' // TEST ONLY — revert to "24-hour" before launch
                 : 'You have not confirmed receipt yet'}
             </p>
             <p className="text-xs text-gray-600 dark:text-gray-400 font-medium leading-relaxed mt-1">

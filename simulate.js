@@ -6,7 +6,7 @@ const crypto = require('crypto');
 // ==========================================
 const SECRET_KEY = "72WWAS0K0A63RJTLVF9UC9FRBA2EG6VL"; 
 const WEBHOOK_URL = "https://cmwhefqflopywessgcwh.supabase.co/functions/v1/monnify-webhook";
-const ACCOUNT_NUMBER = "3394130755"; 
+const ACCOUNT_NUMBER = "0018063244"; 
 
 // ==========================================
 // 2. THE FAKE MONNIFY PAYLOAD
@@ -15,7 +15,7 @@ const payload = JSON.stringify({
   eventType: "SUCCESSFUL_TRANSACTION",
   eventData: {
     paymentStatus: "PAID",
-    settlementAmount: 1000, 
+    settlementAmount: 20000, 
     transactionReference: "TEST_TX_" + Date.now(), // Random unique reference
     destinationAccountInformation: {
       accountNumber: ACCOUNT_NUMBER

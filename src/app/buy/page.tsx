@@ -411,55 +411,66 @@ export default function BuyPage() {
           setOnlinePendingRef(null);
           setActiveModal('none');
 
-          // Exact numbers from the reconcile; fallback to the local math.
-          const itemAmount = Number(negotiatedOffer || product?.base_price || 0);
-          const totalChargePaid = Number(data.total_charge ?? totalCharge);
-          const sellerNet = Number(data.seller_net ?? itemAmount);
-          const productImage = (product as any)?.images?.[0] || '';
+          // Notifications now come from the server, exactly once, at the
+          // escrow claim — a re-run answers already:true and notifies
+          // nobody. This client only covers the gap: an old server (no
+          // `notified` field), or a server push that failed
+          // (`notified: false`). Never on an already-processed payment —
+          // notifying there is what duplicated "Payment secured in
+          // escrow" on every re-reconcile.
+          const serverNotified = data.notified === true;
+          const serverNotifyFailed = data.notified === false;
+          if ((!data.already && !serverNotified) || serverNotifyFailed) {
+            // Exact numbers from the reconcile; fallback to the local math.
+            const itemAmount = Number(negotiatedOffer || product?.base_price || 0);
+            const totalChargePaid = Number(data.total_charge ?? totalCharge);
+            const sellerNet = Number(data.seller_net ?? itemAmount);
+            const productImage = (product as any)?.images?.[0] || '';
 
-          // Sold -> seller (same words as the wallet path)
-          if (product?.seller_id && product.seller_id !== userId) {
-            void (async () => {
-              let buyerName = 'A buyer';
-              try {
-                const { data: buyer } = await supabase.from('users').select('full_name').eq('id', userId).maybeSingle();
-                if (buyer?.full_name) buyerName = buyer.full_name.split(' ')[0];
-              } catch { /* name is a nicety, never block the notification */ }
-              await notify({
-                userId: product.seller_id,
-                type: 'order',
-                title: `Your "${product.title}" has been sold!`,
-                body: `${buyerName} has paid — your payout of ₦${sellerNet.toLocaleString()} is secured in escrow. Chat them to arrange inspection and delivery; once they confirm receipt, the payout will be released to your wallet.`,
+            // Sold -> seller (same words as the wallet path)
+            if (product?.seller_id && product.seller_id !== userId) {
+              void (async () => {
+                let buyerName = 'A buyer';
+                try {
+                  const { data: buyer } = await supabase.from('users').select('full_name').eq('id', userId).maybeSingle();
+                  if (buyer?.full_name) buyerName = buyer.full_name.split(' ')[0];
+                } catch { /* name is a nicety, never block the notification */ }
+                await notify({
+                  userId: product.seller_id,
+                  type: 'order',
+                  title: `Your "${product.title}" has been sold!`,
+                  body: `${buyerName} has paid — your payout of ₦${sellerNet.toLocaleString()} is secured in escrow. Chat them to arrange inspection and delivery; once they confirm receipt, the payout will be released to your wallet.`,
+                  route: `/order?ref=${data.reference}`,
+                  data: {
+                    amount: String(sellerNet),
+                    itemTitle: product.title,
+                    counterparty: buyerName,
+                    reference: data.reference,
+                    transaction_ref: data.reference,
+                    detail: `Your payout is ₦${sellerNet.toLocaleString()}`,
+                  },
+                  imageUrl: productImage || undefined,
+                });
+              })();
+            }
+
+            // Escrow hold -> buyer (same words as the wallet path)
+            if (userId) {
+              void notify({
+                userId,
+                type: 'wallet',
+                title: 'Payment secured in escrow',
+                body: `Your ₦${totalChargePaid.toLocaleString()} for "${product?.title}" is held safely. It goes to the seller only after you confirm receipt.`,
                 route: `/order?ref=${data.reference}`,
                 data: {
-                  amount: String(sellerNet),
-                  itemTitle: product.title,
-                  counterparty: buyerName,
+                  amount: String(totalChargePaid),
+                  direction: 'debit',
+                  itemTitle: product?.title ?? '',
                   reference: data.reference,
-                  transaction_ref: data.reference,
-                  detail: `Your payout is ₦${sellerNet.toLocaleString()}`,
                 },
                 imageUrl: productImage || undefined,
               });
-            })();
-          }
-
-          // Escrow hold -> buyer (same words as the wallet path)
-          if (userId) {
-            void notify({
-              userId,
-              type: 'wallet',
-              title: 'Payment secured in escrow',
-              body: `Your ₦${totalChargePaid.toLocaleString()} for "${product?.title}" is held safely. It goes to the seller only after you confirm receipt.`,
-              route: `/order?ref=${data.reference}`,
-              data: {
-                amount: String(totalChargePaid),
-                direction: 'debit',
-                itemTitle: product?.title ?? '',
-                reference: data.reference,
-              },
-              imageUrl: productImage || undefined,
-            });
+            }
           }
 
           globalMutate(['product', product.id]);
@@ -662,6 +673,11 @@ export default function BuyPage() {
     if (deepLinkReconciledRef.current === paymentRefParam) return;
     deepLinkReconciledRef.current = paymentRefParam;
     setOnlinePendingRef(paymentRefParam);
+    // Strip the reference from the URL so pressing back to this page can't
+    // reconcile (and re-notify) the same payment a second time.
+    const url = new URL(window.location.href);
+    url.searchParams.delete('paymentReference');
+    window.history.replaceState({}, '', url.toString());
     void reconcileOnlinePayment(paymentRefParam);
   }, [ready, paymentRefParam]); // eslint-disable-line react-hooks/exhaustive-deps
 

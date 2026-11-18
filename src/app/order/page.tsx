@@ -474,7 +474,7 @@ export default function OrderDetails() {
                 <h2 className="text-xl font-black tracking-tight text-gray-900 dark:text-white">Your item has been sold!</h2>
                 <p className="text-sm text-gray-600 dark:text-gray-300 mt-1 leading-relaxed">
                   {buyerFirstName} has paid — your payout is <span className="font-bold text-gray-900 dark:text-white">₦{sellerPayout}</span>
-                  {sellerFee > 0 ? ` (after the ₦${sellerFee.toLocaleString()} Vendi fee)` : ''}, released 24 hours after they confirm receipt, if no dispute is raised.
+                  {sellerFee > 0 ? ` (after the ₦${sellerFee.toLocaleString()} Vendi fee)` : ''}, released 2 minutes after they confirm receipt, if no dispute is raised. {/* TEST ONLY — revert to "24 hours" before launch */}
                 </p>
               </div>
             </div>
@@ -599,7 +599,7 @@ export default function OrderDetails() {
               {[
                 { icon: chatbubbleEllipsesOutline, title: `Chat ${buyerFirstName}`, sub: 'Arrange inspection and agree on a meetup spot.' },
                 { icon: checkmarkCircle, title: 'Buyer confirms receipt', sub: 'They confirm in the app after inspecting the item.' },
-                { icon: timeOutline, title: '24-hour inspection window', sub: 'The buyer can still raise a dispute in this time. No dispute? The payout releases on its own.' },
+                { icon: timeOutline, title: '2-minute inspection window', sub: 'The buyer can still raise a dispute in this time. No dispute? The payout releases on its own.' }, // TEST ONLY — revert to "24-hour" before launch
                 { icon: walletOutline, title: 'You get paid', sub: `₦${sellerPayout} is released to your wallet.` },
               ].map((step, i) => (
                 <div key={i} className="flex items-start gap-3">

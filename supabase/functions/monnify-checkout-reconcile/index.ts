@@ -28,6 +28,17 @@
 // 'pending'). A second run — webhook retry, app retry, or both at once —
 // sees the new status and returns the stored outcome instead of acting.
 //
+// Notifications: the buyer ("Payment secured in escrow") and seller
+// ("Your ... has been sold!") notifications are sent HERE, once, by the
+// run that claims the escrow (see notifyEscrowParties) — never from the
+// app. The app used to notify on every reconcile, but reconcile returns
+// success for an ALREADY-paid checkout too, so a re-run (payment-return
+// deep link, back navigation) re-sent both notifications. The claim
+// update below is the single-writer point, so notifying right after it
+// is exactly-once; re-runs return already:true and notify nobody. The
+// checkout row's metadata.notified records whether the server push
+// landed, so the app can cover a failed server push (see the buy page).
+//
 // GET (no body): the landing page Monnify redirects the buyer's browser to
 // after payment (the initialize function sets this URL as redirectUrl).
 // It bounces the browser back into the app via the
@@ -142,6 +153,76 @@ const ok = (body: Record<string, unknown>, status = 200) =>
     status,
   });
 
+/** One send-push call (server-to-server, service-role auth). Returns true
+ *  when the notification row was stored. Never throws. */
+async function pushOnce(supabaseUrl: string, supabaseKey: string, payload: Record<string, unknown>): Promise<boolean> {
+  try {
+    const res = await fetch(`${supabaseUrl}/functions/v1/send-push`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${supabaseKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) {
+      console.warn('Escrow notify failed:', res.status, (await res.text().catch(() => '')).slice(0, 200));
+      return false;
+    }
+    const body = await res.json().catch(() => ({}));
+    return body?.stored === true;
+  } catch (e) {
+    console.warn('Escrow notify threw:', e);
+    return false;
+  }
+}
+
+/** Notifies the buyer ("Payment secured in escrow") and, when the seller is
+ *  someone else, the seller ("Your ... has been sold!") — the same words
+ *  the buy page used to send. Call only from the run that claims the
+ *  escrow, so each party is notified exactly once. Returns true when both
+ *  notifications were stored. Never throws — a failed push must never fail
+ *  the reconcile (the money already moved; the app covers a false return
+ *  when it sees notified: false). */
+async function notifyEscrowParties(
+  supabase: any,
+  supabaseUrl: string,
+  supabaseKey: string,
+  args: { buyerId: string; sellerId: string | null; product: any; totalCharge: number; sellerNet: number; orderRef: string },
+): Promise<boolean> {
+  try {
+    const { buyerId, sellerId, product, totalCharge, sellerNet, orderRef } = args;
+    if (!product?.title) return false;
+    let buyerName = 'A buyer';
+    try {
+      const { data: buyer } = await supabase.from('users').select('full_name').eq('id', buyerId).maybeSingle();
+      if (buyer?.full_name) buyerName = String(buyer.full_name).split(' ')[0];
+    } catch { /* name is a nicety, never block the notification */ }
+    const naira = (n: number) => `₦${Number(n).toLocaleString()}`;
+    const buyerOk = await pushOnce(supabaseUrl, supabaseKey, {
+      user_id: buyerId,
+      type: 'wallet',
+      title: 'Payment secured in escrow',
+      body: `Your ${naira(totalCharge)} for "${product.title}" is held safely. It goes to the seller only after you confirm receipt.`,
+      route: `/order?ref=${orderRef}`,
+      data: { amount: String(totalCharge), direction: 'debit', itemTitle: product.title, reference: orderRef },
+    });
+    let sellerOk = true;
+    if (sellerId && sellerId !== buyerId) {
+      sellerOk = await pushOnce(supabaseUrl, supabaseKey, {
+        user_id: sellerId,
+        type: 'order',
+        title: `Your "${product.title}" has been sold!`,
+        body: `${buyerName} has paid — your payout of ${naira(sellerNet)} is secured in escrow. Chat them to arrange inspection and delivery; once they confirm receipt, the payout will be released to your wallet.`,
+        route: `/order?ref=${orderRef}`,
+        data: { amount: String(sellerNet), itemTitle: product.title, counterparty: buyerName, reference: orderRef, transaction_ref: orderRef, detail: `Your payout is ${naira(sellerNet)}` },
+      });
+    }
+    return buyerOk && sellerOk;
+  } catch (e) {
+    console.warn('Escrow notify threw:', e);
+    return false;
+  }
+}
+
 Deno.serve(async (req) => {
   const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
   const supabaseKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
@@ -220,6 +301,9 @@ Deno.serve(async (req) => {
     const sellerNet = Number(meta.item_price ?? 0) - Number(meta.seller_fee_owed ?? 0);
 
     // Already decided — return the stored outcome (safe to call twice).
+    // `notified` is the server-push flag from the claiming run (absent on
+    // rows claimed before this deploy): the app notifies only when the
+    // server says it tried and failed, never on a re-run.
     if (row.status === 'successful') {
       return ok({
         success: true,
@@ -227,6 +311,7 @@ Deno.serve(async (req) => {
         reference: meta.escrow_reference ?? paymentReference,
         total_charge: totalCharge,
         seller_net: sellerNet,
+        notified: meta.notified,
       });
     }
     if (row.status === 'failed') {
@@ -306,7 +391,7 @@ Deno.serve(async (req) => {
     // the buyer gets a full refund (step 4).
     const { data: product } = await supabase
       .from('products')
-      .select('id, title, status')
+      .select('id, title, status, images')
       .eq('id', row.product_id)
       .maybeSingle();
 
@@ -322,17 +407,36 @@ Deno.serve(async (req) => {
     if (existingEscrow) {
       // An escrow row only exists when the product was claimed for this
       // payment (the claim runs before the insert below), so this is ours.
-      // Claim this row now.
-      await supabase.from('transactions').update({
+      // Claim this row now — only the run that actually claims it notifies:
+      // a previous run crashed after creating the escrow but before
+      // claiming it, so no notification was sent yet.
+      const { data: claimedExisting } = await supabase.from('transactions').update({
         status: 'successful',
         metadata: { ...meta, escrow_created: true, escrow_reference: existingEscrow.reference },
-      }).eq('id', row.id).eq('status', 'pending');
+      }).eq('id', row.id).eq('status', 'pending').select('id');
+      let notifiedExisting: boolean | undefined;
+      if (claimedExisting && claimedExisting.length > 0 && product) {
+        notifiedExisting = await notifyEscrowParties(supabase, supabaseUrl, supabaseKey, {
+          buyerId: row.user_id,
+          sellerId: row.seller_id,
+          product,
+          totalCharge,
+          sellerNet,
+          orderRef: existingEscrow.reference,
+        });
+        if (notifiedExisting) {
+          await supabase.from('transactions').update({
+            metadata: { ...meta, escrow_created: true, escrow_reference: existingEscrow.reference, notified: true },
+          }).eq('id', row.id);
+        }
+      }
       return ok({
         success: true,
         already: true,
         reference: existingEscrow.reference,
         total_charge: totalCharge,
         seller_net: sellerNet,
+        notified: notifiedExisting,
       });
     }
 
@@ -409,12 +513,33 @@ Deno.serve(async (req) => {
           reference: fresh.metadata?.escrow_reference ?? orderRef,
           total_charge: totalCharge,
           seller_net: sellerNet,
+          notified: fresh.metadata?.notified,
         });
       }
       return ok({ refunded: true, already: true });
     }
 
-    return ok({ success: true, reference: orderRef, total_charge: totalCharge, seller_net: sellerNet });
+    // This run claimed the escrow — notify both parties exactly once, here.
+    // A re-run sees the row as successful and returns already:true without
+    // notifying, so the buy page can never re-send these (the duplicate
+    // "Payment secured in escrow" bug). Best-effort: a failed push never
+    // fails the reconcile — the row's notified flag stays unset and the app
+    // covers it when it sees notified: false.
+    const notified = await notifyEscrowParties(supabase, supabaseUrl, supabaseKey, {
+      buyerId: row.user_id,
+      sellerId: row.seller_id,
+      product,
+      totalCharge,
+      sellerNet,
+      orderRef,
+    });
+    if (notified) {
+      await supabase.from('transactions').update({
+        metadata: { ...meta, escrow_created: true, escrow_reference: orderRef, notified: true },
+      }).eq('id', row.id);
+    }
+
+    return ok({ success: true, reference: orderRef, total_charge: totalCharge, seller_net: sellerNet, notified });
   } catch (error: any) {
     console.error('Monnify checkout reconcile error:', error);
     return new Response(JSON.stringify({ error: error.message }), {
