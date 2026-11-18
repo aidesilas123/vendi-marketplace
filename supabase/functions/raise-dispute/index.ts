@@ -5,6 +5,36 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
 };
 
+/** Best-effort push to one user (service-role call into send-push).
+    A failed push is logged, never thrown — the dispute is already
+    recorded, so a notification failure must never fail the raise. */
+async function sendPush(
+  supabaseUrl: string,
+  serviceRoleKey: string,
+  args: { userId: string; type: string; title: string; body: string; route: string; data?: Record<string, string> },
+) {
+  try {
+    const res = await fetch(`${supabaseUrl}/functions/v1/send-push`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${serviceRoleKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        user_id: args.userId,
+        type: args.type,
+        title: args.title,
+        body: args.body,
+        route: args.route,
+        data: args.data ?? {},
+      }),
+    });
+    if (!res.ok) console.error('[raise-dispute] send-push failed:', res.status, await res.text());
+  } catch (e) {
+    console.error('[raise-dispute] send-push threw:', e);
+  }
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
@@ -31,7 +61,7 @@ Deno.serve(async (req) => {
     // 3. Find the original pending transaction to verify ownership
     const { data: transaction, error: txError } = await supabase
       .from('transactions')
-      .select('user_id, seller_id, product_id, status')
+      .select('user_id, seller_id, product_id, status, title')
       .eq('reference', transactionRef)
       .eq('type', 'escrow_hold')
       .single();
@@ -89,6 +119,25 @@ Deno.serve(async (req) => {
         .eq('reference', transactionRef)
         .eq('status', 'disputed');
       throw new Error('Failed to log dispute record');
+    }
+
+    // Tell the seller: a dispute was raised, the payout is frozen until
+    // an admin decides. Best effort — never fails the raise.
+    if (transaction.seller_id && transaction.seller_id !== user.id) {
+      const itemTitle = String((transaction as any).title ?? '').replace('Escrow Hold: ', '') || 'your item';
+      let buyerName = 'The buyer';
+      try {
+        const { data: buyer } = await supabase.from('users').select('full_name').eq('id', user.id).maybeSingle();
+        if (buyer?.full_name) buyerName = String(buyer.full_name).split(' ')[0];
+      } catch { /* name is a nicety, never block the notification */ }
+      await sendPush(supabaseUrl, supabaseKey, {
+        userId: transaction.seller_id,
+        type: 'order',
+        title: `A dispute was raised on "${itemTitle}"`,
+        body: `${buyerName} raised a dispute on "${itemTitle}". The payout is frozen while an admin reviews it — the money stays held until the admin decides.`,
+        route: `/order?ref=${transactionRef}`,
+        data: { transaction_ref: transactionRef, reference: transactionRef },
+      });
     }
 
     return new Response(

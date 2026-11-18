@@ -403,8 +403,19 @@ export default function DisputePage() {
   }, [isLoading, detail, router]);
 
   const backToOrder = () => {
-    if (txRef) router.push(`/order?ref=${txRef}`);
-    else router.back();
+    // Go BACK through history, never push a new order entry: pushing here
+    // is what looped order <-> dispute forever — the order page's back is
+    // router.back(), so each dispute-back stacked another order on top
+    // and the transactions list was never reached. Only push when the
+    // dispute page was opened directly with nothing behind it (deep link
+    // / notification tap), so back still lands on the order then.
+    if (typeof window !== 'undefined' && window.history.length > 1) {
+      router.back();
+    } else if (txRef) {
+      router.push(`/order?ref=${txRef}`);
+    } else {
+      router.push('/');
+    }
   };
 
   if (isLoading || detail === undefined) {

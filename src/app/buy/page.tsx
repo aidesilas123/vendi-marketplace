@@ -474,7 +474,10 @@ export default function BuyPage() {
           }
 
           globalMutate(['product', product.id]);
-          router.push(`/order?ref=${data.reference}`);
+          // Success screen, not the order straight away: the buy page is
+          // replaced (not pushed), so pressing back never lands back on
+          // this sold item — and never re-runs the reconcile.
+          router.replace(`/buy/success?ref=${data.reference}`);
           return;
         }
 
@@ -653,7 +656,7 @@ export default function BuyPage() {
       mutateWallet();
       globalMutate(['product', product.id]);
 
-      router.push(`/order?ref=${data.reference || 'ESC-63510822'}`);
+      router.replace(`/buy/success?ref=${data.reference || 'ESC-63510822'}`);
 
     } catch (error: any) {
       showToast(error.message, 'error');
