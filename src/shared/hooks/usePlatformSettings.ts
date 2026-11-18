@@ -34,9 +34,14 @@ export function usePlatformSettings(universityId?: string | null) {
     ['platform-settings', slug || null],
     ([, uni]) => resolveInstitutionSettings(supabase, uni),
     {
-      revalidateOnFocus: false,
-      revalidateOnReconnect: false,
-      dedupingInterval: 5 * 60 * 1000,
+      // The fee is live data: it must track the dashboard the moment it
+      // changes, or a product page keeps showing yesterday's rate (a
+      // listing priced at 5% still showing ₦13,650 after the fee moved
+      // to 3%). Revalidate on focus and keep the dedupe window short so
+      // the displayed price is never a stale fee.
+      revalidateOnFocus: true,
+      revalidateOnReconnect: true,
+      dedupingInterval: 60 * 1000,
     }
   );
 

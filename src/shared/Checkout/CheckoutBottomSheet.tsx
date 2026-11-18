@@ -211,6 +211,17 @@ export const CheckoutBottomSheet = ({
               <span className="text-[11px] font-black text-gray-500 uppercase tracking-widest">Or pay online with Monnify</span>
               <div className="h-px flex-1 bg-gray-200 dark:bg-gray-800" />
             </div>
+            {/* Gateway-fee banner: Monnify's 1.5% fee (capped at ₦2,000) is
+                charged on top of the total, so a buyer picking Monnify sees
+                the exact extra cost here — not after paying. The wallet path
+                has no gateway fee. */}
+            <div className="flex items-start gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 px-3.5 py-3 mb-4 dark:border-amber-800 dark:bg-amber-950/40">
+              <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-amber-500 text-[11px] font-black text-white mt-px" aria-hidden="true">!</span>
+              <p className="text-[13px] leading-snug font-bold text-amber-900 dark:text-amber-100">
+                Monnify adds a ₦{gatewayFee.toLocaleString()} gateway fee on top of your total.
+                <span className="block font-medium text-amber-800 dark:text-amber-200 mt-0.5">Paying from your Vendi wallet has no gateway fee.</span>
+              </p>
+            </div>
             <div className="flex justify-between items-center text-sm mb-4">
               <span className="text-gray-500 font-bold">Monnify fee</span>
               <span className="font-black text-gray-900 dark:text-white">₦{gatewayFee.toLocaleString()}</span>

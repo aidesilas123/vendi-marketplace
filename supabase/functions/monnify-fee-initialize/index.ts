@@ -78,6 +78,10 @@ Deno.serve(async (req) => {
       meta.sponsor_days = SPONSOR_DAYS;
     }
 
+    // Monnify gateway fee: 1.5% of the fee, rounded up. Uncapped — see
+    // monnify-checkout-initialize: Vendi cannot cap Monnify's fee, and a
+    // ₦2,000 cap here would make Vendi pay the rest if Monnify takes the
+    // full 1.5%. Only cap once a real settlement proves Monnify caps it.
     const gatewayFee = Math.ceil(fee * GATEWAY_RATE);
     const gatewayTotal = fee + gatewayFee;
     const paymentReference = `MONFEE-${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
@@ -108,9 +112,6 @@ Deno.serve(async (req) => {
       metadata: {
         ...meta,
         fee,
-        // The whole fee is platform revenue (the gateway fee on top
-        // goes to Monnify) — the dashboard reads this snapshot.
-        platform_revenue: fee,
         gateway_fee: gatewayFee,
         gateway_total: gatewayTotal,
         payment_reference: paymentReference,

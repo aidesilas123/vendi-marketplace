@@ -139,9 +139,16 @@ Deno.serve(async (req) => {
     const totalCharge = itemPrice + buyerFee;
 
     // 4. Monnify gateway fee: 1.5% of the total, rounded UP so the collected
-    // amount always covers it. The buyer pays total + fee; the escrow amounts
-    // (item price, seller net) stay exact. VAT on the fee and the fee-on-gross
-    // rounding (a few naira) are absorbed by Vendi for now.
+    // amount always covers it. The buyer pays total + fee; the escrow
+    // amounts (item price, seller net) stay exact. VAT on the fee and the
+    // fee-on-gross rounding (a few naira) are absorbed by Vendi for now.
+    // NOTE: this is Monnify's fee, uncapped — Vendi cannot cap what
+    // Monnify charges. A ₦2,000 cap was added here and reverted: the buy
+    // page's comment claimed Monnify caps local-card fees at ₦2,000, but
+    // that is unverified, and if Monnify actually takes 1.5% uncapped
+    // while we only collect ₦2,000, Vendi pays the rest out of its own
+    // pocket. Only re-add a cap once a real Monnify settlement proves
+    // the fee is capped (and then cap the client too, so both agree).
     const gatewayFee = Math.ceil(totalCharge * 0.015);
     const gatewayTotal = totalCharge + gatewayFee;
 

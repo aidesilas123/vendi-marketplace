@@ -219,14 +219,19 @@ export default function BuyPage() {
   const hasEnoughFunds = wallet ? Number(wallet.balance) >= totalCharge : false;
 
   // Monnify gateway fee for the online path: 1.5% of the total, rounded UP so the
-  // collected amount always covers it — capped at ₦2,000, matching Monnify's
-  // local-card cap and the server's math. The buyer pays total + fee, so the escrow
-  // amounts (item price, seller net) stay exact. The fee is shown in the sheet
-  // before the buyer taps pay. VAT on the fee (~7.5%) and the fee-on-gross
-  // rounding (a few naira) are absorbed by Vendi for now — flip the rate below
-  // to pass them to the buyer later. The server re-computes this fee when the
-  // payment starts; the client number is display-only, never trusted.
-  const gatewayFee = Math.min(Math.ceil(totalCharge * 0.015), 2000);
+  // collected amount always covers it. Uncapped — this is Monnify's fee, and Vendi
+  // cannot cap what Monnify charges. The buy page used to cap it at ₦2,000 (the
+  // comment claimed Monnify caps local-card fees there), but that is unverified,
+  // and capping the display while the server charged the full 1.5% is what made
+  // the iPhone show ₦2,000 in the sheet and ₦6,953 in the charge. The buyer pays
+  // total + fee, so the escrow amounts (item price, seller net) stay exact. The
+  // fee is shown in the sheet before the buyer taps pay. VAT on the fee (~7.5%)
+  // and the fee-on-gross rounding (a few naira) are absorbed by Vendi for now —
+  // flip the rate below to pass them to the buyer later. The server re-computes
+  // this fee when the payment starts; the client number is display-only, never
+  // trusted. Only re-add a ₦2,000 cap here AND on the server once a real Monnify
+  // settlement proves the fee is capped.
+  const gatewayFee = Math.ceil(totalCharge * 0.015);
   const gatewayTotal = totalCharge + gatewayFee;
 
   // A failed first load (nothing cached) gets a retry screen instead of an endless skeleton
