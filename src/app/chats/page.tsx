@@ -486,7 +486,23 @@ function DealRoomChat() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const txRef = searchParams.get('ref') || searchParams.get('id');
-  const partnerId = searchParams.get('seller');
+
+  // Admin threads have no ?seller= — a follow-up push opens
+  // /chats?ref=<threadId> — so the partner would fall back to
+  // "Vendi User" with no photo and no badge. Resolve the thread's
+  // admin as the partner instead.
+  const { data: threadAdminId } = useSWR(
+    isThreadRef(txRef) ? ['chat-thread-admin', txRef] : null,
+    async ([, ref]: string[]) => {
+      const { data } = await supabase
+        .from('admin_threads')
+        .select('admin_id')
+        .eq('id', ref)
+        .maybeSingle();
+      return (data as any)?.admin_id ?? null;
+    }
+  );
+  const partnerId = searchParams.get('seller') ?? threadAdminId ?? null;
 
   // Thread mode: the ref is an admin_threads uuid, not a transaction
   // reference. Thread rooms load/send by admin_thread_id; deal rooms by
@@ -747,7 +763,7 @@ function DealRoomChat() {
               // public_profiles view, not the locked-down users table.
               const { data, error } = await supabase
                 .from('public_profiles')
-                .select('id, full_name, avatar_url, is_verified')
+                .select('id, full_name, avatar_url, is_verified, is_admin')
                 .eq('id', id)
                 .single();
               if (!error && data) {
@@ -761,7 +777,7 @@ function DealRoomChat() {
       } catch {}
       const { data, error } = await supabase
         .from('public_profiles')
-        .select('id, full_name, avatar_url, is_verified')
+        .select('id, full_name, avatar_url, is_verified, is_admin')
         .eq('id', id)
         .single();
       if (error) {
@@ -3394,7 +3410,7 @@ function DealRoomChat() {
                       <h2 className="text-base font-bold leading-tight text-gray-900 dark:text-white truncate">
                         {partnerInfo ? partnerInfo.full_name : "User"}
                       </h2>
-                      {partnerInfo?.is_verified && <Badge isVerified={true} />}
+                      {(partnerInfo?.is_verified || (partnerInfo as any)?.is_admin) && <Badge isVerified={true} />}
                     </div>
                     {partnerActivity === 'typing' ? (
                       <p className="text-[11px] font-black !text-orange-500 animate-pulse tracking-wide">typing...</p>

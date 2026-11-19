@@ -15,7 +15,7 @@ const payload = JSON.stringify({
   eventType: "SUCCESSFUL_TRANSACTION",
   eventData: {
     paymentStatus: "PAID",
-    settlementAmount: 20000, 
+    settlementAmount: 10000, 
     transactionReference: "TEST_TX_" + Date.now(), // Random unique reference
     destinationAccountInformation: {
       accountNumber: ACCOUNT_NUMBER
