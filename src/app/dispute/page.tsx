@@ -15,6 +15,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useSearchParams, useRouter } from 'next/navigation';
 import useSWR, { mutate as globalMutate } from 'swr';
 import { supabase } from '@/lib/supabase';
@@ -150,6 +151,10 @@ function RaiseDisputeForm({
   const [uploading, setUploading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  // The bottom bar is portaled to document.body (below) — it only exists
+  // on the client, so this guards the portal until after mount.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => { setMounted(true); }, []);
   const fileRef = useRef<HTMLInputElement>(null);
 
   // Revoke object URLs when the photos change / the form unmounts.
@@ -352,18 +357,26 @@ function RaiseDisputeForm({
         )}
       </div>
 
-      {/* BOTTOM FIXED NAV */}
-      <div className="fixed bottom-0 left-0 right-0 z-[90] bg-gray-50 dark:bg-background border-t border-gray-200 dark:border-gray-800 p-4 pt-3 pb-[max(1rem,var(--sab))]">
-        <div className="max-w-2xl mx-auto">
-          <Button
-            onClick={handleSubmit}
-            disabled={submitting || !description.trim()}
-            className={`w-full !py-3.5 !rounded-full text-xs font-bold transition-all duration-300 ${description.trim() ? '!bg-orange-500 active:scale-[0.98]' : '!bg-gray-300 dark:!bg-gray-700 !text-gray-500'}`}
-          >
-            {uploading ? 'Uploading photos…' : submitting ? 'Raising dispute…' : 'Raise Dispute — Freeze Payout'}
-          </Button>
-        </div>
-      </div>
+      {/* BOTTOM FIXED NAV — portaled to document.body, like the buy and
+          order pages. A fixed bar inside the page gets hijacked by the
+          page-transition zoom (a transform on an ancestor makes `fixed`
+          behave like `absolute`) and by the rubber-band bounce, so it
+          rides up with the content and snaps back. Outside the page it
+          stays pinned to the viewport. */}
+      {mounted && createPortal(
+        <div className="fixed bottom-0 left-0 right-0 z-[90] bg-gray-50 dark:bg-background border-t border-gray-200 dark:border-gray-800 p-4 pt-3 pb-[max(1rem,var(--sab))]">
+          <div className="max-w-2xl mx-auto">
+            <Button
+              onClick={handleSubmit}
+              disabled={submitting || !description.trim()}
+              className={`w-full !py-3.5 !rounded-full text-xs font-bold transition-all duration-300 ${description.trim() ? '!bg-orange-500 active:scale-[0.98]' : '!bg-gray-300 dark:!bg-gray-700 !text-gray-500'}`}
+            >
+              {uploading ? 'Uploading photos…' : submitting ? 'Raising dispute…' : 'Raise Dispute — Freeze Payout'}
+            </Button>
+          </div>
+        </div>,
+        document.body
+      )}
     </div>
   );
 }

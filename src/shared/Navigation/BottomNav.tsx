@@ -49,9 +49,15 @@ export const BottomNav = () => {
   const pathname = usePathname();
   const router = useRouter();
   const isChatRoom = pathname === '/chats' || pathname?.startsWith('/chats');
+  // Pages with their own fixed bottom button hide the nav so the two bars
+  // never stack: the notification list + details, checkout, the success
+  // screen, raise-dispute, and the order pages (incl. confirm-receipt).
+  const hasBottomButton = ['/notifications', '/notification', '/buy', '/dispute', '/order'].some(
+    (r) => pathname === r || pathname?.startsWith(`${r}/`)
+  );
   // Rooms hide the nav with the same slide-down (not just cover it): the
   // slide is visible through the room's zoom-in fade.
-  const isVisible = useHideOnScroll('main-scroll-container') && !isChatRoom;
+  const isVisible = useHideOnScroll('main-scroll-container') && !isChatRoom && !hasBottomButton;
   // undefined = session still being checked, null = signed out, string = signed in
   const sessionUserId = useSessionUserId();
 

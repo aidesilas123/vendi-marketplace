@@ -234,8 +234,12 @@ serve(async (req) => {
     const stringData: Record<string, string> = { route: route ?? '' };
     for (const [k, v] of Object.entries(data ?? {})) stringData[k] = String(v);
 
-    // 0. Preferences: the bell row is always written (it's their history);
-    //    the FCM push is skipped when the master switch or this type is off.
+    // 0. Preferences: the bell row is written for every type EXCEPT 'chat' —
+    //    a chat message is push-only (the room says so: "Chat is push-only:
+    //    no bell row, unread state lives in the chat list"), so it lands
+    //    directly in chats and never appears in the bell center. Only admin
+    //    messages (dispute nudges, etc.) get both a bell row and a chat.
+    //    The FCM push is skipped when the master switch or this type is off.
     //    Missing row = everything on.
     const { data: prefs } = await supabase
       .from('notification_preferences')
@@ -245,15 +249,18 @@ serve(async (req) => {
     const pushAllowed =
       prefs?.master !== false && (type ? (prefs as any)?.[type] !== false : true);
 
-    // 1. In-app notification row (bell center). Always written, even with no push tokens.
-    await supabase.from('notifications').insert({
-      user_id,
-      type: type ?? 'general',
-      title: safeTitle,
-      body: safeBody,
-      route: route ?? '',
-      data: stringData,
-    });
+    // 1. In-app notification row (bell center). Written for every type
+    //    except 'chat', even with no push tokens.
+    if (type !== 'chat') {
+      await supabase.from('notifications').insert({
+        user_id,
+        type: type ?? 'general',
+        title: safeTitle,
+        body: safeBody,
+        route: route ?? '',
+        data: stringData,
+      });
+    }
 
     if (!pushAllowed) return Response.json({ sent: 0, reason: 'disabled by preferences', stored: true }, { headers: corsHeaders });
 

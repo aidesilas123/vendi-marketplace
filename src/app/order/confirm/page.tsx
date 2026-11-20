@@ -2,6 +2,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { safeBack } from '@/shared/safeBack';
 import useSWR from 'swr';
@@ -54,6 +55,10 @@ export default function ConfirmReceiptPage() {
   const [agreed, setAgreed] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  // The bottom bar is portaled to document.body (below) — it only exists
+  // on the client, so this guards the portal until after mount.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => { setMounted(true); }, []);
   // Ticks the live countdown every second while the window is running.
   const [, setTick] = useState(0);
 
@@ -353,21 +358,29 @@ export default function ConfirmReceiptPage() {
         </div>
       </div>
 
-      {/* BOTTOM FIXED NAV */}
-      <div className="fixed bottom-0 left-0 right-0 z-[90] bg-gray-50 dark:bg-background border-t border-gray-200 dark:border-gray-800 p-4 pt-3 pb-[max(1rem,var(--sab))]">
-        <div className="max-w-2xl mx-auto flex gap-3">
-          <Button onClick={() => router.back()} className="flex-1 !bg-gray-200 dark:!bg-gray-800 !text-gray-900 dark:!text-white !py-3.5 !rounded-full text-xs font-bold active:scale-[0.98]">
-            Cancel
-          </Button>
-          <Button
-            onClick={handleConfirm}
-            disabled={!agreed || isProcessing}
-            className={`flex-[2] !py-3.5 !rounded-full text-xs font-bold transition-all duration-300 ${agreed ? '!bg-orange-500 active:scale-[0.98]' : '!bg-gray-300 dark:!bg-gray-700 !text-gray-500'}`}
-          >
-            {isProcessing ? 'Processing...' : 'Confirm Receipt'}
-          </Button>
-        </div>
-      </div>
+      {/* BOTTOM FIXED NAV — portaled to document.body, like the buy and
+          order pages. A fixed bar inside the page gets hijacked by the
+          page-transition zoom (a transform on an ancestor makes `fixed`
+          behave like `absolute`) and by the rubber-band bounce, so it
+          rides up with the content and snaps back. Outside the page it
+          stays pinned to the viewport. */}
+      {mounted && createPortal(
+        <div className="fixed bottom-0 left-0 right-0 z-[90] bg-gray-50 dark:bg-background border-t border-gray-200 dark:border-gray-800 p-4 pt-3 pb-[max(1rem,var(--sab))]">
+          <div className="max-w-2xl mx-auto flex gap-3">
+            <Button onClick={() => router.back()} className="flex-1 !bg-gray-200 dark:!bg-gray-800 !text-gray-900 dark:!text-white !py-3.5 !rounded-full text-xs font-bold active:scale-[0.98]">
+              Cancel
+            </Button>
+            <Button
+              onClick={handleConfirm}
+              disabled={!agreed || isProcessing}
+              className={`flex-[2] !py-3.5 !rounded-full text-xs font-bold transition-all duration-300 ${agreed ? '!bg-orange-500 active:scale-[0.98]' : '!bg-gray-300 dark:!bg-gray-700 !text-gray-500'}`}
+            >
+              {isProcessing ? 'Processing...' : 'Confirm Receipt'}
+            </Button>
+          </div>
+        </div>,
+        document.body
+      )}
     </div>
   );
 }

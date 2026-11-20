@@ -98,6 +98,13 @@ export default function NotificationsPage() {
     try {
       await supabase.from('notifications').update({ is_read: true }).eq('id', n.id);
     } catch { /* badge already updated; a revalidate will heal */ }
+    // A notification that points at a chat room opens the room directly —
+    // no details page in between. That is how admin messages work (the
+    // nudge's route is the room itself, /chats?ref=<threadId>).
+    if ((n.route ?? '').startsWith('/chats?')) {
+      router.push(n.route);
+      return;
+    }
     // Routing by type: question / wallet / review go straight to the original
     // page (wallet → the exact transaction receipt). Everything else (order,
     // dispute, verification, announcement) opens the detail page first.
@@ -149,8 +156,9 @@ export default function NotificationsPage() {
       <Toast {...toast} onClose={hideToast} />
       <div className="relative flex flex-col h-[100dvh] bg-gray-50 dark:bg-background text-gray-900 dark:text-white">
         {/* Solid header — same fill as the body so it blends with no seam.
-            Sits above the pull-to-refresh list, so it stays put on pull. */}
-        <header className="flex-shrink-0 bg-gray-50 dark:bg-background">
+            Sticky, so it stays pinned even if the page itself scrolls
+            (the outer scroller can move when the list is long). */}
+        <header className="sticky top-0 z-20 flex-shrink-0 bg-gray-50 dark:bg-background">
           <div className="flex items-center justify-between h-14 px-2">
             <button
               onClick={() => safeBack(router)}
@@ -188,7 +196,7 @@ export default function NotificationsPage() {
             <div className="flex flex-col items-center justify-center pt-32 px-6 text-center">
               <IonIcon icon={notificationsOutline} className="text-5xl text-gray-300 dark:text-gray-700 mb-3" />
               <p className="font-black">You&apos;re all caught up</p>
-              <p className="text-sm text-gray-500 mt-1">New messages, orders and updates will show up here.</p>
+              <p className="text-sm text-gray-500 mt-1">Orders, disputes and admin updates will show up here.</p>
             </div>
           ) : (
             <ul>
@@ -209,6 +217,16 @@ export default function NotificationsPage() {
                       {n.body ? (
                         <span className="block text-xs text-gray-500 mt-0.5 line-clamp-2">{n.body}</span>
                       ) : null}
+                      {/* Admin messages are a chat, not a notice to read and
+                          file away — the row says so, and tapping it opens
+                          the room directly (markRead routes /chats straight
+                          to the room). */}
+                      {n.type === 'dispute' && (n.route ?? '').startsWith('/chats?ref=') && (
+                        <span className="mt-1 flex items-center gap-1 text-xs font-bold text-orange-500">
+                          <IonIcon icon={chatbubblesOutline} className="text-sm" />
+                          Click to chat Admin
+                        </span>
+                      )}
                       <span className="block text-[11px] text-gray-400 mt-1">{timeAgo(n.created_at)}</span>
                     </span>
                   </button>

@@ -11,6 +11,8 @@
 "use client";
 
 import type { CSSProperties } from "react";
+import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { useRouter, useSearchParams } from "next/navigation";
 import useSWR from "swr";
 import { supabase } from "@/lib/supabase";
@@ -58,6 +60,11 @@ export default function BuySuccessPage() {
   const searchParams = useSearchParams();
   const ref = searchParams.get("ref") ?? "";
 
+  // The bottom bar is portaled to document.body (below) — it only exists
+  // on the client, so this guards the portal until after mount.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => { setMounted(true); }, []);
+
   const { data, isLoading } = useSWR(
     ref ? ["buy-success", ref] : null,
     () => fetchSuccessOrder(ref),
@@ -74,7 +81,7 @@ export default function BuySuccessPage() {
   const amountPaid = Math.abs(Number(transaction?.amount ?? 0));
 
   return (
-    <div className="relative flex min-h-dvh flex-col items-center justify-center overflow-hidden bg-white px-5 py-10 dark:bg-black">
+    <div className="relative flex min-h-dvh flex-col items-center justify-center overflow-hidden bg-white px-5 pt-10 pb-40 dark:bg-black">
       <style>{`
         @keyframes vendi-pop { 0% { transform: scale(0.6); opacity: 0; } 60% { transform: scale(1.06); } 100% { transform: scale(1); opacity: 1; } }
         @keyframes vendi-check-draw { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }
@@ -189,27 +196,37 @@ export default function BuySuccessPage() {
           </div>
         ) : null}
 
-        <div
-          className="mt-6 space-y-3"
-          style={{ animation: "vendi-rise 0.4s ease-out 0.75s both" }}
-        >
-          {ref ? (
-            <Button
-              className="w-full !py-3.5"
-              onClick={() => router.push(`/order?ref=${ref}`)}
-            >
-              View order
-            </Button>
-          ) : null}
-          <Button
-            variant="secondary"
-            className="w-full !py-3.5"
-            onClick={() => router.push("/")}
-          >
-            Continue shopping
-          </Button>
-        </div>
       </div>
+
+      {/* BOTTOM BUTTONS — a real fixed bar, portaled to document.body like
+          the buy and order pages. They used to sit in the page flow, so
+          they scrolled up with the content (and the rubber-band bounce
+          made them snap back). Pinned outside the page, they stay put. */}
+      {mounted && createPortal(
+        <div className="fixed bottom-0 left-0 right-0 z-[90] bg-white dark:bg-black border-t border-gray-200 dark:border-gray-800 p-4 pt-3 pb-[max(1rem,var(--sab))]">
+          <div
+            className="mx-auto w-full max-w-sm space-y-3"
+            style={{ animation: "vendi-rise 0.4s ease-out 0.75s both" }}
+          >
+            {ref ? (
+              <Button
+                className="w-full !py-3.5"
+                onClick={() => router.push(`/order?ref=${ref}`)}
+              >
+                View order
+              </Button>
+            ) : null}
+            <Button
+              variant="secondary"
+              className="w-full !py-3.5"
+              onClick={() => router.push("/")}
+            >
+              Continue shopping
+            </Button>
+          </div>
+        </div>,
+        document.body
+      )}
     </div>
   );
 }

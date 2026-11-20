@@ -428,12 +428,13 @@ export const AppShell = ({ children }: AppShellProps) => {
 
   // Drop transition overlays after their animation: 300ms covers the 220ms
   // forward zoom and the 220ms back zoom, both finished well inside it.
-  // The zoom's forwards fill holds the final state, so even a late settle
-  // can't blank the page. Cleanup on the next navigation so a rapid tap
-  // can't leave a stale overlay up. The back-zoom marker (no overlay)
-  // exists so settle runs for back reveals too — without it, settle
-  // would early-return on the null transition and the zoom class +
-  // guard would linger.
+  // The zoom has no `forwards` fill (see globals.css), so its end state is
+  // the natural state and even a late settle can't blank the page — or
+  // leave a lingering transform that hijacks fixed bottom bars. Cleanup on
+  // the next navigation so a rapid tap can't leave a stale overlay up.
+  // The back-zoom marker (no overlay) exists so settle runs for back
+  // reveals too — without it, settle would early-return on the null
+  // transition and the zoom class + guard would linger.
   // Settling matters as much as dropping the overlay: the enter class +
   // z-10 must not linger on the current page. Settled renders plain.
   useEffect(() => {

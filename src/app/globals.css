@@ -248,14 +248,20 @@ html {
    alike — /chats and /login open instantly with vendi-fade-in instead (see
    PageTransition). Kept-tab reveals stay instant (plain div,
    native tab behaviour); the first-mount fallback stays plain too
-   (robustness over uniformity on that rare path). */
+   (robustness over uniformity on that rare path).
+   No `forwards` fill and no `will-change: transform` here, on purpose:
+   both leave a transform on the wrapper after the 220ms animation, and
+   any transform on an ancestor makes `fixed` descendants position
+   relative to it — that is why bottom bars used to ride up with the page
+   and snap back. The animation's end state (scale 1, opaque) is
+   identical to the natural state, so dropping the fill changes nothing
+   visually; the settle still removes the class at 300ms. */
 @keyframes vendi-zoom-in {
   from { transform: scale(0.96); }
   to { transform: scale(1); }
 }
 .vendi-zoom-in {
-  animation: vendi-zoom-in 220ms ease-out forwards;
-  will-change: transform;
+  animation: vendi-zoom-in 220ms ease-out;
 }
 
 /* Back entrance: starts slightly larger than the screen and settles to
@@ -267,8 +273,7 @@ html {
   to { transform: scale(1); }
 }
 .vendi-shrink-in {
-  animation: vendi-shrink-in 220ms ease-out forwards;
-  will-change: transform;
+  animation: vendi-shrink-in 220ms ease-out;
 }
 
 /* Modal pop: starts squeezed (scale 0.85) and invisible, pops to

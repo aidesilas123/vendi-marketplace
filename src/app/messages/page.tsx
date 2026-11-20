@@ -320,6 +320,8 @@ const rubber = (distance: number) =>
 
 const PULL_THRESHOLD = 64; // px of stretch needed to trigger a refresh
 const STRIP_REST_H = 52; // strip height while the refresh spinner runs
+const MIN_SPIN_MS = 700; // keep the spinner visible at least this long, so a
+// fast (cached) refresh never flashes and runs back the moment the finger lifts
 
 // Message preview for one inbox row (module-level so the memoized row can
 // use it without closing over page state).
@@ -408,28 +410,40 @@ const ChatRow = React.memo(function ChatRow({ chat, userId, activity, onOpen, on
       onClick={() => onOpen(chat)}
       className="w-full flex items-center gap-3 px-4 py-2.5 text-left active:bg-gray-100 dark:active:bg-white/5 transition-colors cursor-pointer"
     >
-      {/* Product Thumbnail — click opens ImageViewer, shows product image instead of user avatar */}
-      <div
-        onClick={(e) => {
-          e.stopPropagation();
-          if (chat.product?.image) {
-            onViewImage(chat.product.image);
-          }
-        }}
-        className="w-12 h-12 rounded-2xl overflow-hidden bg-gray-100 dark:bg-gray-800 flex-shrink-0 cursor-pointer active:scale-95 transition-transform border border-gray-200 dark:border-gray-700/60 shadow-sm relative flex items-center justify-center"
-      >
-        {chat.product?.image ? (
-          <img
-            src={chat.product.image}
-            alt={chat.product.title || "Product"}
-            className="w-full h-full object-cover"
+      {/* Admin threads have no product, so they show the admin's profile
+          avatar — never the shopping-bag fallback. Deal chats keep the
+          product thumbnail (tap it to view the product image). */}
+      {chat.admin_thread_id ? (
+        <div className="flex-shrink-0 active:scale-95 transition-transform">
+          <Avatar
+            src={chat.partner?.avatar_url}
+            name={chat.partner?.full_name || "Vendi User"}
+            size="md"
           />
-        ) : (
-          <div className="w-full h-full flex items-center justify-center bg-orange-500/10 dark:bg-orange-500/20 text-orange-500">
-            <IonIcon icon={bagOutline} className="text-xl" />
-          </div>
-        )}
-      </div>
+        </div>
+      ) : (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            if (chat.product?.image) {
+              onViewImage(chat.product.image);
+            }
+          }}
+          className="w-12 h-12 rounded-2xl overflow-hidden bg-gray-100 dark:bg-gray-800 flex-shrink-0 cursor-pointer active:scale-95 transition-transform border border-gray-200 dark:border-gray-700/60 shadow-sm relative flex items-center justify-center"
+        >
+          {chat.product?.image ? (
+            <img
+              src={chat.product.image}
+              alt={chat.product.title || "Product"}
+              className="w-full h-full object-cover"
+            />
+          ) : (
+            <div className="w-full h-full flex items-center justify-center bg-orange-500/10 dark:bg-orange-500/20 text-orange-500">
+              <IonIcon icon={bagOutline} className="text-xl" />
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="flex-1 min-w-0 border-b border-gray-100 dark:border-white/5 pb-2.5">
         <div className="flex items-center justify-between gap-2">
@@ -660,9 +674,18 @@ export default function MessagesList() {
     } catch {
       /* haptics unavailable on web */
     }
+    const started = Date.now();
     try {
       await mutate();
     } finally {
+      // Hold the spinner at rest height for at least MIN_SPIN_MS: the inbox
+      // usually resolves from cache in milliseconds, and without the hold
+      // the strip retracts the instant the finger lifts — it looks like the
+      // refresh never ran.
+      const elapsed = Date.now() - started;
+      if (elapsed < MIN_SPIN_MS) {
+        await new Promise((r) => setTimeout(r, MIN_SPIN_MS - elapsed));
+      }
       refreshingRef.current = false;
       setRefreshing(false);
       if (stripRef.current) {
@@ -844,7 +867,12 @@ export default function MessagesList() {
             className="fixed inset-x-0 top-0 z-[70] overflow-hidden flex items-center justify-center pointer-events-none"
             style={{
               height: refreshing ? STRIP_REST_H : 0,
-              transition: dragging ? 'none' : 'height 0.3s cubic-bezier(0.22, 1, 0.36, 1)',
+              // No height animation while refreshing: on release the strip
+              // would shrink from the pulled height to rest height with the
+              // 0.3s transition, so the spinner visibly runs back the moment
+              // the finger lifts. It holds at rest height, then retracts
+              // smoothly once the refresh finishes.
+              transition: dragging || refreshing ? 'none' : 'height 0.3s cubic-bezier(0.22, 1, 0.36, 1)',
             }}
           >
             <PullSpinner spinning={refreshing} progress={1} size={28} />

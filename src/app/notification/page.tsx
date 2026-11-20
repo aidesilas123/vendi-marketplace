@@ -1,7 +1,8 @@
 // src/app/notification/page.tsx
 "use client";
 
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useSearchParams, useRouter } from 'next/navigation';
 import useSWR, { mutate as globalMutate } from 'swr';
 import { supabase } from '@/lib/supabase';
@@ -104,6 +105,10 @@ export default function NotificationDetailPage() {
   const router = useRouter();
   const bounceRef = useRef<HTMLDivElement>(null);
   const markedRef = useRef(false);
+  // The bottom CTA is portaled to document.body (below) — it only exists
+  // on the client, so this guards the portal until after mount.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => { setMounted(true); }, []);
 
   const { data: notif, error, isLoading } = useSWR(
     id ? ['notification', id] : null,
@@ -216,8 +221,11 @@ export default function NotificationDetailPage() {
       </div>
 
       {/* BOTTOM CTA — the one way out to the real page. Announcements have no
-          destination page, so they get no button. */}
-      {!!notif.route && type !== 'announcement' && (
+          destination page, so they get no button. Portaled to document.body:
+          a fixed bar inside the page gets hijacked by the page-transition
+          zoom and the rubber-band bounce, so it rides up with the content
+          and snaps back. Outside the page it stays pinned. */}
+      {!!notif.route && type !== 'announcement' && mounted && createPortal(
         <div className="fixed bottom-0 left-0 right-0 z-[90] bg-gray-50 dark:bg-background p-4 pt-3 pb-[max(1rem,var(--sab))]">
           <div className="max-w-2xl mx-auto">
             <Button
@@ -227,7 +235,8 @@ export default function NotificationDetailPage() {
               {ctaLabel}
             </Button>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );
