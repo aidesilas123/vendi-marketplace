@@ -1,3 +1,4 @@
+// src/app/verification/page.tsx
 "use client";
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -606,6 +607,39 @@ export default function VerificationPage() {
     }
   };
 
+  /* Free re-submit (retry only): no payment method, no PIN, no charge.
+     The user already paid once — charge-verification-fee re-files the
+     paid row with the new documents and skips the charge (and the PIN)
+     when a paid row exists. This is the only submit path a retry uses. */
+  const submitFreeRetry = async () => {
+    if (!profile || !docUrl || !selfieUrl) return;
+    setIsSubmitting(true);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const token = session?.access_token;
+      if (!token) throw new Error('Please sign in again to submit.');
+      const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/charge-verification-fee`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          document_type: docType,
+          document_url: docUrl,
+          selfie_url: selfieUrl,
+        }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok || !body?.success) throw new Error(body?.error || 'Could not re-submit your verification.');
+      await refetchVerification();
+      setRetrying(false);
+      setStep(1);
+      showGlobalToast('Verification re-submitted. We will review it shortly.');
+    } catch (err: any) {
+      showError('Submission Error', err.message || 'Could not re-submit your verification. Please try again.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   /* Wallet pay starts with the PIN: no PIN set yet -> create one first,
      otherwise verify the existing one, then charge. */
   const handleWalletPayClick = async () => {
@@ -1102,8 +1136,17 @@ export default function VerificationPage() {
                   <h2 className="text-2xl font-black text-foreground mb-2">Review &amp; Submit</h2>
                   <p className="text-muted-foreground text-[15px] mb-4 font-medium">Tap an image to view it fullscreen. Make sure both are clear and readable.</p>
                   <div className="mb-8 rounded-2xl bg-orange-500/10 border border-orange-500/20 px-4 py-3">
-                    <p className="text-sm font-bold text-foreground">One-time fee: ₦{VERIFICATION_FEE.toLocaleString()}</p>
-                    <p className="text-xs font-medium text-muted-foreground mt-0.5">Paid once. The badge lasts until revoked — no renewal, and a rejected application retries free.</p>
+                    {retrying ? (
+                      <>
+                        <p className="text-sm font-bold text-foreground">Already paid — this re-submission is free</p>
+                        <p className="text-xs font-medium text-muted-foreground mt-0.5">You paid once. Uploading new documents and re-submitting costs nothing.</p>
+                      </>
+                    ) : (
+                      <>
+                        <p className="text-sm font-bold text-foreground">One-time fee: ₦{VERIFICATION_FEE.toLocaleString()}</p>
+                        <p className="text-xs font-medium text-muted-foreground mt-0.5">Paid once. The badge lasts until revoked — no renewal, and a rejected application retries free.</p>
+                      </>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-2 gap-5 mb-10">
@@ -1132,6 +1175,24 @@ export default function VerificationPage() {
                     ))}
                   </div>
 
+                  {/* Retry: no payment method at all — a single free re-submit. */}
+                  {retrying && (
+                    <button
+                      type="button"
+                      onClick={() => void submitFreeRetry()}
+                      disabled={isSubmitting}
+                      style={{ minHeight: '60px', height: '60px', borderRadius: '9999px' }}
+                      className="w-full border-none outline-none flex items-center justify-center gap-2 bg-orange-500 hover:bg-orange-600 text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98] disabled:opacity-60 disabled:cursor-wait"
+                    >
+                      {isSubmitting && (
+                        <span className="w-5 h-5 shrink-0 rounded-full border-2 border-current border-t-transparent animate-spin" aria-hidden="true" />
+                      )}
+                      {isSubmitting ? 'Processing…' : 'Re-submit for free'}
+                    </button>
+                  )}
+                  {/* First time: payment — same buttons and loading as the /buy checkout sheet */}
+                  {!retrying && (
+                    <>
                   {/* Payment — same buttons and loading as the /buy checkout sheet */}
                   <div className="flex justify-between items-center text-sm mb-4">
                     <span className="text-gray-500 font-bold">Verification fee</span>
@@ -1175,6 +1236,8 @@ export default function VerificationPage() {
                   <p className="text-center text-[11px] text-gray-400 font-bold mt-3">
                     The Monnify fee is charged on top — paying from your wallet has no gateway fee.
                   </p>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() => goToStep(3)}

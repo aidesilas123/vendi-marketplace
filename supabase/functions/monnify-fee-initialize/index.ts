@@ -50,10 +50,34 @@ Deno.serve(async (req) => {
     if (kind === 'verification') {
       const { data: prior } = await supabase
         .from('verifications')
-        .select('id')
+        .select('id, status, attempts, document_type, document_url, selfie_url')
         .eq('user_id', user.id)
         .limit(1);
-      if (prior && prior.length > 0) return json({ success: true, alreadyPaid: true });
+      if (prior && prior.length > 0) {
+        // Already paid — a retry re-files with the new documents for free
+        // and no payment is started. An approved user is left alone.
+        // Missing fields fall back to the existing row so a partial body
+        // never wipes the stored documents.
+        const priorRow = prior[0];
+        if (priorRow.status !== 'approved') {
+          const docType = body?.document_type === 'id_card' || body?.document_type === 'admission_letter'
+            ? body.document_type
+            : priorRow.document_type;
+          const { error: refileError } = await supabase
+            .from('verifications')
+            .update({
+              document_type: docType,
+              document_url: body?.document_url ?? priorRow.document_url,
+              selfie_url: body?.selfie_url ?? priorRow.selfie_url,
+              status: 'pending',
+              attempts: ((priorRow as any).attempts ?? 1) + 1,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', priorRow.id);
+          if (refileError) throw new Error('Could not re-file the verification');
+        }
+        return json({ success: true, alreadyPaid: true });
+      }
       fee = VERIFICATION_FEE;
       title = 'Verification fee';
       meta.document_url = body?.document_url ?? null;

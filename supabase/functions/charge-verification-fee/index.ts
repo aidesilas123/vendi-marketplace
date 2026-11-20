@@ -3,6 +3,7 @@
 // One-time verification fee (VERIFICATION_FEE). The user pays once; a
 // rejected applicant retries without paying again, and an already-verified
 // user never pays. The fee is charged from the Vendi wallet balance.
+// A retry needs no PIN and no payment — it re-files the paid row free.
 //
 // POST { document_type, document_url, selfie_url, pin } with the user JWT.
 // The PIN is verified server-side via manage-pin BEFORE any money moves,
@@ -97,7 +98,6 @@ Deno.serve(async (req) => {
     const documentUrl = String(body.document_url ?? '');
     const selfieUrl = String(body.selfie_url ?? '');
     const pin = String(body.pin ?? '');
-    if (!pin) throw new UserError('PIN required');
     if (documentType !== 'id_card' && documentType !== 'admission_letter') {
       throw new UserError('Choose a valid document type');
     }
@@ -105,15 +105,14 @@ Deno.serve(async (req) => {
       throw new UserError('Upload your document and selfie first');
     }
 
-    // The PIN is checked BEFORE any money moves or any row is filed.
-    await verifyPin(authHeader, pin);
-
     // One-time per user: a paid verifications row means they already paid.
     // There is a unique index on verifications.user_id, so there can only
     // ever be one row — a retry updates it, never inserts a second one.
+    // The free re-file is checked BEFORE the PIN: no money moves on a
+    // retry, so no PIN is needed to re-submit — the user JWT is the auth.
     const { data: prior } = await supabase
       .from('verifications')
-      .select('id, fee_paid, status, fee_reference')
+      .select('id, fee_paid, status, fee_reference, attempts')
       .eq('user_id', user.id)
       .limit(1);
     const priorRow = prior && prior.length > 0 ? prior[0] : null;
@@ -130,6 +129,11 @@ Deno.serve(async (req) => {
             document_url: documentUrl,
             selfie_url: selfieUrl,
             status: 'pending',
+            // A re-file is a new attempt. The old rejection_code /
+            // admin_notes are deliberately NOT cleared — they stay on the
+            // row as the previous attempt's reason, which the admin drawer
+            // reads until the next decision.
+            attempts: ((priorRow as any).attempts ?? 1) + 1,
             updated_at: new Date().toISOString(),
           })
           .eq('id', priorRow.id);
@@ -137,6 +141,11 @@ Deno.serve(async (req) => {
       }
       return json({ success: true, alreadyPaid: true, reference: priorRow.fee_reference ?? null });
     }
+
+    // First time — no paid row, so a PIN is required, and it is checked
+    // BEFORE any money moves or any row is filed.
+    if (!pin) throw new UserError('PIN required');
+    await verifyPin(authHeader, pin);
 
     const { data: wallet, error: walletError } = await supabase
       .from('wallets')
@@ -159,9 +168,6 @@ Deno.serve(async (req) => {
         amount: -VERIFICATION_FEE,
         title: 'Verification fee',
         reference,
-        // The whole fee is platform revenue — the dashboard reads this
-        // snapshot instead of estimating a % of the amount.
-        metadata: { platform_revenue: VERIFICATION_FEE },
       });
       if (txError) throw new Error('Could not record the fee payment');
 

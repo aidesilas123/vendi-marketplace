@@ -218,7 +218,7 @@ Deno.serve(async (req) => {
     if (kind === 'verification') {
       const { data: prior } = await supabase
         .from('verifications')
-        .select('id')
+        .select('id, status, attempts, document_type, document_url, selfie_url')
         .eq('user_id', row.user_id)
         .limit(1);
       if (!prior || prior.length === 0) {
@@ -232,6 +232,29 @@ Deno.serve(async (req) => {
           fee_reference: paymentReference,
         });
         if (insertError) throw new Error('Could not file the verification');
+      } else if (prior[0].status === 'stopped') {
+        // A paid retry (old app / old initialize): re-file it with the new
+        // documents instead of taking the money and leaving the application
+        // rejected. Skipped when already pending — the initialize already
+        // re-filed it, so this never double-counts the attempt.
+        const priorRow = prior[0];
+        const docType = meta.document_type === 'id_card' || meta.document_type === 'admission_letter'
+          ? meta.document_type
+          : priorRow.document_type;
+        const { error: refileError } = await supabase
+          .from('verifications')
+          .update({
+            document_type: docType,
+            document_url: (meta.document_url as string | null) ?? priorRow.document_url,
+            selfie_url: (meta.selfie_url as string | null) ?? priorRow.selfie_url,
+            status: 'pending',
+            fee_paid: true,
+            fee_reference: paymentReference,
+            attempts: ((priorRow as any).attempts ?? 1) + 1,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', priorRow.id);
+        if (refileError) throw new Error('Could not re-file the verification');
       }
     } else {
       const productId = meta.product_id;
