@@ -33,6 +33,20 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="com.vendi.app" />
             </intent-filter>
+            <!-- https App Links (vendi-ng.vercel.app): the OS verifies this app
+                 against /.well-known/assetlinks.json on that domain and opens
+                 https://vendi-ng.vercel.app/... links in the app instead of the
+                 browser. autoVerify makes Android check at install time.
+                 AppShell forwards these to the same pages as the custom
+                 scheme. The assetlinks.json fingerprint must match the
+                 keystore that signs the APK, or verification fails and the
+                 link falls back to the browser. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="vendi-ng.vercel.app" />
+            </intent-filter>
         </activity>
 
         <provider

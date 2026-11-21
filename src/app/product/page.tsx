@@ -787,7 +787,11 @@ export default function ProductDetails() {
   };
 
   const handleShare = async () => {
-    const url = window.location.href;
+    // Share the https link, not the in-app URL: window.location inside the
+    // app is https://localhost, which does nothing for the person who
+    // receives it. The https link opens the app (App Link, verified by
+    // assetlinks.json) or the web product page with a download prompt.
+    const url = `https://vendi-ng.vercel.app/product?id=${productId}`;
     if (navigator.share) {
       try { await navigator.share({ title: product?.title || 'Campus Marketplace', url }); } catch { /* user dismissed */ }
     } else {

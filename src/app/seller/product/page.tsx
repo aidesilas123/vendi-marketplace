@@ -261,7 +261,11 @@ export default function SellerProductDetails() {
   const handlePreview = () => router.push(`/product?id=${productId}`);
 
   const handleShare = async () => {
-    const url = `${window.location.origin}/product?id=${productId}`;
+    // Share the https link, not the in-app URL: window.location.origin
+    // inside the app is https://localhost, which does nothing for the
+    // person who receives it. The https link opens the app (App Link) or
+    // the web product page with a download prompt.
+    const url = `https://vendi-ng.vercel.app/product?id=${productId}`;
     if (navigator.share) {
       try { await navigator.share({ title: product?.title ?? 'Vendi listing', url }); } catch { /* dismissed */ }
     } else {

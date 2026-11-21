@@ -378,17 +378,22 @@ export const AppShell = ({ children }: AppShellProps) => {
     let removed = false;
     let handle: { remove: () => Promise<void> } | undefined;
     CapacitorApp.addListener('appUrlOpen', ({ url }) => {
-      // Strict deep-link validation: only com.vendi.app:// URLs whose path
-      // is exactly auth/callback, reset-password or payment-return are
+      // Strict deep-link validation: only com.vendi.app:// and
+      // https://vendi-ng.vercel.app/ URLs whose path is exactly
+      // auth/callback, reset-password, payment-return or product are
       // accepted (no substring matching, no other paths). The fragment is
       // dropped entirely — it is NEVER copied into query params, so a
       // crafted link cannot smuggle recovery tokens into the app.
       // Only the named query params each route needs are forwarded.
-      const prefix = 'com.vendi.app://';
-      if (!url.startsWith(prefix)) return;
-      const [pathAndQuery] = url.slice(prefix.length).split('#');
+      const prefixes = ['com.vendi.app://', 'https://vendi-ng.vercel.app/'];
+      let rest: string | null = null;
+      for (const p of prefixes) {
+        if (url.startsWith(p)) { rest = url.slice(p.length); break; }
+      }
+      if (rest === null) return;
+      const [pathAndQuery] = rest.split('#');
       const [rawPath, rawQuery] = pathAndQuery.split('?');
-      const path = rawPath.replace(/\/+$/, '');
+      const path = rawPath.replace(/^\/+/, '').replace(/\/+$/, '');
       const params = new URLSearchParams(rawQuery ?? '');
       if (path === 'auth/callback') {
         // PKCE code, plus OAuth's own error params (never tokens).
@@ -414,6 +419,12 @@ export const AppShell = ({ children }: AppShellProps) => {
         if (productId && paymentReference) {
           router.push(`/buy?id=${encodeURIComponent(productId)}&paymentReference=${encodeURIComponent(paymentReference)}`);
         }
+      } else if (path === 'product') {
+        // Shared listing link (https://vendi-ng.vercel.app/product?id=...):
+        // the OS opened the app instead of the browser (App Link), so go
+        // to the in-app product page. Only the id is forwarded.
+        const id = params.get('id') ?? '';
+        if (id) router.push(`/product?id=${encodeURIComponent(id)}`);
       }
       // Any other deep-link path is ignored.
     }).then((l) => {

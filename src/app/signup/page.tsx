@@ -67,6 +67,21 @@ function SignupForm() {
   const [usernameStatus, setUsernameStatus] = useState<'idle' | 'checking' | 'available' | 'taken'>('idle');
   const [confirmationSent, setConfirmationSent] = useState(false);
 
+  // Email confirmation LINK: the email carries a link (not a code) that
+  // redirects to com.vendi.app://auth/callback, which opens the app and
+  // AppShell forwards to /auth/callback (code → session). The Confirm
+  // signup template must use {{ .ConfirmationURL }} for the link.
+  const [isResending, setIsResending] = useState(false);
+  // Resend cooldown (seconds left). Supabase allows one resend per user
+  // every 60 seconds, so the button counts down from 60 after each send.
+  const [resendCooldown, setResendCooldown] = useState(0);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const t = setTimeout(() => setResendCooldown((s) => s - 1), 1000);
+    return () => clearTimeout(t);
+  }, [resendCooldown]);
+
   // Institution list: from the DB (active only), hardcoded list as fallback
   // while loading or offline — signup never blocks on the fetch.
   const { activeInstitutions } = useInstitutions();
@@ -247,6 +262,11 @@ function SignupForm() {
         email: formData.email.trim(),
         password: formData.password,
         options: {
+          // Confirmation LINK: Supabase emails a link that redirects here.
+          // The custom scheme opens the app (no browser), where AppShell
+          // forwards it to /auth/callback. This must be allow-listed in
+          // Supabase (Authentication -> URL Configuration -> Redirect URLs).
+          emailRedirectTo: 'com.vendi.app://auth/callback',
           data: {
             full_name: `${formData.firstName.trim()} ${formData.lastName.trim()}`,
             username: formData.username,
@@ -271,11 +291,40 @@ function SignupForm() {
         router.replace(redirectTarget);
       } else {
         setConfirmationSent(true);
+        // Start the 60-second resend cooldown now that the first link
+        // has been sent.
+        setResendCooldown(60);
         setIsLoading(false);
       }
     } catch {
       showGlobalToast('Could not reach the server. Check your connection and try again.', 'error');
       setIsLoading(false);
+    }
+  };
+
+  /* Resend the confirmation LINK. The template sends a link (not a code),
+     so there is nothing to type — the user taps the link in their email
+     and the app opens at /auth/callback. Supabase allows one resend per
+     user every 60 seconds, so the button counts down from 60 after each
+     send. */
+  const handleResendLink = async () => {
+    if (resendCooldown > 0 || isResending) return;
+    setIsResending(true);
+    try {
+      const { error } = await supabase.auth.resend({
+        type: 'signup',
+        email: formData.email.trim(),
+      });
+      if (error) {
+        showGlobalToast(error.message, 'error');
+      } else {
+        showGlobalToast('A new confirmation link is on its way to your email.');
+        setResendCooldown(60);
+      }
+    } catch {
+      showGlobalToast('Could not reach the server. Check your connection and try again.', 'error');
+    } finally {
+      setIsResending(false);
     }
   };
 
@@ -301,12 +350,27 @@ function SignupForm() {
         
         {confirmationSent ? (
           <div className="animate-in fade-in space-y-4 pt-10 text-center">
-            <IonIcon icon={checkmarkCircleOutline} className="text-6xl text-green-500 mb-6 mx-auto" />
+            <IonIcon icon={mailOutline} className="text-6xl text-orange-500 mb-6 mx-auto" />
             <h1 className="text-3xl font-black text-gray-900 dark:text-white mb-2">Check your email</h1>
             <p className="text-sm font-bold text-gray-500 leading-relaxed">
-              We sent a confirmation link to {formData.email.trim()}. Open it to activate your account, then log in.
+              We sent a confirmation link to {formData.email.trim()}. Tap the link in your email and the app will open and sign you in.
             </p>
-            <Button onClick={() => router.push('/login')} className="w-full !rounded-2xl !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600 mt-4">
+            <p className="text-sm font-bold text-gray-500 leading-relaxed">
+              Didn&apos;t get it? Check your spam folder, then resend the link below.
+            </p>
+            <button
+              type="button"
+              onClick={() => void handleResendLink()}
+              disabled={isResending || resendCooldown > 0}
+              className="text-sm font-bold text-orange-500 hover:text-orange-600 active:scale-[0.98] disabled:opacity-50"
+            >
+              {isResending
+                ? 'Sending…'
+                : resendCooldown > 0
+                  ? `Resend link in 0:${String(resendCooldown).padStart(2, '0')}`
+                  : 'Resend link'}
+            </button>
+            <Button onClick={() => router.push('/login')} className="w-full !rounded-2xl !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600 mt-2 !bg-transparent !text-gray-900 dark:!text-white !shadow-none border border-gray-200 dark:border-gray-800">
               Back to Log In
             </Button>
           </div>

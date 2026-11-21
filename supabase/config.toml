@@ -798,3 +798,14 @@ entrypoint = "./functions/admin-review-verification/index.ts"
 # Specifies static files to be bundled with the function. Supports glob patterns.
 # For example, if you want to serve static HTML pages in your function:
 # static_files = [ "./functions/admin-review-verification/*.html" ]
+
+[functions.waitlist-join]
+enabled = true
+verify_jwt = false
+import_map = "./functions/waitlist-join/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/waitlist-join/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/waitlist-join/*.html" ]
