@@ -14,6 +14,7 @@ import { Header } from './Header';
 import { Sidebar } from './Sidebar';
 import { BottomNav } from './BottomNav';
 import { PushBanner } from './PushBanner';
+import EmailVerificationGate from './EmailVerificationGate';
 import { useRubberBand } from '@/shared/hooks/useRubberBand';
 import { mutate as globalMutate } from 'swr';
 import { ensurePresence, dropPresence, ensureChannel, dropChannel } from '@/lib/realtime';
@@ -69,7 +70,7 @@ export const AppShell = ({ children }: AppShellProps) => {
   const router = useRouter();
   const { unread } = useUnreadNotifications();
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
-  const [user, setUser] = useState<{ id?: string; name: string; email: string; avatarUrl?: string } | null>(null);
+  const [user, setUser] = useState<{ id?: string; name: string; email: string; avatarUrl?: string; emailConfirmed: boolean } | null>(null);
 
   const isAuthPage = pathname === '/login' || pathname === '/signup' || pathname === '/forgot-password' || pathname === '/reset-password' || pathname === '/auth/callback' || pathname === '/complete-profile';
   // /chats uses the same shell mechanism as every other page now: no
@@ -263,6 +264,11 @@ export const AppShell = ({ children }: AppShellProps) => {
         name: profile?.full_name || session.user.user_metadata?.full_name || "Campus Student",
         email: session.user.email || "",
         avatarUrl,
+        // Email verification gate: null means the email was never
+        // confirmed. A session can exist without it when "Confirm
+        // email" was off in Supabase at signup time — the gate below
+        // blocks those sessions from the app until they confirm.
+        emailConfirmed: !!session.user.email_confirmed_at,
       });
       dispatchAppReady();
     };
@@ -380,8 +386,9 @@ export const AppShell = ({ children }: AppShellProps) => {
     CapacitorApp.addListener('appUrlOpen', ({ url }) => {
       // Strict deep-link validation: only com.vendi.app:// and
       // https://vendi-ng.vercel.app/ URLs whose path is exactly
-      // auth/callback, reset-password, payment-return or product are
-      // accepted (no substring matching, no other paths). The fragment is
+      // auth/callback, reset-password, payment-return, product or
+      // profile are accepted (no substring matching, no other paths).
+      // The fragment is
       // dropped entirely — it is NEVER copied into query params, so a
       // crafted link cannot smuggle recovery tokens into the app.
       // Only the named query params each route needs are forwarded.
@@ -425,6 +432,12 @@ export const AppShell = ({ children }: AppShellProps) => {
         // to the in-app product page. Only the id is forwarded.
         const id = params.get('id') ?? '';
         if (id) router.push(`/product?id=${encodeURIComponent(id)}`);
+      } else if (path === 'profile') {
+        // Shared profile link (https://vendi-ng.vercel.app/profile?id=...):
+        // same as product — open the in-app profile page for that seller.
+        // Only the id is forwarded.
+        const id = params.get('id') ?? '';
+        if (id) router.push(`/profile?id=${encodeURIComponent(id)}`);
       }
       // Any other deep-link path is ignored.
     }).then((l) => {
@@ -583,6 +596,16 @@ export const AppShell = ({ children }: AppShellProps) => {
   const renderEntries: KeptEntry[] = [...renderKept, { pathname: pathname ?? '', element: renderCurrent }];
 
   if (!showShell) return <>{children}</>;
+
+  // Email verification gate: a signed-in session whose email is not
+  // confirmed sees only the verify screen — no feed, no chats, no
+  // buying — until the email is confirmed. Auth pages are exempt
+  // (they render above via showShell), so /auth/callback can always
+  // run its exchange and the gate clears when the fresh session
+  // arrives through onAuthStateChange.
+  if (user && !user.emailConfirmed) {
+    return <EmailVerificationGate email={user.email} />;
+  }
 
   const isDashboard = pathname === '/' || pathname === '' || pathname === '/index';
 

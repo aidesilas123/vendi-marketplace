@@ -62,7 +62,7 @@ export default function HowItWorksPage() {
       icon: checkmarkCircleOutline,
       tint: 'bg-green-500/10 text-green-500',
       title: 'Confirm & Release',
-      body: 'Happy with it? Tap \u201CConfirm Receipt\u201D and the funds are released to the seller instantly. Something wrong? Raise a dispute instead — the money stays frozen.',
+      body: 'Happy with it? Tap \u201CConfirm Receipt\u201D and a 24-hour inspection window starts. If you raise no dispute in those 24 hours, the funds are released to the seller automatically. Something wrong? Raise a dispute instead — the money stays frozen.',
     },
   ];
 

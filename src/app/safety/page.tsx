@@ -67,7 +67,7 @@ export default function SafetyCenterPage() {
       icon: lockClosedOutline,
       tint: 'text-orange-500',
       title: 'Escrow Wallet',
-      body: 'We hold the buyer\u2019s funds. The seller only receives the money after you meet and confirm the item is as described.',
+      body: 'We hold the buyer\u2019s funds. Confirming receipt starts a 24-hour inspection window — the seller only receives the money when that window ends with no dispute.',
     },
     {
       icon: shieldHalfOutline,

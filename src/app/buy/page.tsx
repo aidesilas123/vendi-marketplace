@@ -474,7 +474,7 @@ export default function BuyPage() {
                   userId: product.seller_id,
                   type: 'order',
                   title: `Your "${product.title}" has been sold!`,
-                  body: `${buyerName} has paid — your payout of ₦${sellerNet.toLocaleString()} is secured in escrow. Chat them to arrange inspection and delivery; once they confirm receipt, the payout will be released to your wallet.`,
+                  body: `${buyerName} has paid — your payout of ₦${sellerNet.toLocaleString()} is secured in escrow. Chat them to arrange inspection and delivery; the payout will be released to your wallet when the inspection window ends with no dispute.`,
                   route: `/order?ref=${data.reference}`,
                   data: {
                     amount: String(sellerNet),
@@ -653,7 +653,7 @@ export default function BuyPage() {
             userId: product.seller_id,
             type: 'order',
             title: `Your "${product.title}" has been sold!`,
-            body: `${buyerName} has paid — your payout of ₦${sellerNet.toLocaleString()} is secured in escrow. Chat them to arrange inspection and delivery; once they confirm receipt, the payout will be released to your wallet.`,
+            body: `${buyerName} has paid — your payout of ₦${sellerNet.toLocaleString()} is secured in escrow. Chat them to arrange inspection and delivery; the payout will be released to your wallet when the inspection window ends with no dispute.`,
             route: `/order?ref=${data.reference}`,
             data: {
               amount: String(sellerNet),
@@ -907,7 +907,7 @@ export default function BuyPage() {
               <div className="flex gap-3 items-start">
                 <IonIcon icon={lockClosedOutline} className="text-orange-500 text-xl flex-shrink-0 mt-0.5" />
                 <p className="text-xs text-gray-700 dark:text-gray-300 font-medium leading-relaxed">
-                  <strong className="text-gray-900 dark:text-white">Secure Hold:</strong> Your money is safely held and released to the seller <span className="underline decoration-orange-500 font-bold">only</span> when you confirm receipt of the product in good condition.
+                  <strong className="text-gray-900 dark:text-white">Secure Hold:</strong> Your money is safely held in escrow. Confirming receipt starts a 24-hour inspection window — it is released to the seller <span className="underline decoration-orange-500 font-bold">only</span> when that window ends with no dispute.
                 </p>
               </div>
               <div className="flex gap-3 items-start">

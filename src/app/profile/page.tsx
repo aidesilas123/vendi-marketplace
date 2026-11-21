@@ -158,7 +158,11 @@ export default function ProfilePage() {
 
 
   const handleShare = async () => {
-    const url = window.location.href;
+    // Share the https link, not the in-app URL: window.location inside the
+    // app is https://localhost, which does nothing for the person who
+    // receives it. The https link opens the app (App Link, verified by
+    // assetlinks.json) or the web profile page with a download prompt.
+    const url = `https://vendi-ng.vercel.app/profile?id=${profileUser?.id ?? rawProfileId ?? ''}`;
     if (navigator.share) {
       try {
         await navigator.share({ title: `${profileUser?.full_name}'s Store`, url });
