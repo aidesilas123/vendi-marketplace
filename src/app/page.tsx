@@ -1247,7 +1247,7 @@ export default function HomeFeed() {
               <div className="flex-1 min-w-0">
                 <p className="text-[15px] font-black text-gray-900 dark:text-white">New to Vendi?</p>
                 <p className="text-[13px] text-gray-600 dark:text-gray-300 leading-relaxed mt-0.5">
-                  Buying is safe here — your money stays in escrow until you confirm delivery.
+                  Buying is safe here — your money stays in escrow until you confirm delivery and inspection.
                 </p>
                 <Link
                   href="/how-it-works"

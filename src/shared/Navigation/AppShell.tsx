@@ -6,6 +6,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
+import { CapacitorUpdater } from '@capgo/capacitor-updater';
 import { isBackNavigation } from '@/shared/hooks/useScrollRestore';
 import { StackContext, findPageScroller } from './StackOverlay';
 import { PausedSWR } from './PausedSWR';
@@ -205,6 +206,14 @@ export const AppShell = ({ children }: AppShellProps) => {
       window.dispatchEvent(new Event('vendi:app-ready'));
     }
   };
+
+  // Capgo OTA: tell the updater this build is good, once per launch.
+  // Without this call Capgo treats the update as failed and rolls it
+  // back on the next launch. Native only; a no-op on web.
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    CapacitorUpdater.notifyAppReady().catch(() => { /* non-fatal */ });
+  }, []);
 
   // Rubber-band bounce for pages that scroll in the shell's main
   // container. Top is off on routes that own their own pull-to-refresh

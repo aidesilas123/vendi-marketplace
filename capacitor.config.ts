@@ -5,16 +5,28 @@ const config: CapacitorConfig = {
   appName: 'Vendi',
   webDir: 'out',
   server: {
-    errorPath: 'error.html',
+    errorPath: 'error.html'
   },
   plugins: {
     StatusBar: {
-      overlaysWebView: true,
+      overlaysWebView: true
     },
     SystemBars: {
-      style: 'DEFAULT',
+      style: 'DEFAULT'
     },
-  },
+    CapacitorUpdater: {
+      localApi: 'https://exkclpvilosqexwucmba.supabase.co/functions/v1',
+      localApiFiles: 'https://exkclpvilosqexwucmba.supabase.co/functions/v1',
+      appId: 'com.vendi.app',
+      version: '0.0.0',
+      defaultChannel: 'production',
+      autoUpdate: 'atBackground',
+      autoSplashscreen: true
+    },
+    SplashScreen: {
+      launchAutoHide: false
+    }
+  }
 };
 
 export default config;
