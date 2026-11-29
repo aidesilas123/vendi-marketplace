@@ -91,3 +91,4 @@ jobs:
         with:
           name: vendi-debug
           path: android/app/build/outputs/apk/debug/vendi.apk
+          retention-days: 7

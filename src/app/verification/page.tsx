@@ -1,4 +1,3 @@
-// src/app/verification/page.tsx
 "use client";
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -17,6 +16,7 @@ import { Skeleton } from '@/shared/Skeleton/Skeleton';
 import { registerBackHandler } from '@/shared/HardwareBackButton';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 import { payWithMonnify } from '@/lib/monnify';
+import { payWithFlutterwave } from '@/lib/flutterwave';
 import { PinPadModal } from '@/shared/Checkout/PinPadModal';
 import {
   chevronBackOutline,
@@ -337,6 +337,8 @@ export default function VerificationPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [monnifyProcessing, setMonnifyProcessing] = useState(false);
   const [monnifyPending, setMonnifyPending] = useState(false);
+  const [flutterwaveProcessing, setFlutterwaveProcessing] = useState(false);
+  const [flutterwavePending, setFlutterwavePending] = useState(false);
   // Wallet PIN (same PinPadModal pattern as the /buy checkout sheet): the
   // wallet charge is a money spend, so the server requires the PIN — it is
   // collected here first and sent with the charge request.
@@ -344,10 +346,19 @@ export default function VerificationPage() {
   const [pinMode, setPinMode] = useState<'create' | 'confirm' | 'verify'>('verify');
   const [pin, setPin] = useState('');
   const [tempPin, setTempPin] = useState('');
-  // Monnify fee + total for display (fee + 1.5% gateway fee). The server is
-  // authoritative; these are only the numbers shown before the modal opens.
+  // A Flutterwave free_retry opens the PIN pad to re-file the application:
+  // the charge endpoint skips the charge for a paid row, so the re-submit
+  // is free — the PIN pad shows ₦0 for it instead of the fee.
+  const [freeRetryPin, setFreeRetryPin] = useState(false);
+  // Monnify fee + total for display (fee + 1.5% gateway fee). Flutterwave
+  // fee + total for display (fee + 2% gateway fee + 7.5% VAT on the fee).
+  // The server is authoritative; these are only the numbers shown before
+  // the modal opens.
   const monnifyFee = Math.ceil(VERIFICATION_FEE * 0.015);
   const monnifyTotal = VERIFICATION_FEE + monnifyFee;
+  const flutterwaveFee = Math.ceil(VERIFICATION_FEE * 0.02);
+  const flutterwaveVat = Math.ceil(flutterwaveFee * 0.075);
+  const flutterwaveTotal = VERIFICATION_FEE + flutterwaveFee + flutterwaveVat;
   const [modalConfig, setModalConfig] = useState({ isOpen: false, title: '', message: '', type: 'info', onConfirm: () => {} });
   const showError = (title: string, message: string) =>
     setModalConfig({ isOpen: true, title, message, type: 'error', onConfirm: () => setModalConfig(prev => ({ ...prev, isOpen: false })) });
@@ -483,6 +494,26 @@ export default function VerificationPage() {
     return null;
   };
 
+  // Reconciles a Flutterwave fee payment (up to 3 attempts). Same shape as
+  // the Monnify one: the webhook usually settles it first; this is the
+  // safety net that also covers a missed webhook.
+  const reconcileFlutterwaveFee = async (paymentReference: string, transactionId: string | null, cancelled: boolean) => {
+    const { data: { session } } = await supabase.auth.getSession();
+    const token = session?.access_token;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/flutterwave-fee-reconcile`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paymentReference, flutterwaveTransactionId: transactionId, cancelled }),
+      });
+      const body = await res.json().catch(() => null);
+      if (body?.paid) return body;
+      if (body?.cancelled || body?.dead || body?.not_started) return body;
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+    return null;
+  };
+
   const submitWithMonnify = async () => {
     if (!profile || !docUrl || !selfieUrl) return;
     setMonnifyProcessing(true);
@@ -555,6 +586,86 @@ export default function VerificationPage() {
     }
   };
 
+  const submitWithFlutterwave = async () => {
+    if (!profile || !docUrl || !selfieUrl) return;
+    setFlutterwaveProcessing(true);
+    try {
+      const publicKey = process.env.NEXT_PUBLIC_FLUTTERWAVE_PUBLIC_KEY;
+      if (!publicKey) {
+        showError('Online payment is not set up yet', 'Please pay from your wallet instead.');
+        return;
+      }
+      const { data: { session } } = await supabase.auth.getSession();
+      const token = session?.access_token;
+      if (!token) throw new Error('Please sign in again to submit.');
+      const initRes = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/flutterwave-fee-initialize`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'verification',
+          document_url: docUrl,
+          selfie_url: selfieUrl,
+          document_type: docType,
+        }),
+      });
+      const init = await initRes.json().catch(() => null);
+      if (!initRes.ok || !init?.success) throw new Error(init?.error || 'Could not start the online payment.');
+      if (init.free_retry) {
+        // A rejected application retries free — no payment is taken and the
+        // server created no payment row, so the application still needs to
+        // be re-filed with the new documents. The wallet charge endpoint
+        // does that for free (it skips the charge when a paid row exists);
+        // it just needs the wallet PIN to authorize the call, so open the
+        // PIN pad for it. The pad shows ₦0 — nothing is charged.
+        showGlobalToast('Your retry is free — no payment needed. Enter your wallet PIN to re-submit your application.');
+        setFreeRetryPin(true);
+        await handleWalletPayClick();
+        return;
+      }
+      if (init.alreadyPaid) {
+        // Fee was already paid (a previous attempt) — the application was
+        // filed server-side when it was paid. Fetch the existing row and
+        // show the pending screen; never insert a verifications row here.
+        await refetchVerification();
+        setRetrying(false);
+        setStep(1);
+        return;
+      }
+      const result = await payWithFlutterwave({
+        publicKey,
+        txRef: init.paymentReference,
+        amount: init.gatewayTotal,
+        customerName: init.customerName,
+        customerEmail: init.customerEmail,
+      });
+      // Modal closed — a payment may have started, now check it.
+      setFlutterwavePending(true);
+      const outcome = await reconcileFlutterwaveFee(init.paymentReference, result.transactionId ?? null, !result.completed);
+      if (outcome?.paid) {
+        // The reconcile filed the verification row. Refresh and show it.
+        await refetchVerification();
+        setRetrying(false);
+        setStep(1);
+        showGlobalToast('Verification submitted. We will review it shortly.');
+        return;
+      }
+      if (outcome?.cancelled) {
+        showError('Payment cancelled', 'No charge was made. You can try again when ready.');
+        return;
+      }
+      if (outcome?.not_started) {
+        showError('Payment never started', 'This payment never started. You can start a new one.');
+        return;
+      }
+      showError('Payment not confirmed yet', 'Your application will appear once Flutterwave confirms the payment.');
+    } catch (err: any) {
+      showError('Submission Error', err.message || 'Could not submit your verification. Please try again.');
+    } finally {
+      setFlutterwaveProcessing(false);
+      setFlutterwavePending(false);
+    }
+  };
+
   const submitWithWallet = async (completedPin: string) => {
     if (!profile || !docUrl || !selfieUrl) return;
     setIsSubmitting(true);
@@ -604,39 +715,7 @@ export default function VerificationPage() {
       showError('Submission Error', err.message || 'Could not submit your verification. Please try again.');
     } finally {
       setIsSubmitting(false);
-    }
-  };
-
-  /* Free re-submit (retry only): no payment method, no PIN, no charge.
-     The user already paid once — charge-verification-fee re-files the
-     paid row with the new documents and skips the charge (and the PIN)
-     when a paid row exists. This is the only submit path a retry uses. */
-  const submitFreeRetry = async () => {
-    if (!profile || !docUrl || !selfieUrl) return;
-    setIsSubmitting(true);
-    try {
-      const { data: { session } } = await supabase.auth.getSession();
-      const token = session?.access_token;
-      if (!token) throw new Error('Please sign in again to submit.');
-      const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/charge-verification-fee`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          document_type: docType,
-          document_url: docUrl,
-          selfie_url: selfieUrl,
-        }),
-      });
-      const body = await res.json().catch(() => null);
-      if (!res.ok || !body?.success) throw new Error(body?.error || 'Could not re-submit your verification.');
-      await refetchVerification();
-      setRetrying(false);
-      setStep(1);
-      showGlobalToast('Verification re-submitted. We will review it shortly.');
-    } catch (err: any) {
-      showError('Submission Error', err.message || 'Could not re-submit your verification. Please try again.');
-    } finally {
-      setIsSubmitting(false);
+      setFreeRetryPin(false);
     }
   };
 
@@ -749,10 +828,10 @@ export default function VerificationPage() {
       {/* Wallet PIN pad (same pattern as the /buy checkout sheet) */}
       <PinPadModal
         isOpen={pinOpen}
-        onClose={() => { setPinOpen(false); setPin(''); setTempPin(''); }}
+        onClose={() => { setPinOpen(false); setPin(''); setTempPin(''); setFreeRetryPin(false); }}
         pinMode={pinMode}
         pin={pin}
-        totalCharge={VERIFICATION_FEE}
+        totalCharge={freeRetryPin ? 0 : VERIFICATION_FEE}
         onPinPress={handlePinPress}
         onBackspace={handlePinBackspace}
       />
@@ -1136,17 +1215,8 @@ export default function VerificationPage() {
                   <h2 className="text-2xl font-black text-foreground mb-2">Review &amp; Submit</h2>
                   <p className="text-muted-foreground text-[15px] mb-4 font-medium">Tap an image to view it fullscreen. Make sure both are clear and readable.</p>
                   <div className="mb-8 rounded-2xl bg-orange-500/10 border border-orange-500/20 px-4 py-3">
-                    {retrying ? (
-                      <>
-                        <p className="text-sm font-bold text-foreground">Already paid — this re-submission is free</p>
-                        <p className="text-xs font-medium text-muted-foreground mt-0.5">You paid once. Uploading new documents and re-submitting costs nothing.</p>
-                      </>
-                    ) : (
-                      <>
-                        <p className="text-sm font-bold text-foreground">One-time fee: ₦{VERIFICATION_FEE.toLocaleString()}</p>
-                        <p className="text-xs font-medium text-muted-foreground mt-0.5">Paid once. The badge lasts until revoked — no renewal, and a rejected application retries free.</p>
-                      </>
-                    )}
+                    <p className="text-sm font-bold text-foreground">One-time fee: ₦{VERIFICATION_FEE.toLocaleString()}</p>
+                    <p className="text-xs font-medium text-muted-foreground mt-0.5">Paid once. The badge lasts until revoked — no renewal, and a rejected application retries free.</p>
                   </div>
 
                   <div className="grid grid-cols-2 gap-5 mb-10">
@@ -1175,28 +1245,14 @@ export default function VerificationPage() {
                     ))}
                   </div>
 
-                  {/* Retry: no payment method at all — a single free re-submit. */}
-                  {retrying && (
-                    <button
-                      type="button"
-                      onClick={() => void submitFreeRetry()}
-                      disabled={isSubmitting}
-                      style={{ minHeight: '60px', height: '60px', borderRadius: '9999px' }}
-                      className="w-full border-none outline-none flex items-center justify-center gap-2 bg-orange-500 hover:bg-orange-600 text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98] disabled:opacity-60 disabled:cursor-wait"
-                    >
-                      {isSubmitting && (
-                        <span className="w-5 h-5 shrink-0 rounded-full border-2 border-current border-t-transparent animate-spin" aria-hidden="true" />
-                      )}
-                      {isSubmitting ? 'Processing…' : 'Re-submit for free'}
-                    </button>
-                  )}
-                  {/* First time: payment — same buttons and loading as the /buy checkout sheet */}
-                  {!retrying && (
-                    <>
                   {/* Payment — same buttons and loading as the /buy checkout sheet */}
                   <div className="flex justify-between items-center text-sm mb-4">
                     <span className="text-gray-500 font-bold">Verification fee</span>
                     <span className="font-black text-gray-900 dark:text-white">₦{VERIFICATION_FEE.toLocaleString()}</span>
+                  </div>
+                  <div className="flex justify-between items-center text-sm mb-4">
+                    <span className="text-gray-500 font-bold">Flutterwave fee + VAT (online only)</span>
+                    <span className="font-black text-gray-900 dark:text-white">₦{(flutterwaveFee + flutterwaveVat).toLocaleString()}</span>
                   </div>
                   <div className="flex justify-between items-center text-sm mb-6">
                     <span className="text-gray-500 font-bold">Monnify fee (online only)</span>
@@ -1205,7 +1261,7 @@ export default function VerificationPage() {
                   <button
                     type="button"
                     onClick={() => void handleWalletPayClick()}
-                    disabled={isSubmitting || monnifyProcessing}
+                    disabled={isSubmitting || monnifyProcessing || flutterwaveProcessing}
                     style={{ minHeight: '60px', height: '60px', borderRadius: '9999px' }}
                     className="w-full border-none outline-none flex items-center justify-center gap-2 bg-orange-500 hover:bg-orange-600 text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98] disabled:opacity-60 disabled:cursor-wait"
                   >
@@ -1216,15 +1272,29 @@ export default function VerificationPage() {
                   </button>
                   <div className="flex items-center gap-3 mt-6 mb-4">
                     <div className="h-px flex-1 bg-gray-200 dark:bg-gray-800" />
-                    <span className="text-[11px] font-black text-gray-500 uppercase tracking-widest">Or pay online with Monnify</span>
+                    <span className="text-[11px] font-black text-gray-500 uppercase tracking-widest">Or pay online</span>
                     <div className="h-px flex-1 bg-gray-200 dark:bg-gray-800" />
                   </div>
                   <button
                     type="button"
-                    onClick={() => void submitWithMonnify()}
-                    disabled={isSubmitting || monnifyProcessing}
+                    onClick={() => void submitWithFlutterwave()}
+                    disabled={isSubmitting || monnifyProcessing || flutterwaveProcessing}
                     style={{ minHeight: '60px', height: '60px', borderRadius: '9999px' }}
                     className="w-full outline-none flex items-center justify-center gap-2 border-2 border-gray-900 dark:border-white bg-transparent text-gray-900 dark:text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98] disabled:opacity-60 disabled:cursor-wait"
+                  >
+                    {flutterwaveProcessing && (
+                      <span className="w-5 h-5 shrink-0 rounded-full border-2 border-current border-t-transparent animate-spin" aria-hidden="true" />
+                    )}
+                    {flutterwaveProcessing
+                      ? (flutterwavePending ? 'Checking payment...' : 'Opening Flutterwave...')
+                      : `Pay ₦${flutterwaveTotal.toLocaleString()} with Flutterwave`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void submitWithMonnify()}
+                    disabled={isSubmitting || monnifyProcessing || flutterwaveProcessing}
+                    style={{ minHeight: '60px', height: '60px', borderRadius: '9999px' }}
+                    className="mt-3 w-full outline-none flex items-center justify-center gap-2 border-2 border-gray-900 dark:border-white bg-transparent text-gray-900 dark:text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98] disabled:opacity-60 disabled:cursor-wait"
                   >
                     {monnifyProcessing && (
                       <span className="w-5 h-5 shrink-0 rounded-full border-2 border-current border-t-transparent animate-spin" aria-hidden="true" />
@@ -1234,10 +1304,8 @@ export default function VerificationPage() {
                       : `Pay ₦${monnifyTotal.toLocaleString()} with Monnify`}
                   </button>
                   <p className="text-center text-[11px] text-gray-400 font-bold mt-3">
-                    The Monnify fee is charged on top — paying from your wallet has no gateway fee.
+                    The gateway fee is charged on top — paying from your wallet has no gateway fee.
                   </p>
-                    </>
-                  )}
                   <button
                     type="button"
                     onClick={() => goToStep(3)}

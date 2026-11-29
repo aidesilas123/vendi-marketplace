@@ -3,8 +3,13 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 // supabase/functions/resolve-account/index.ts
 //
 // Looks up the account holder's name for a bank + 10-digit account number.
-// Uses Monnify's CURRENT endpoint (the old /api/v1/disbursements/account/validate was retired):
+// Monnify (default) uses its CURRENT endpoint (the old
+// /api/v1/disbursements/account/validate was retired):
 //   GET /api/v2/disbursements/account/validate?accountNumber=...&bankCode=...
+// Flutterwave (when the request asks for provider 'flutterwave'):
+//   POST /v3/accounts/resolve  { account_number, account_bank }
+// Both paths return the same shape — { accountName } — so the frontend
+// does not need to change.
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -12,6 +17,13 @@ const corsHeaders = {
 };
 
 const MONNIFY_BASE = Deno.env.get('MONNIFY_BASE_URL') ?? 'https://sandbox.monnify.com';
+// Same proxy rule as process-withdrawal: when FLUTTERWAVE_PROXY_URL is set
+// (the Oracle VM carrying the whitelisted static IP), the resolve call goes
+// through it; otherwise it hits the Flutterwave API directly.
+const FLUTTERWAVE_BASE =
+  Deno.env.get('FLUTTERWAVE_PROXY_URL')?.trim() ||
+  Deno.env.get('FLUTTERWAVE_BASE_URL')?.trim() ||
+  'https://api.flutterwave.com';
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -68,6 +80,40 @@ Deno.serve(async (req) => {
     const bankCode = String(body?.bankCode ?? '').trim();
     if (!/^\d{10}$/.test(accountNumber)) throw new HttpError('Enter a valid 10-digit account number');
     if (!bankCode) throw new HttpError('Select a bank first');
+    // Payout provider: 'monnify' (default — every existing caller sends no
+    // provider, so behaviour is unchanged) or 'flutterwave'. Anything else
+    // is rejected: an unknown provider must never fall through to a
+    // default lookup path.
+    const provider = String(body?.provider ?? 'monnify').trim().toLowerCase();
+    if (provider !== 'monnify' && provider !== 'flutterwave') {
+      throw new HttpError('Unknown account provider');
+    }
+
+    // Flutterwave branch: POST /v3/accounts/resolve with the secret key as
+    // a Bearer token (no login call). Returns data.account_name.
+    if (provider === 'flutterwave') {
+      const secretKey = Deno.env.get('FLUTTERWAVE_SECRET_KEY')?.trim();
+      if (!secretKey) throw new HttpError('Account verification is not configured', 500);
+
+      const res = await fetch(`${FLUTTERWAVE_BASE}/v3/accounts/resolve`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${secretKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account_number: accountNumber, account_bank: bankCode }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = await res.json().catch(() => null);
+
+      if (!res.ok || data?.status !== 'success' || !data?.data?.account_name) {
+        console.error('Flutterwave resolve failed:', res.status, JSON.stringify(data));
+        const msg = String(data?.message ?? '');
+        if (res.status >= 500) {
+          throw new HttpError('Account verification is temporarily unavailable. Please try again.', 503);
+        }
+        throw new HttpError(msg || 'We could not verify this account. Check the bank and account number.', 422);
+      }
+
+      return json({ accountName: String(data.data.account_name).trim() });
+    }
 
     // Monnify login
     const apiKey = Deno.env.get('MONNIFY_API_KEY');

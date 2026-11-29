@@ -16,15 +16,23 @@ interface CheckoutBottomSheetProps {
   hasEnoughFunds: boolean;
   onConfirmPayment: () => void;
   onTopUp: () => void;
-  // Online path: Monnify takes 1.5% on top of the total (see buy page for the
-  // math). gatewayFee is shown in the sheet before the buyer taps pay, so they
-  // can compare it with the wallet path, which has no gateway fee.
+  // Online path: the selected provider takes its fee on top of the total
+  // (see buy page for the math — Flutterwave 2% + 7.5% VAT on the fee,
+  // Monnify 1.5%). gatewayFee is shown in the sheet before the buyer taps
+  // pay, so they can compare it with the wallet path, which has no gateway
+  // fee. gatewayVat is the VAT on the Flutterwave fee (0 for Monnify).
   gatewayFee: number;
+  gatewayVat: number;
   gatewayTotal: number;
-  // A Monnify payment is already running for this order — the button checks
+  // The online provider the buyer picked (Flutterwave is the default).
+  // The selector is locked while a payment is running — the button then
+  // checks that payment instead of starting a new one.
+  provider: 'flutterwave' | 'monnify';
+  onProviderChange: (provider: 'flutterwave' | 'monnify') => void;
+  // A payment is already running for this order — the button checks
   // that payment instead of starting (and charging) a second one.
   onlinePending?: boolean;
-  // The Monnify flow is busy (SDK loading, or the payment being confirmed)
+  // The online flow is busy (SDK loading, or the payment being confirmed)
   // — the button shows a loader and can't be tapped twice.
   onlineProcessing?: boolean;
   onPayOnline: () => void;
@@ -32,7 +40,7 @@ interface CheckoutBottomSheetProps {
 
 export const CheckoutBottomSheet = ({
   isOpen, onClose, product, itemPrice, buyerFee, totalCharge, isPromo, wallet, hasEnoughFunds, onConfirmPayment, onTopUp,
-  gatewayFee, gatewayTotal, onlinePending, onlineProcessing, onPayOnline
+  gatewayFee, gatewayVat, gatewayTotal, provider, onProviderChange, onlinePending, onlineProcessing, onPayOnline
 }: CheckoutBottomSheetProps) => {
   const [dragY, setDragY] = useState(0);
   const startY = useRef<number | null>(null);
@@ -201,31 +209,47 @@ export const CheckoutBottomSheet = ({
             </button>
           )}
 
-          {/* Pay online with Monnify — the fee is shown here, before the buyer
-              taps, so they see the full amount and can choose the wallet path
-              instead (no gateway fee). The escrow amounts stay exact: the fee
-              sits on top of the total. */}
+          {/* Pay online — the fee is shown here, before the buyer taps,
+              so they see the full amount and can choose the wallet path
+              instead (no gateway fee). The escrow amounts stay exact: the
+              fee sits on top of the total. The provider picker comes first:
+              Flutterwave is the default, Monnify is the fallback. */}
           <div className="mt-6">
             <div className="flex items-center gap-3 mb-4">
               <div className="h-px flex-1 bg-gray-200 dark:bg-gray-800" />
-              <span className="text-[11px] font-black text-gray-500 uppercase tracking-widest">Or pay online with Monnify</span>
+              <span className="text-[11px] font-black text-gray-500 uppercase tracking-widest">Or pay online</span>
               <div className="h-px flex-1 bg-gray-200 dark:bg-gray-800" />
             </div>
-            {/* Gateway-fee banner: Monnify's 1.5% fee (capped at ₦2,000) is
-                charged on top of the total, so a buyer picking Monnify sees
-                the exact extra cost here — not after paying. The wallet path
-                has no gateway fee. */}
-            <div className="flex items-start gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 px-3.5 py-3 mb-4 dark:border-amber-800 dark:bg-amber-950/40">
-              <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-amber-500 text-[11px] font-black text-white mt-px" aria-hidden="true">!</span>
-              <p className="text-[13px] leading-snug font-bold text-amber-900 dark:text-amber-100">
-                Monnify adds a ₦{gatewayFee.toLocaleString()} gateway fee on top of your total.
-                <span className="block font-medium text-amber-800 dark:text-amber-200 mt-0.5">Paying from your Vendi wallet has no gateway fee.</span>
-              </p>
+            <div className="flex gap-2 mb-4">
+              {([
+                { id: 'flutterwave' as const, label: 'Flutterwave' },
+                { id: 'monnify' as const, label: 'Monnify' },
+              ]).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onProviderChange(opt.id)}
+                  disabled={onlinePending}
+                  className={`flex-1 py-3 rounded-full font-black text-sm transition-colors cursor-pointer active:scale-[0.98] disabled:opacity-60 border-none outline-none ${
+                    provider === opt.id
+                      ? 'bg-gray-900 dark:bg-white text-white dark:text-gray-900'
+                      : 'bg-gray-100 dark:bg-gray-800 text-gray-500'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
             <div className="flex justify-between items-center text-sm mb-4">
-              <span className="text-gray-500 font-bold">Monnify fee</span>
+              <span className="text-gray-500 font-bold">{provider === 'flutterwave' ? 'Flutterwave fee (2%)' : 'Monnify fee (1.5%)'}</span>
               <span className="font-black text-gray-900 dark:text-white">₦{gatewayFee.toLocaleString()}</span>
             </div>
+            {provider === 'flutterwave' && (
+              <div className="flex justify-between items-center text-sm mb-4">
+                <span className="text-gray-500 font-bold">VAT on fee (7.5%)</span>
+                <span className="font-black text-gray-900 dark:text-white">₦{gatewayVat.toLocaleString()}</span>
+              </div>
+            )}
             <button
               onClick={onPayOnline}
               disabled={onlineProcessing}
@@ -236,13 +260,13 @@ export const CheckoutBottomSheet = ({
                 <span className="w-5 h-5 shrink-0 rounded-full border-2 border-current border-t-transparent animate-spin" aria-hidden="true" />
               )}
               {onlineProcessing
-                ? (onlinePending ? 'Checking payment...' : 'Opening Monnify...')
-                : (onlinePending ? 'Check my Monnify payment' : `Pay ₦${gatewayTotal.toLocaleString()} with Monnify`)}
+                ? (onlinePending ? 'Checking payment...' : `Opening ${provider === 'flutterwave' ? 'Flutterwave' : 'Monnify'}...`)
+                : (onlinePending ? `Check my ${provider === 'flutterwave' ? 'Flutterwave' : 'Monnify'} payment` : `Pay ₦${gatewayTotal.toLocaleString()} with ${provider === 'flutterwave' ? 'Flutterwave' : 'Monnify'}`)}
             </button>
             <p className="text-center text-[11px] text-gray-400 font-bold mt-3">
               {onlinePending
-                ? 'Payment started — tap to check whether Monnify has confirmed it.'
-                : 'The Monnify fee is charged on top — paying from your wallet has no gateway fee.'}
+                ? `Payment started — tap to check whether ${provider === 'flutterwave' ? 'Flutterwave' : 'Monnify'} has confirmed it.`
+                : `The ${provider === 'flutterwave' ? 'Flutterwave' : 'Monnify'} fee is charged on top — paying from your wallet has no gateway fee.`}
             </p>
           </div>
         </div>

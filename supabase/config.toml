@@ -1,3 +1,5 @@
+# supabase/config.toml
+#
 # For detailed configuration reference documentation, visit:
 # https://supabase.com/docs/guides/local-development/cli/config
 # A string used to distinguish different Supabase projects on the same host. Defaults to the
@@ -809,3 +811,63 @@ entrypoint = "./functions/waitlist-join/index.ts"
 # Specifies static files to be bundled with the function. Supports glob patterns.
 # For example, if you want to serve static HTML pages in your function:
 # static_files = [ "./functions/waitlist-join/*.html" ]
+
+# CORRECTED 2026-11-30: verify_jwt = true on the four functions the app
+# calls with a user JWT (or the webhook calls with the service-role key).
+# The CLI's `functions new` wrote false on all five; only the webhook
+# stays false, because Flutterwave calls it with no JWT and authenticates
+# with the verif-hash header instead.
+[functions.flutterwave-checkout-initialize]
+enabled = true
+verify_jwt = true
+import_map = "./functions/flutterwave-checkout-initialize/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/flutterwave-checkout-initialize/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/flutterwave-checkout-initialize/*.html" ]
+
+[functions.flutterwave-checkout-reconcile]
+enabled = true
+verify_jwt = true
+import_map = "./functions/flutterwave-checkout-reconcile/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/flutterwave-checkout-reconcile/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/flutterwave-checkout-reconcile/*.html" ]
+
+[functions.flutterwave-webhook]
+enabled = true
+verify_jwt = false
+import_map = "./functions/flutterwave-webhook/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/flutterwave-webhook/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/flutterwave-webhook/*.html" ]
+
+[functions.flutterwave-fee-initialize]
+enabled = true
+verify_jwt = true
+import_map = "./functions/flutterwave-fee-initialize/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/flutterwave-fee-initialize/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/flutterwave-fee-initialize/*.html" ]
+
+[functions.flutterwave-fee-reconcile]
+enabled = true
+verify_jwt = true
+import_map = "./functions/flutterwave-fee-reconcile/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/flutterwave-fee-reconcile/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/flutterwave-fee-reconcile/*.html" ]

@@ -6,9 +6,19 @@ const corsHeaders = {
 };
 
 const MONNIFY_BASE = Deno.env.get('MONNIFY_BASE_URL') ?? 'https://sandbox.monnify.com';
+// Same proxy rule as process-withdrawal: when FLUTTERWAVE_PROXY_URL is set
+// (the Oracle VM carrying the whitelisted static IP), the bank list goes
+// through it; otherwise it hits the Flutterwave API directly.
+const FLUTTERWAVE_BASE =
+  Deno.env.get('FLUTTERWAVE_PROXY_URL')?.trim() ||
+  Deno.env.get('FLUTTERWAVE_BASE_URL')?.trim() ||
+  'https://api.flutterwave.com';
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000; // bank lists barely change; 6h per warm instance
 
-let cache: { at: number; banks: { code: string; name: string }[] } | null = null;
+// One cache per provider — the two lists are different sources and must
+// never be served to each other.
+let monnifyCache: { at: number; banks: { code: string; name: string }[] } | null = null;
+let flutterwaveCache: { at: number; banks: { code: string; name: string }[] } | null = null;
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -22,7 +32,7 @@ Deno.serve(async (req) => {
   try {
     const supabase = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
 
-    // Only signed-in Vendi users (protects your Monnify quota)
+    // Only signed-in Vendi users (protects your provider quota)
     const authHeader = req.headers.get('Authorization');
     if (!authHeader) throw new Error('Missing Authorization header');
     const {
@@ -31,8 +41,49 @@ Deno.serve(async (req) => {
     } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
     if (authError || !user) throw new Error('Unauthorized access');
 
-    if (cache && Date.now() - cache.at < CACHE_TTL_MS) {
-      return json({ banks: cache.banks, cached: true });
+    // Payout provider: 'monnify' (default — every existing caller sends no
+    // provider, so behaviour is unchanged) or 'flutterwave'. Anything else
+    // is rejected: an unknown provider must never fall through to a
+    // default bank list.
+    const body = await req.json().catch(() => ({}));
+    const provider = String(body?.provider ?? 'monnify').trim().toLowerCase();
+    if (provider !== 'monnify' && provider !== 'flutterwave') {
+      throw new Error('Unknown bank provider');
+    }
+
+    // Flutterwave branch: GET /v3/banks/NG with the secret key as a Bearer
+    // token (no login call). The response is mapped to the same shape the
+    // Monnify path returns ({ code, name }, deduped and sorted), so the
+    // frontend does not need to change.
+    if (provider === 'flutterwave') {
+      if (flutterwaveCache && Date.now() - flutterwaveCache.at < CACHE_TTL_MS) {
+        return json({ banks: flutterwaveCache.banks, cached: true });
+      }
+
+      const secretKey = Deno.env.get('FLUTTERWAVE_SECRET_KEY')?.trim();
+      if (!secretKey) throw new Error('Bank list is not configured');
+
+      const banksRes = await fetch(`${FLUTTERWAVE_BASE}/v3/banks/NG`, {
+        headers: { Authorization: `Bearer ${secretKey}` },
+        signal: AbortSignal.timeout(15000),
+      });
+      const banksData = await banksRes.json().catch(() => null);
+      if (!banksRes.ok || banksData?.status !== 'success' || !Array.isArray(banksData?.data)) {
+        throw new Error(banksData?.message || 'Could not load banks');
+      }
+
+      const seen = new Set<string>();
+      const banks = (banksData.data as { name: string; code: string }[])
+        .filter((b) => b?.name && b?.code && !seen.has(String(b.code)) && seen.add(String(b.code)))
+        .map((b) => ({ code: String(b.code), name: String(b.name).trim() }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+      flutterwaveCache = { at: Date.now(), banks };
+      return json({ banks });
+    }
+
+    if (monnifyCache && Date.now() - monnifyCache.at < CACHE_TTL_MS) {
+      return json({ banks: monnifyCache.banks, cached: true });
     }
 
     const base64Auth = btoa(`${Deno.env.get('MONNIFY_API_KEY')!}:${Deno.env.get('MONNIFY_SECRET_KEY')!}`);
@@ -57,7 +108,7 @@ Deno.serve(async (req) => {
       .map((b) => ({ code: String(b.code), name: String(b.name).trim() }))
       .sort((a, b) => a.name.localeCompare(b.name));
 
-    cache = { at: Date.now(), banks };
+    monnifyCache = { at: Date.now(), banks };
     return json({ banks });
   } catch (error: any) {
     console.error('List Banks Error:', error);

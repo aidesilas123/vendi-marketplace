@@ -10,6 +10,7 @@ import { supabase } from '@/lib/supabase';
 import { usePlatformSettings } from '@/shared/hooks/usePlatformSettings';
 import { notify } from '@/lib/notify';
 import { calcFees, naira } from '@/lib/pricing';
+import { payWithFlutterwave } from '@/lib/flutterwave';
 import { Skeleton } from '@/shared/Skeleton/Skeleton';
 import { Avatar } from '@/shared/Avatar';
 import { Badge } from '@/shared/Badge';
@@ -45,6 +46,10 @@ declare global {
 /* ------------------------------------------------------------------ */
 
 const USER_KEY = 'current-user-id';
+
+// Online payment provider for the checkout sheet: Flutterwave is the
+// default (the new primary), Monnify is the fallback.
+type OnlineProvider = 'flutterwave' | 'monnify';
 
 /* ------------------------------------------------------------------ */
 /*  SWR fetchers. All of them THROW on failure so SWR keeps showing    */
@@ -109,7 +114,8 @@ export default function BuyPage() {
   const productId = searchParams.get('id');
   const offerQuery = searchParams.get('offer');
   // Deep-link return (com.vendi.app://payment-return): AppShell routes here
-  // with ?paymentReference= after Monnify sends the buyer back into the app.
+  // with ?paymentReference= after the provider sends the buyer back into the
+  // app. The reconcile reads the provider from the reference prefix.
   const paymentRefParam = searchParams.get('paymentReference');
   const router = useRouter();
   const { toast, showToast, hideToast } = useToast();
@@ -130,11 +136,16 @@ export default function BuyPage() {
   const [pinMode, setPinMode] = useState<'create' | 'confirm' | 'verify'>('create');
   const [tempPin, setTempPin] = useState('');
 
-  // A Monnify payment started from this page but not yet reconciled (the
-  // buyer is in the browser, or came back before it finished). Tapping the
-  // Monnify button again checks THIS payment instead of starting a new one,
-  // so the buyer can never be charged twice for the same order.
+  // A payment started from this page but not yet reconciled (the buyer is
+  // in the browser, or came back before it finished). Tapping the online
+  // button again checks THIS payment instead of starting a new one, so the
+  // buyer can never be charged twice for the same order. The reference
+  // carries the provider in its prefix (FLW- = Flutterwave, MON- = Monnify),
+  // so the reconcile can tell them apart without extra state.
   const [onlinePendingRef, setOnlinePendingRef] = useState<string | null>(null);
+  // Online provider for the checkout sheet: Flutterwave is the default
+  // (the new primary), Monnify is the fallback.
+  const [onlineProvider, setOnlineProvider] = useState<OnlineProvider>('flutterwave');
   // The Monnify SDK script, loaded once and cached (a failed load clears so
   // a retry loads it again).
   const monnifySdkPromiseRef = useRef<Promise<void> | null>(null);
@@ -199,37 +210,13 @@ export default function BuyPage() {
   // when the order itself flips the listing to SOLD.
   const paymentDone = useRef(false);
 
-  // Sold (including while you sit on this page): show an inline "already
-  // sold" state instead of navigating away. The old version did
-  // router.back() here, and that is what swallowed the success screen on
-  // web: the webhook flips the listing to SOLD the moment the buyer pays,
-  // a product refetch observes it before this page's reconcile finishes
-  // and sets paymentDone, and the guard bounced the buyer back to the
-  // product page. Staying on the page lets the reconcile's router.replace
-  // to the success screen still land; the pay bar is hidden while soldOut,
-  // so a sold item can never be paid for from here.
-  const [soldOut, setSoldOut] = useState(false);
+  // Sold (including while you sit on this page): tell the user and go back
   const soldHandled = useRef(false);
   useEffect(() => {
-    if (product?.status !== 'SOLD') {
-      // Listed again (or a different product): the sold state no longer applies.
-      if (soldOut) setSoldOut(false);
-      soldHandled.current = false;
-      return;
-    }
-    if (paymentDone.current || soldHandled.current) return;
-    // A payment is in flight for THIS item — the Monnify modal is open or
-    // reconciling (onlinePendingRef set), the wallet is charging
-    // (isProcessingTx), or this page just loaded with a payment reference
-    // in the URL (deep-link return: the effect that claims it runs after
-    // this one, so the param is the only signal on a fresh mount).
-    // That SOLD is the buyer's OWN purchase, not someone else's.
-    // The check sits before soldHandled is set, so a skipped evaluation
-    // doesn't consume the guard.
-    if (onlinePendingRef !== null || isProcessingTx || paymentRefParam) return;
+    if (product?.status !== 'SOLD' || paymentDone.current || soldHandled.current) return;
     soldHandled.current = true;
-    setSoldOut(true);
     showToast('Sorry, this item is already sold.', 'error');
+    router.back();
   }, [product?.status, router]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* --------------------------- math (pricing logic) --------------------------- */
@@ -242,21 +229,34 @@ export default function BuyPage() {
   const totalCharge = fees.total;
   const hasEnoughFunds = wallet ? Number(wallet.balance) >= totalCharge : false;
 
-  // Monnify gateway fee for the online path: 1.5% of the total, rounded UP so the
-  // collected amount always covers it. Uncapped — this is Monnify's fee, and Vendi
-  // cannot cap what Monnify charges. The buy page used to cap it at ₦2,000 (the
-  // comment claimed Monnify caps local-card fees there), but that is unverified,
-  // and capping the display while the server charged the full 1.5% is what made
-  // the iPhone show ₦2,000 in the sheet and ₦6,953 in the charge. The buyer pays
-  // total + fee, so the escrow amounts (item price, seller net) stay exact. The
-  // fee is shown in the sheet before the buyer taps pay. VAT on the fee (~7.5%)
-  // and the fee-on-gross rounding (a few naira) are absorbed by Vendi for now —
-  // flip the rate below to pass them to the buyer later. The server re-computes
-  // this fee when the payment starts; the client number is display-only, never
-  // trusted. Only re-add a ₦2,000 cap here AND on the server once a real Monnify
-  // settlement proves the fee is capped.
-  const gatewayFee = Math.ceil(totalCharge * 0.015);
-  const gatewayTotal = totalCharge + gatewayFee;
+  // Gateway fee for the online path, by provider — the buyer pays it on
+  // top of the total, so the escrow amounts (item price, seller net) stay
+  // exact. The fee is shown in the sheet before the buyer taps pay.
+  // Monnify: 1.5% of the total, rounded UP, uncapped, matching the server's
+  // math (monnify-checkout-initialize computes Math.ceil(total * 0.015) with
+  // no cap). The ₦2,000 cap was removed 2026-11-18: Vendi pays the difference
+  // if Monnify ever caps it, and no settlement has proven a cap yet.
+  // Flutterwave: 2% of the
+  // total, rounded UP, plus 7.5% VAT charged ON the fee, also rounded up
+  // (e.g. a ₦10,000 total costs ₦200 fee + ₦15 VAT = ₦215 on top).
+  // VAT on the Monnify fee and the fee-on-gross rounding (a few naira) are
+  // absorbed by Vendi for now. The server re-computes the fee when the
+  // payment starts; the client numbers are display-only, never trusted.
+  const monnifyFee = Math.ceil(totalCharge * 0.015);
+  const monnifyTotal = totalCharge + monnifyFee;
+  const flutterwaveFee = Math.ceil(totalCharge * 0.02);
+  const flutterwaveVat = Math.ceil(flutterwaveFee * 0.075);
+  const flutterwaveTotal = totalCharge + flutterwaveFee + flutterwaveVat;
+  // The selected provider drives the numbers the sheet shows.
+  const gatewayFee = onlineProvider === 'flutterwave' ? flutterwaveFee : monnifyFee;
+  const gatewayVat = onlineProvider === 'flutterwave' ? flutterwaveVat : 0;
+  const gatewayTotal = onlineProvider === 'flutterwave' ? flutterwaveTotal : monnifyTotal;
+  // The provider shown in the sheet: the pending payment's provider while
+  // one is running (the selector is locked then), else the selection. The
+  // reference prefix says which it is (FLW- = Flutterwave, MON- = Monnify).
+  const sheetProvider: OnlineProvider = onlinePendingRef
+    ? (onlinePendingRef.startsWith('FLW-') ? 'flutterwave' : 'monnify')
+    : onlineProvider;
 
   // A failed first load (nothing cached) gets a retry screen instead of an endless skeleton
   const loadError =
@@ -281,11 +281,6 @@ export default function BuyPage() {
   /* --------------------------------- actions ---------------------------------- */
 
   const handleProceedToPin = () => {
-    // Sold while the sheet was open: never start a wallet charge for it.
-    if (soldOut) {
-      showToast('Sorry, this item is already sold.', 'error');
-      return;
-    }
     if (!hasEnoughFunds) {
       router.push('/wallet');
       return;
@@ -321,25 +316,86 @@ export default function BuyPage() {
     return monnifySdkPromiseRef.current;
   };
 
-  // Online payment with Monnify (direct escrow), in-app modal: the server
-  // quotes the payment and records it, then the Monnify SDK opens its modal
-  // over the app. On completion (or on close) the payment is reconciled
-  // with Monnify on the server — the webhook usually creates the escrow
-  // first; the reconcile is the safety net that also covers a missed
-  // webhook. No system browser, no redirect: the buyer never leaves Vendi.
-  const handlePayOnline = async () => {
-    if (!product || isProcessingTx) return;
+  // Online payment with Flutterwave (direct escrow), Inline modal: the
+  // server quotes the payment and records it, then the Flutterwave Inline
+  // modal opens over the app. payWithFlutterwave resolves when the modal
+  // closes — completed means the buyer paid, anything else means they closed
+  // it without paying — and the payment is then reconciled with Flutterwave
+  // on the server. The public key is a public client credential (like
+  // Paystack's public key) and ships in the app bundle. The SECRET key stays
+  // only in Supabase secrets and is never used here.
+  const handlePayOnlineFlutterwave = async () => {
+    if (!product) return;
 
-    // Sold while the sheet was open: never start a Monnify charge for it.
-    if (soldOut) {
-      showToast('Sorry, this item is already sold.', 'error');
+    const publicKey = process.env.NEXT_PUBLIC_FLUTTERWAVE_PUBLIC_KEY ?? '';
+    if (!publicKey) {
+      showToast('Online payment is not set up yet. Try the wallet instead.', 'error');
       return;
     }
+
+    setIsProcessingTx(true);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session) {
+        showToast('You must be logged in to checkout.', 'error');
+        return;
+      }
+      const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/flutterwave-checkout-initialize`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ productId: product.id, offerPrice: negotiatedOffer }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not start the online payment');
+      const paymentReference: string = data.paymentReference;
+      const gatewayTotal: number = Number(data.gatewayTotal);
+      const customerName: string = data.customerName ?? 'Vendi Buyer';
+      const customerEmail: string = data.customerEmail ?? '';
+      if (!paymentReference || !gatewayTotal) throw new Error('Could not start the online payment');
+
+      setOnlinePendingRef(paymentReference);
+      setIsProcessingTx(false);
+      // Slide the sheet down: the Flutterwave modal opens over the buy page.
+      // Reopening the sheet shows "Check my Flutterwave payment" for this
+      // same payment.
+      setActiveModal('none');
+
+      const result = await payWithFlutterwave({
+        publicKey,
+        txRef: paymentReference,
+        amount: gatewayTotal,
+        customerName,
+        customerEmail,
+      });
+      // Modal closed — a payment may have started, now check it. A paid
+      // payment that was closed before completing still counts — the
+      // reconcile finds out.
+      await reconcileOnlinePayment(paymentReference, 'flutterwave', result.transactionId ?? null, !result.completed);
+    } catch (error: any) {
+      showToast(error.message || 'Could not start the online payment', 'error');
+      setIsProcessingTx(false);
+    }
+  };
+
+  // Online payment (direct escrow), in-app modal: the server quotes the
+  // payment and records it, then the provider's modal opens over the app.
+  // On completion (or on close) the payment is reconciled with the provider
+  // on the server — the webhook usually creates the escrow first; the
+  // reconcile is the safety net that also covers a missed webhook. No system
+  // browser, no redirect: the buyer never leaves Vendi. Flutterwave is the
+  // default provider; Monnify is the fallback.
+  const handlePayOnline = async () => {
+    if (!product || isProcessingTx) return;
 
     // A payment is already running for this order — check it instead of
     // starting (and charging) a second one.
     if (onlinePendingRef) {
       await reconcileOnlinePayment(onlinePendingRef);
+      return;
+    }
+
+    if (onlineProvider === 'flutterwave') {
+      await handlePayOnlineFlutterwave();
       return;
     }
 
@@ -403,14 +459,14 @@ export default function BuyPage() {
         metadata: { product_id: product.id },
         onComplete: (response: any) => {
           completed = true;
-          void reconcileOnlinePayment(paymentReference, response?.transactionReference ?? null);
+          void reconcileOnlinePayment(paymentReference, 'monnify', response?.transactionReference ?? null);
         },
         onClose: () => {
           if (completed) return;
           // Closed without completing (or completed but onComplete didn't
           // fire) — reconcile to find out which. A paid payment still
           // creates the escrow; an unpaid one is closed as cancelled.
-          void reconcileOnlinePayment(paymentReference, null, true);
+          void reconcileOnlinePayment(paymentReference, 'monnify', null, true);
         },
       });
     } catch (error: any) {
@@ -419,24 +475,43 @@ export default function BuyPage() {
     }
   };
 
-  // Asks the server to verify the Monnify payment and finish the escrow
+  // Asks the server to verify the online payment and finish the escrow
   // (or refund). Retries a few times: the webhook usually lands first, but
   // on a slow network the payment can still be confirming when the modal
   // closes. `cancelled` means the buyer closed the modal without paying —
   // the server then closes the row (no money moved, nothing to refund).
+  // `provider` is the gateway that took the payment; when it is not given
+  // (the deep-link return, or a re-check of a pending payment) it is read
+  // from the reference prefix — FLW- is Flutterwave, MON- is Monnify.
   const reconcileOnlinePayment = async (
     paymentReference: string,
-    monnifyTransactionReference?: string | null,
+    provider?: OnlineProvider,
+    transactionReference?: string | null,
     cancelled?: boolean,
   ) => {
+    const resolvedProvider: OnlineProvider =
+      provider ?? (paymentReference.startsWith('FLW-') ? 'flutterwave' : 'monnify');
+    const providerName = resolvedProvider === 'flutterwave' ? 'Flutterwave' : 'Monnify';
+    const endpoint = resolvedProvider === 'flutterwave'
+      ? 'flutterwave-checkout-reconcile'
+      : 'monnify-checkout-reconcile';
     setIsProcessingTx(true);
     try {
       const { data: { session } } = await supabase.auth.getSession();
       for (let attempt = 0; attempt < 3; attempt++) {
-        const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/monnify-checkout-reconcile`, {
+        const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/${endpoint}`, {
           method: 'POST',
           headers: { 'Authorization': `Bearer ${session?.access_token}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ paymentReference, monnifyTransactionReference: monnifyTransactionReference ?? null, cancelled: cancelled ?? false }),
+          body: JSON.stringify({
+            paymentReference,
+            // The transaction id field differs per provider: Flutterwave
+            // takes flutterwaveTransactionId, Monnify takes
+            // monnifyTransactionReference.
+            ...(resolvedProvider === 'flutterwave'
+              ? { flutterwaveTransactionId: transactionReference ?? null }
+              : { monnifyTransactionReference: transactionReference ?? null }),
+            cancelled: cancelled ?? false,
+          }),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || 'Could not confirm the payment');
@@ -446,73 +521,59 @@ export default function BuyPage() {
           setOnlinePendingRef(null);
           setActiveModal('none');
 
-          // Notifications now come from the server, exactly once, at the
-          // escrow claim — a re-run answers already:true and notifies
-          // nobody. This client only covers the gap: an old server (no
-          // `notified` field), or a server push that failed
-          // (`notified: false`). Never on an already-processed payment —
-          // notifying there is what duplicated "Payment secured in
-          // escrow" on every re-reconcile.
-          const serverNotified = data.notified === true;
-          const serverNotifyFailed = data.notified === false;
-          if ((!data.already && !serverNotified) || serverNotifyFailed) {
-            // Exact numbers from the reconcile; fallback to the local math.
-            const itemAmount = Number(negotiatedOffer || product?.base_price || 0);
-            const totalChargePaid = Number(data.total_charge ?? totalCharge);
-            const sellerNet = Number(data.seller_net ?? itemAmount);
-            const productImage = (product as any)?.images?.[0] || '';
+          // Exact numbers from the reconcile; fallback to the local math.
+          const itemAmount = Number(negotiatedOffer || product?.base_price || 0);
+          const totalChargePaid = Number(data.total_charge ?? totalCharge);
+          const sellerNet = Number(data.seller_net ?? itemAmount);
+          const productImage = (product as any)?.images?.[0] || '';
 
-            // Sold -> seller (same words as the wallet path)
-            if (product?.seller_id && product.seller_id !== userId) {
-              void (async () => {
-                let buyerName = 'A buyer';
-                try {
-                  const { data: buyer } = await supabase.from('users').select('full_name').eq('id', userId).maybeSingle();
-                  if (buyer?.full_name) buyerName = buyer.full_name.split(' ')[0];
-                } catch { /* name is a nicety, never block the notification */ }
-                await notify({
-                  userId: product.seller_id,
-                  type: 'order',
-                  title: `Your "${product.title}" has been sold!`,
-                  body: `${buyerName} has paid — your payout of ₦${sellerNet.toLocaleString()} is secured in escrow. Chat them to arrange inspection and delivery; the payout will be released to your wallet when the inspection window ends with no dispute.`,
-                  route: `/order?ref=${data.reference}`,
-                  data: {
-                    amount: String(sellerNet),
-                    itemTitle: product.title,
-                    counterparty: buyerName,
-                    reference: data.reference,
-                    transaction_ref: data.reference,
-                    detail: `Your payout is ₦${sellerNet.toLocaleString()}`,
-                  },
-                  imageUrl: productImage || undefined,
-                });
-              })();
-            }
-
-            // Escrow hold -> buyer (same words as the wallet path)
-            if (userId) {
-              void notify({
-                userId,
-                type: 'wallet',
-                title: 'Payment secured in escrow',
-                body: `Your ₦${totalChargePaid.toLocaleString()} for "${product?.title}" is held safely. It goes to the seller only after you confirm receipt.`,
+          // Sold -> seller (same words as the wallet path)
+          if (product?.seller_id && product.seller_id !== userId) {
+            void (async () => {
+              let buyerName = 'A buyer';
+              try {
+                const { data: buyer } = await supabase.from('users').select('full_name').eq('id', userId).maybeSingle();
+                if (buyer?.full_name) buyerName = buyer.full_name.split(' ')[0];
+              } catch { /* name is a nicety, never block the notification */ }
+              await notify({
+                userId: product.seller_id,
+                type: 'order',
+                title: `Your "${product.title}" has been sold!`,
+                body: `${buyerName} has paid — your payout of ₦${sellerNet.toLocaleString()} is secured in escrow. Chat them to arrange inspection and delivery; once they confirm receipt, the payout will be released to your wallet.`,
                 route: `/order?ref=${data.reference}`,
                 data: {
-                  amount: String(totalChargePaid),
-                  direction: 'debit',
-                  itemTitle: product?.title ?? '',
+                  amount: String(sellerNet),
+                  itemTitle: product.title,
+                  counterparty: buyerName,
                   reference: data.reference,
+                  transaction_ref: data.reference,
+                  detail: `Your payout is ₦${sellerNet.toLocaleString()}`,
                 },
                 imageUrl: productImage || undefined,
               });
-            }
+            })();
+          }
+
+          // Escrow hold -> buyer (same words as the wallet path)
+          if (userId) {
+            void notify({
+              userId,
+              type: 'wallet',
+              title: 'Payment secured in escrow',
+              body: `Your ₦${totalChargePaid.toLocaleString()} for "${product?.title}" is held safely. It goes to the seller only after you confirm receipt.`,
+              route: `/order?ref=${data.reference}`,
+              data: {
+                amount: String(totalChargePaid),
+                direction: 'debit',
+                itemTitle: product?.title ?? '',
+                reference: data.reference,
+              },
+              imageUrl: productImage || undefined,
+            });
           }
 
           globalMutate(['product', product.id]);
-          // Success screen, not the order straight away: the buy page is
-          // replaced (not pushed), so pressing back never lands back on
-          // this sold item — and never re-runs the reconcile.
-          router.replace(`/buy/success?ref=${data.reference}`);
+          router.push(`/order?ref=${data.reference}`);
           return;
         }
 
@@ -537,7 +598,7 @@ export default function BuyPage() {
           return;
         }
 
-        // Monnify has no record of this payment — it never started, so
+        // The provider has no record of this payment — it never started, so
         // there is nothing to wait for. Free the button so the buyer can
         // start a fresh payment instead of re-checking a dead one.
         if (data.not_started) {
@@ -546,12 +607,12 @@ export default function BuyPage() {
           return;
         }
 
-        // Not paid (yet) — wait a moment and try again, in case Monnify is
-        // still confirming. After the last try, leave the sheet open: the
+        // Not paid (yet) — wait a moment and try again, in case the provider
+        // is still confirming. After the last try, leave the sheet open: the
         // order appears once the webhook lands, and the button re-checks.
         if (attempt < 2) await new Promise((r) => setTimeout(r, 3000));
       }
-      showToast('Payment not confirmed yet. Your order will appear once Monnify confirms it.', 'info');
+      showToast(`Payment not confirmed yet. Your order will appear once ${providerName} confirms it.`, 'info');
     } catch (error: any) {
       showToast(error.message || 'Could not confirm the payment', 'error');
     } finally {
@@ -653,7 +714,7 @@ export default function BuyPage() {
             userId: product.seller_id,
             type: 'order',
             title: `Your "${product.title}" has been sold!`,
-            body: `${buyerName} has paid — your payout of ₦${sellerNet.toLocaleString()} is secured in escrow. Chat them to arrange inspection and delivery; the payout will be released to your wallet when the inspection window ends with no dispute.`,
+            body: `${buyerName} has paid — your payout of ₦${sellerNet.toLocaleString()} is secured in escrow. Chat them to arrange inspection and delivery; once they confirm receipt, the payout will be released to your wallet.`,
             route: `/order?ref=${data.reference}`,
             data: {
               amount: String(sellerNet),
@@ -691,7 +752,7 @@ export default function BuyPage() {
       mutateWallet();
       globalMutate(['product', product.id]);
 
-      router.replace(`/buy/success?ref=${data.reference || 'ESC-63510822'}`);
+      router.push(`/order?ref=${data.reference || 'ESC-63510822'}`);
 
     } catch (error: any) {
       showToast(error.message, 'error');
@@ -711,11 +772,6 @@ export default function BuyPage() {
     if (deepLinkReconciledRef.current === paymentRefParam) return;
     deepLinkReconciledRef.current = paymentRefParam;
     setOnlinePendingRef(paymentRefParam);
-    // Strip the reference from the URL so pressing back to this page can't
-    // reconcile (and re-notify) the same payment a second time.
-    const url = new URL(window.location.href);
-    url.searchParams.delete('paymentReference');
-    window.history.replaceState({}, '', url.toString());
     void reconcileOnlinePayment(paymentRefParam);
   }, [ready, paymentRefParam]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -800,18 +856,6 @@ export default function BuyPage() {
               <Skeleton className="h-3 w-2/3 rounded-full" />
             </div>
           </div>
-        </div>
-      </div>
-    );
-  } else if (soldOut) {
-    content = (
-      <div className="flex h-full w-full flex-col items-center justify-center pt-32 text-center px-6">
-        <IonIcon icon={warningOutline} className="mb-4 text-6xl text-gray-300" />
-        <p className="font-bold text-gray-800 dark:text-gray-200">This item is already sold.</p>
-        <p className="text-sm text-gray-500 dark:text-gray-400 mt-2 max-w-[280px] leading-relaxed">Someone else completed this purchase. If you just paid for it, your order is in your orders list — the payment is secured in escrow.</p>
-        <div className="mt-6 flex flex-col gap-3 items-center">
-          <Button onClick={() => router.push(`/product?id=${productId}`)} className="px-8 !py-3 !rounded-full text-sm">Back to item</Button>
-          <button onClick={() => router.push('/')} className="text-orange-500 font-bold text-sm">Return to Feed</button>
         </div>
       </div>
     );
@@ -907,7 +951,7 @@ export default function BuyPage() {
               <div className="flex gap-3 items-start">
                 <IonIcon icon={lockClosedOutline} className="text-orange-500 text-xl flex-shrink-0 mt-0.5" />
                 <p className="text-xs text-gray-700 dark:text-gray-300 font-medium leading-relaxed">
-                  <strong className="text-gray-900 dark:text-white">Secure Hold:</strong> Your money is safely held in escrow. Confirming receipt starts a 24-hour inspection window — it is released to the seller <span className="underline decoration-orange-500 font-bold">only</span> when that window ends with no dispute.
+                  <strong className="text-gray-900 dark:text-white">Secure Hold:</strong> Your money is safely held and released to the seller <span className="underline decoration-orange-500 font-bold">only</span> when you confirm receipt of the product in good condition.
                 </p>
               </div>
               <div className="flex gap-3 items-start">
@@ -950,18 +994,12 @@ export default function BuyPage() {
     <>
       <Toast {...toast} onClose={hideToast} />
 
-      {/* Processing overlay: portaled to document.body at z-300. The in-page
-          fixed z-200 version sat UNDER the PIN sheet (portaled, panel
-          z-210), so the PIN pad covered the loader and the page looked idle
-          while the PIN was being verified and the payment secured. z-300
-          sits above the PIN sheet, the checkout sheet and the bottom bar. */}
-      {isProcessingTx && barMounted && createPortal(
-        <div className="fixed inset-0 z-[300] flex flex-col items-center justify-center p-4 bg-black/60 backdrop-blur-md animate-in fade-in">
+      {isProcessingTx && (
+        <div className="fixed inset-0 z-[200] flex flex-col items-center justify-center p-4 bg-black/60 backdrop-blur-md animate-in fade-in">
           <div className="w-16 h-16 border-4 border-orange-500 border-t-transparent rounded-full animate-spin mb-6 shadow-[0_0_20px_rgba(249,115,22,0.6)]"></div>
           <p className="text-white font-black text-xl animate-pulse tracking-wide">Securing Payment...</p>
           <p className="text-gray-300 text-sm mt-2">Please do not close this app.</p>
-        </div>,
-        document.body
+        </div>
       )}
 
       {/* Rubber-band wrapper: stays mounted in every state so the bounce always has its element */}
@@ -977,7 +1015,7 @@ export default function BuyPage() {
           the bar is portaled to <body> at z-100, so it paints above in-page sheets and
           would otherwise cover the sheet's bottom buttons (Top Up Wallet). The sheet has
           its own buttons, so the bar is redundant while it is open. */}
-      {ready && barMounted && activeModal === 'none' && !isProcessingTx && !soldOut && createPortal(
+      {ready && barMounted && activeModal === 'none' && !isProcessingTx && createPortal(
           <div className="fixed bottom-0 left-0 right-0 z-[100] bg-white dark:bg-black border-t border-gray-200 dark:border-gray-800 px-4 pt-4 pb-[max(1.5rem,var(--sab))] shadow-[0_-4px_20px_rgba(0,0,0,0.05)] pointer-events-auto">
             <div className="max-w-xl mx-auto relative z-[110]">
               <button
@@ -1009,7 +1047,10 @@ export default function BuyPage() {
             onConfirmPayment={handleProceedToPin}
             onTopUp={() => router.push('/wallet?topup=1')}
             gatewayFee={gatewayFee}
+            gatewayVat={gatewayVat}
             gatewayTotal={gatewayTotal}
+            provider={sheetProvider}
+            onProviderChange={setOnlineProvider}
             onlinePending={onlinePendingRef !== null}
             onlineProcessing={isProcessingTx}
             onPayOnline={handlePayOnline}

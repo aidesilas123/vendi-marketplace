@@ -7,6 +7,18 @@ const corsHeaders = {
 };
 
 const MONNIFY_BASE = Deno.env.get('MONNIFY_BASE_URL') ?? 'https://sandbox.monnify.com';
+// Flutterwave Transfers requires a whitelisted static IP; Supabase Edge
+// Functions have no fixed egress, so live payouts go through a proxy (the
+// Oracle Cloud Always Free VM) that carries the whitelisted IP. When
+// FLUTTERWAVE_PROXY_URL is set, it is used as the base URL for the
+// transfers call instead of the direct Flutterwave API — the proxy forwards
+// the request to api.flutterwave.com from the whitelisted IP. Until the
+// proxy is up, leave it unset and the direct API is used (works in
+// sandbox, where Flutterwave does not enforce the whitelist).
+const FLUTTERWAVE_BASE =
+  Deno.env.get('FLUTTERWAVE_PROXY_URL')?.trim() ||
+  Deno.env.get('FLUTTERWAVE_BASE_URL')?.trim() ||
+  'https://api.flutterwave.com';
 const MIN_WITHDRAWAL = 100; // keep in sync with MIN_WITHDRAWAL in WithdrawPage.tsx
 const MAX_WITHDRAWAL = 500000; // Aide's number (2026-11-12); keep in sync with the RPC (initiate-withdrawal.sql) and WithdrawPage.tsx
 
@@ -59,6 +71,16 @@ async function monnifyLogin(): Promise<string> {
   return data.responseBody.accessToken;
 }
 
+/** Flutterwave uses the secret key directly as a Bearer token — no login
+ * call. Returns the key, or throws (mapped to 503) when it is not set, so
+ * a missing secret can never leave a debit behind. The key is never logged
+ * and never returned to the caller. */
+function flutterwaveSecret(): string {
+  const key = Deno.env.get('FLUTTERWAVE_SECRET_KEY')?.trim() ?? '';
+  if (!key) throw new Error('Banking provider authentication failed.');
+  return key;
+}
+
 /** Asks Monnify for the current status of one disbursement reference.
  * Used to independently confirm a FAILED disburse response before refunding. */
 async function queryDisbursementStatus(accessToken: string, reference: string): Promise<string> {
@@ -80,6 +102,25 @@ async function queryDisbursementStatus(accessToken: string, reference: string): 
     // answer. A falsy-but-not-false value, or a malformed body, is UNKNOWN.
     if (!res.ok || data?.requestSuccessful !== true) return 'UNKNOWN';
     return String(data?.responseBody?.status ?? '').toUpperCase() || 'UNKNOWN';
+  } catch {
+    return 'UNKNOWN';
+  }
+}
+
+/** Asks Flutterwave for the current status of one transfer by its numeric
+ * id. Used to independently confirm a FAILED create-transfer response
+ * before refunding. Returns the status (NEW, PENDING, SUCCESSFUL, FAILED)
+ * or 'UNKNOWN' when Flutterwave cannot be reached or answers ambiguously —
+ * never refund on an unknown outcome. */
+async function queryFlutterwaveTransferStatus(secretKey: string, transferId: string | number): Promise<string> {
+  try {
+    const res = await fetch(
+      `${FLUTTERWAVE_BASE}/v3/transfers/${encodeURIComponent(String(transferId))}`,
+      { headers: { Authorization: `Bearer ${secretKey}` }, signal: AbortSignal.timeout(15000) },
+    );
+    const data = await res.json().catch(() => null);
+    if (!res.ok || data?.status !== 'success' || !data?.data) return 'UNKNOWN';
+    return String(data.data.status ?? '').toUpperCase() || 'UNKNOWN';
   } catch {
     return 'UNKNOWN';
   }
@@ -113,6 +154,39 @@ async function resolveAccountName(
       !data.responseBody.accountName.trim()
     ) return null;
     return String(data.responseBody.accountName).trim();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verifies the beneficiary name against Flutterwave's live account lookup
+ * (POST /v3/accounts/resolve). Same contract as resolveAccountName above:
+ * returns the real account name, or null when Flutterwave cannot be
+ * reached — a lookup failure BLOCKS the withdrawal (fail closed).
+ */
+async function resolveAccountNameFlutterwave(
+  secretKey: string,
+  accountNumber: string,
+  bankCode: string,
+): Promise<string | null> {
+  try {
+    const res = await fetch(`${FLUTTERWAVE_BASE}/v3/accounts/resolve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${secretKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account_number: accountNumber, account_bank: bankCode }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = await res.json().catch(() => null);
+    // Exact check: only status === 'success' with a non-empty string
+    // account_name counts as a verified name.
+    if (
+      !res.ok ||
+      data?.status !== 'success' ||
+      typeof data?.data?.account_name !== 'string' ||
+      !data.data.account_name.trim()
+    ) return null;
+    return String(data.data.account_name).trim();
   } catch {
     return null;
   }
@@ -226,6 +300,15 @@ Deno.serve(async (req) => {
     const accountName = String(body.accountName ?? '').trim();
     const pin = String(body.pin ?? '');
     const idempotencyKey = String(body.idempotencyKey ?? '').trim();
+    // Payout provider: 'monnify' (default — every existing caller sends no
+    // provider, so behaviour is unchanged) or 'flutterwave'. Anything else
+    // is rejected: an unknown provider must never fall through to a
+    // default transfer path.
+    const provider = String(body.provider ?? 'monnify').trim().toLowerCase();
+    if (provider !== 'monnify' && provider !== 'flutterwave') {
+      throw new Error('Unknown payout provider');
+    }
+    const isFlutterwave = provider === 'flutterwave';
 
     if (!Number.isFinite(amount) || amount < MIN_WITHDRAWAL) {
       throw new Error(`Minimum withdrawal is ₦${MIN_WITHDRAWAL}`);
@@ -251,17 +334,29 @@ Deno.serve(async (req) => {
     walletId = wallet.id;
     if (Number(wallet.balance) < amount) throw new Error('Insufficient verified funds');
 
-    // 5. Log in to Monnify BEFORE touching the balance, so "provider offline" never leaves a debit behind
-    const accessToken = await monnifyLogin();
+    // 5. Authenticate with the payout provider BEFORE touching the balance,
+    //    so "provider offline" never leaves a debit behind. Monnify logs in
+    //    for a token; Flutterwave uses its secret key directly as a Bearer
+    //    token, so this step only checks the key is configured (no network
+    //    call — the first real call is the account lookup below).
+    let monnifyToken: string | null = null;
+    let flutterwaveKey: string | null = null;
+    if (isFlutterwave) {
+      flutterwaveKey = flutterwaveSecret();
+    } else {
+      monnifyToken = await monnifyLogin();
+    }
 
     // 6. Re-verify the beneficiary name on the server. The app already checked it,
     //    but a direct API call could send any name; the money follows the account
     //    number, so a mismatch means the number is wrong. The lookup must
-    //    SUCCEED: if Monnify cannot verify the account, the withdrawal is
+    //    SUCCEED: if the provider cannot verify the account, the withdrawal is
     //    blocked rather than sent to an unverified destination. (Fail closed
     //    on account verification — a lookup outage is a retry-later error,
     //    not a reason to send money to an account nobody confirmed.)
-    const resolvedName = await resolveAccountName(accessToken, accountNumber, bankCode);
+    const resolvedName = isFlutterwave
+      ? await resolveAccountNameFlutterwave(flutterwaveKey!, accountNumber, bankCode)
+      : await resolveAccountName(monnifyToken!, accountNumber, bankCode);
     if (!resolvedName) {
       throw new Error('Could not verify this bank account. Check the details and try again.');
     }
@@ -293,23 +388,28 @@ Deno.serve(async (req) => {
       transaction_kind: 'withdrawal', // independent marker: refund and
       // settlement paths enforce this, so a checkout/fee debit can never be
       // mistaken for a withdrawal even if its reference or type matched.
-      beneficiary_name: beneficiaryName, // Monnify-verified
+      beneficiary_name: beneficiaryName, // provider-verified
       beneficiary_name_verified: beneficiaryNameVerified,
       bank_name: bankName || null,
       bank_code: bankCode,
       account_number: accountNumber,
       fee: 0,
-      provider: 'monnify',
+      provider,
+      flutterwave_transfer_id: null,
       idempotency_key: cleanKey || null,
       fingerprint,
     };
 
-    // The Monnify source account must be configured BEFORE the wallet is
-    // debited. A missing MONNIFY_WALLET_ACCOUNT_NUMBER must not create a
-    // pending withdrawal that can never be sent.
-    const sourceAccount = Deno.env.get('MONNIFY_WALLET_ACCOUNT_NUMBER')?.trim();
-    if (!sourceAccount) {
-      throw new Error('Withdrawal service is not configured');
+    // Monnify only: the source account must be configured BEFORE the wallet
+    // is debited. A missing MONNIFY_WALLET_ACCOUNT_NUMBER must not create a
+    // pending withdrawal that can never be sent. Flutterwave draws from the
+    // merchant balance, so it has no source account.
+    let sourceAccount: string | null = null;
+    if (!isFlutterwave) {
+      sourceAccount = Deno.env.get('MONNIFY_WALLET_ACCOUNT_NUMBER')?.trim() ?? null;
+      if (!sourceAccount) {
+        throw new Error('Withdrawal service is not configured');
+      }
     }
 
     let init = await initiateWithdrawal({
@@ -356,39 +456,84 @@ Deno.serve(async (req) => {
     const txRow = init.transaction;
     debited = true;
 
-    // 8. Trigger the actual money transfer (disbursement). The source
-    // account was validated before the debit (above); it is not re-read here.
-    let transferData: any;
+    // 8. Trigger the actual money transfer. The source account was validated
+    //    before the debit (above); it is not re-read here.
+    //    Both providers are normalized into the same three values so the
+    //    settlement logic below is shared: providerStatus (the provider's
+    //    own status, uppercased), requestSuccessful (the provider confirmed
+    //    the operation), and providerFee (the fee the provider charged).
+    let transferData: any = null;
     let transferOk = false;
+    let providerStatus = '';
+    let requestSuccessful = false;
+    let providerFee = 0;
+    let flutterwaveTransferId: string | null = null;
     transferAttempted = true;
     try {
-      const transferRes = await fetch(`${MONNIFY_BASE}/api/v2/disbursements/single`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          amount,
-          reference,
-          narration: 'Vendi Withdrawal',
-          destinationBankCode: bankCode,
-          destinationAccountNumber: accountNumber,
-          // Monnify's docs instruct merchants to pass the verified
-          // beneficiary name. This is the Monnify-verified name (from the
-          // account lookup), not the client-supplied one.
-          destinationAccountName: beneficiaryName,
-          currency: 'NGN',
-          sourceAccountNumber: sourceAccount,
-        }),
-        signal: AbortSignal.timeout(30000),
-      });
-      transferOk = transferRes.ok;
-      transferData = await transferRes.json().catch(() => null);
+      if (isFlutterwave) {
+        // Flutterwave transfer (POST /v3/transfers). The response status
+        // is NEW on creation — the transfer is queued, not yet completed;
+        // SUCCESSFUL / FAILED come later via the webhook, the callback URL
+        // or a status check. The reference is the withdrawal reference, so
+        // it is unique per withdrawal attempt.
+        const callbackUrl = Deno.env.get('FLUTTERWAVE_TRANSFER_CALLBACK_URL')?.trim();
+        const transferRes = await fetch(`${FLUTTERWAVE_BASE}/v3/transfers`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${flutterwaveKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            account_bank: bankCode,
+            account_number: accountNumber,
+            amount,
+            narration: 'Vendi Withdrawal',
+            currency: 'NGN',
+            reference,
+            ...(callbackUrl ? { callback_url: callbackUrl } : {}),
+            debit_currency: 'NGN',
+          }),
+          signal: AbortSignal.timeout(30000),
+        });
+        transferOk = transferRes.ok;
+        transferData = await transferRes.json().catch(() => null);
+        requestSuccessful = transferData?.status === 'success';
+        providerStatus = String(transferData?.data?.status ?? '').toUpperCase();
+        providerFee = Number(transferData?.data?.fee ?? 0);
+        const rawTransferId = transferData?.data?.id;
+        flutterwaveTransferId = rawTransferId != null ? String(rawTransferId) : null;
+      } else {
+        const transferRes = await fetch(`${MONNIFY_BASE}/api/v2/disbursements/single`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${monnifyToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            amount,
+            reference,
+            narration: 'Vendi Withdrawal',
+            destinationBankCode: bankCode,
+            destinationAccountNumber: accountNumber,
+            // Monnify's docs instruct merchants to pass the verified
+            // beneficiary name. This is the Monnify-verified name (from the
+            // account lookup), not the client-supplied one.
+            destinationAccountName: beneficiaryName,
+            currency: 'NGN',
+            sourceAccountNumber: sourceAccount,
+          }),
+          signal: AbortSignal.timeout(30000),
+        });
+        transferOk = transferRes.ok;
+        transferData = await transferRes.json().catch(() => null);
+        requestSuccessful = transferData?.requestSuccessful === true;
+        providerStatus = String(transferData?.responseBody?.status ?? '').toUpperCase();
+        providerFee = Number(transferData?.responseBody?.totalFee ?? 0);
+      }
     } catch (networkError) {
       // We don't know whether the bank got the instruction. Refunding now could pay the
-      // user twice, so we leave it pending; monnify-webhook settles it either way,
-      // and reconcile-withdrawals re-checks it against Monnify.
+      // user twice, so we leave it pending; the webhook settles it either way,
+      // and reconcile-withdrawals re-checks it against the provider.
       console.error('Disbursement outcome unknown:', reference, networkError);
       return json({
         success: true,
@@ -399,23 +544,65 @@ Deno.serve(async (req) => {
       });
     }
 
-    const providerStatus = String(transferData?.responseBody?.status ?? '').toUpperCase();
-    const requestSuccessful = transferData?.requestSuccessful === true;
-    // Terminal failure statuses (Monnify's status reference): FAILED,
-    // REVERSED (the bank returned the money), and EXPIRED (a batch
-    // transaction whose validity period elapsed without authorization).
-    // COMPLETED is a success, like SUCCESS. AWAITING_PROCESSING and
+    // Terminal failure statuses per provider. Monnify: FAILED, REVERSED
+    // (the bank returned the money), EXPIRED (a batch transaction whose
+    // validity period elapsed without authorization). Flutterwave: only
+    // FAILED — its transfer statuses are NEW, PENDING, SUCCESSFUL, FAILED.
+    // COMPLETED is a Monnify success, like SUCCESS; SUCCESSFUL is the
+    // Flutterwave success. NEW / PENDING / AWAITING_PROCESSING /
     // IN_PROGRESS are still processing — never a failure.
-    const terminalFailureStatuses = new Set(['FAILED', 'REVERSED', 'EXPIRED']);
+    const terminalFailureStatuses = isFlutterwave
+      ? new Set(['FAILED'])
+      : new Set(['FAILED', 'REVERSED', 'EXPIRED']);
+    const successStatuses = isFlutterwave
+      ? new Set(['SUCCESSFUL'])
+      : new Set(['SUCCESS', 'COMPLETED']);
     // Never trust the status without a confirmed API operation. An HTTP 200
     // can still carry requestSuccessful: false with a FAILED status — the
     // provider has not confirmed the operation, so the status is unverified
     // and must not drive a refund or a success. A non-2xx response is
     // likewise ambiguous unless the body carries a definitive terminal
-    // status (FAILED, REVERSED or EXPIRED) with requestSuccessful true.
-    // Leave it pending; reconciliation queries Monnify and settles it.
+    // status with a confirmed operation. Leave it pending; reconciliation
+    // queries the provider and settles it.
+    //
+    // Flutterwave exception: a create call that returns status 'error' with
+    // a 4xx is a DEFINITIVE rejection — the transfer was never created
+    // (bad account, insufficient balance). Refund immediately so the money
+    // is not locked with no transfer to reconcile against. The one
+    // exception is a duplicate-reference error: the transfer MAY already
+    // exist under this reference, so refunding could double-pay — that
+    // stays pending. A 5xx or a missing error body is ambiguous and also
+    // stays pending.
     if (!requestSuccessful || (!transferOk && !terminalFailureStatuses.has(providerStatus))) {
-      console.error('Disbursement response unverified:', reference, 'HTTP:', transferOk, 'requestSuccessful:', transferData?.requestSuccessful, 'status:', providerStatus || '(none)');
+      if (isFlutterwave && !transferOk && transferData?.status === 'error') {
+        const errMsg = String(transferData?.message ?? '').toLowerCase();
+        if (!/duplicate|already exists/i.test(errMsg)) {
+          let refundedTx = null;
+          try {
+            refundedTx = await refundWithdrawal(reference);
+          } catch (refundError) {
+            console.error('REFUND FAILED – reconcile manually:', reference, refundError);
+            return json({
+              success: false,
+              status: 'pending',
+              reference,
+              message: 'The transfer was rejected, but your refund is being reviewed. Please check its status.',
+            }, 503);
+          }
+          if (refundedTx) {
+            debited = false;
+            return json({
+              success: false,
+              status: 'failed',
+              refunded: true,
+              reference,
+              transaction: refundedTx,
+              message: 'The transfer was rejected. Your money has been returned to your wallet.',
+            });
+          }
+        }
+      }
+      console.error('Disbursement response unverified:', reference, 'HTTP:', transferOk, 'requestSuccessful:', requestSuccessful, 'status:', providerStatus || '(none)');
       return json({
         success: true,
         status: 'pending',
@@ -426,14 +613,18 @@ Deno.serve(async (req) => {
     }
     const definitiveFailure = terminalFailureStatuses.has(providerStatus);
     if (definitiveFailure) {
-      // Independently confirm the failure with Monnify's summary endpoint
-      // before refunding. The disburse response alone — even with
-      // requestSuccessful true — is one report; the summary is a second,
-      // independent read of the transfer's actual state. The summary must
-      // agree with the disburse response's exact status, not just say
+      // Independently confirm the failure with the provider's status
+      // endpoint before refunding. The create response alone — even with a
+      // confirmed operation — is one report; the status lookup is a second,
+      // independent read of the transfer's actual state. The lookup must
+      // agree with the create response's exact status, not just say
       // FAILED. If it does not match, leave the withdrawal pending for
       // reconciliation.
-      const confirmedStatus = await queryDisbursementStatus(accessToken, reference);
+      const confirmedStatus = isFlutterwave
+        ? (flutterwaveTransferId
+          ? await queryFlutterwaveTransferStatus(flutterwaveKey!, flutterwaveTransferId)
+          : 'UNKNOWN')
+        : await queryDisbursementStatus(monnifyToken!, reference);
       if (confirmedStatus !== providerStatus) {
         console.error('Transfer failure not independently confirmed:', reference, providerStatus, confirmedStatus);
         return json({
@@ -504,15 +695,19 @@ Deno.serve(async (req) => {
       });
     }
 
-    // 9. Accepted. SUCCESS and COMPLETED are both successful (Monnify's
-    // status reference); anything else stays pending until the webhook.
-    const finalStatus = ['SUCCESS', 'COMPLETED'].includes(providerStatus) ? 'successful' : 'pending';
-    const fee = Number(transferData?.responseBody?.totalFee ?? 0);
+    // 9. Accepted. A success status is successful; anything else stays
+    // pending until the webhook or reconciliation settles it.
+    const finalStatus = successStatuses.has(providerStatus) ? 'successful' : 'pending';
     const { data: updatedTx, error: updateError } = await supabase
       .from('transactions')
       .update({
         status: finalStatus,
-        metadata: { ...(txRow.metadata ?? {}), provider_status: providerStatus, provider_fee: fee },
+        metadata: {
+          ...(txRow.metadata ?? {}),
+          provider_status: providerStatus,
+          provider_fee: providerFee,
+          ...(flutterwaveTransferId ? { flutterwave_transfer_id: flutterwaveTransferId } : {}),
+        },
       })
       .eq('id', txRow.id)
       .eq('status', 'pending')
@@ -590,6 +785,7 @@ Deno.serve(async (req) => {
       status = 429;
     } else if (
       msg.includes('Banking provider') ||
+      msg.includes('Flutterwave') ||
       msg.includes('offline') ||
       msg.includes('authentication failed') ||
       msg.includes('PIN verification is not configured') ||

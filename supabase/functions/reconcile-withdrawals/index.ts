@@ -1,10 +1,11 @@
 // supabase/functions/reconcile-withdrawals/index.ts
 //
-// Re-checks the caller's stuck PENDING withdrawals against Monnify and settles them.
-// Finding 5: when the disbursement call fails with a network error, the withdrawal
-// stays pending with the money taken. The webhook only settles it if Monnify
-// actually received the request — if the request never arrived, nothing ever
-// comes back and the money sits locked. This function closes that gap.
+// Re-checks the caller's stuck PENDING withdrawals against the payout
+// provider and settles them. Finding 5: when the disbursement call fails
+// with a network error, the withdrawal stays pending with the money taken.
+// The webhook only settles it if the provider actually received the request
+// — if the request never arrived, nothing ever comes back and the money
+// sits locked. This function closes that gap.
 //
 // How to use it:
 //   - Call it from the wallet screen whenever a pending withdrawal is shown
@@ -32,11 +33,21 @@
 //   - Monnify PENDING / IN_PROGRESS / PENDING_AUTHORIZATION /
 //     OTP_EMAIL_DISPATCH_FAILED / lookup failure -> leave it pending;
 //     never refund on an unknown outcome (the money might still be in flight).
+//   - Flutterwave SUCCESSFUL -> mark the row successful.
+//   - Flutterwave FAILED -> refund atomically, same as Monnify FAILED.
+//   - Flutterwave NEW / PENDING / lookup failure -> leave it pending.
+//     A Flutterwave row with no stored transfer id cannot be checked (the
+//     create call never returned one) — it stays pending for the webhook
+//     or manual review, and is reported as NO_TRANSFER_ID.
 //
 // Monnify endpoint (confirmed in Monnify's own docs + Go wrapper):
 //   GET /api/v2/disbursements/single/summary?reference=<reference>
 //   Bearer token. responseBody.status is SUCCESS, FAILED, PENDING,
 //   IN_PROGRESS, PENDING_AUTHORIZATION or OTP_EMAIL_DISPATCH_FAILED.
+//
+// Flutterwave endpoint (Flutterwave docs):
+//   GET /v3/transfers/{id}
+//   Bearer secret key. data.status is NEW, PENDING, SUCCESSFUL or FAILED.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
@@ -46,11 +57,18 @@ const corsHeaders = {
 };
 
 const MONNIFY_BASE = Deno.env.get('MONNIFY_BASE_URL') ?? 'https://sandbox.monnify.com';
+// Same proxy rule as process-withdrawal: when FLUTTERWAVE_PROXY_URL is set
+// (the Oracle VM carrying the whitelisted static IP), status checks go
+// through it; otherwise they hit the Flutterwave API directly.
+const FLUTTERWAVE_BASE =
+  Deno.env.get('FLUTTERWAVE_PROXY_URL')?.trim() ||
+  Deno.env.get('FLUTTERWAVE_BASE_URL')?.trim() ||
+  'https://api.flutterwave.com';
 const STALE_AFTER_MS = 5 * 60 * 1000; // only check withdrawals older than 5 minutes
 const MAX_ROWS = 20;
 // Per-user rate limit: a "Check status" tap is cheap, but each call queries
-// Monnify once per stale withdrawal. 10 calls/hour per user is plenty for a
-// manual check and stops a script hammering Monnify's status endpoint.
+// the provider once per stale withdrawal. 10 calls/hour per user is plenty for a
+// manual check and stops a script hammering the provider's status endpoint.
 const RATE_LIMIT_PER_HOUR = 10;
 const RATE_LIMIT_FN = 'reconcile-withdrawals';
 
@@ -102,6 +120,15 @@ async function monnifyLogin(): Promise<string> {
   return data.responseBody.accessToken;
 }
 
+/** Flutterwave uses the secret key directly as a Bearer token — no login
+ * call. Returns the key, or throws (mapped to 503) when it is not set.
+ * The key is never logged and never returned to the caller. */
+function flutterwaveSecret(): string {
+  const key = Deno.env.get('FLUTTERWAVE_SECRET_KEY')?.trim() ?? '';
+  if (!key) throw new Error('Banking provider authentication failed.');
+  return key;
+}
+
 /** Asks Monnify for the current status of one disbursement reference. */
 async function queryDisbursementStatus(accessToken: string, reference: string): Promise<string> {
   try {
@@ -122,6 +149,24 @@ async function queryDisbursementStatus(accessToken: string, reference: string): 
     // answer. A falsy-but-not-false value, or a malformed body, is UNKNOWN.
     if (!res.ok || data?.requestSuccessful !== true) return 'UNKNOWN';
     return String(data?.responseBody?.status ?? '').toUpperCase() || 'UNKNOWN';
+  } catch {
+    return 'UNKNOWN';
+  }
+}
+
+/** Asks Flutterwave for the current status of one transfer by its numeric
+ * id. Returns the status (NEW, PENDING, SUCCESSFUL, FAILED) or 'UNKNOWN'
+ * when Flutterwave cannot be reached or answers ambiguously — never refund
+ * on an unknown outcome (the money might still be in flight). */
+async function queryFlutterwaveTransferStatus(secretKey: string, transferId: string | number): Promise<string> {
+  try {
+    const res = await fetch(
+      `${FLUTTERWAVE_BASE}/v3/transfers/${encodeURIComponent(String(transferId))}`,
+      { headers: { Authorization: `Bearer ${secretKey}` }, signal: AbortSignal.timeout(15000) },
+    );
+    const data = await res.json().catch(() => null);
+    if (!res.ok || data?.status !== 'success' || !data?.data) return 'UNKNOWN';
+    return String(data.data.status ?? '').toUpperCase() || 'UNKNOWN';
   } catch {
     return 'UNKNOWN';
   }
@@ -180,7 +225,7 @@ Deno.serve(async (req) => {
       userId = user.id;
 
       // Rate limit: 10 calls/hour per user, so a script cannot hammer
-      // Monnify's status endpoint through this function. A rate-limit
+      // the provider's status endpoint through this function. A rate-limit
       // database failure is a 503 (fail closed), not an open door.
       let allowed: boolean;
       try {
@@ -220,17 +265,50 @@ Deno.serve(async (req) => {
       return json({ checked: 0, settled: 0, refunded: 0, stillPending: 0, results: [] });
     }
 
-    const accessToken = await monnifyLogin();
+    // Provider credentials are fetched lazily, on the first row that needs
+    // each provider — a run that only checks Flutterwave rows must not fail
+    // because Monnify is down, and vice versa.
+    let monnifyToken: string | null = null;
+    let flutterwaveKey: string | null = null;
     let settled = 0;
     let refunded = 0;
     let stillPending = 0;
     const results: Array<Record<string, unknown>> = [];
 
     for (const tx of pending) {
-      const providerStatus = await queryDisbursementStatus(accessToken, tx.reference);
+      const meta = (tx as any).metadata ?? {};
+      // Provider is recorded by process-withdrawal in the row metadata;
+      // rows written before the Flutterwave branch existed have no
+      // provider field and are Monnify rows, so the default is 'monnify'.
+      const provider = String(meta.provider ?? 'monnify').trim().toLowerCase();
+      let providerStatus: string;
+
+      if (provider === 'flutterwave') {
+        // Flutterwave is checked by its numeric transfer id, stored in the
+        // row metadata by process-withdrawal. Without it there is nothing
+        // to look up: the create call never returned an id, so the transfer
+        // may not exist at all. Leave it pending for the webhook or manual
+        // review — never refund on a row whose transfer cannot be found.
+        const transferId = meta.flutterwave_transfer_id != null ? String(meta.flutterwave_transfer_id) : '';
+        if (!transferId) {
+          stillPending++;
+          results.push({ reference: tx.reference, outcome: 'still_pending', providerStatus: 'NO_TRANSFER_ID', provider: 'flutterwave' });
+          continue;
+        }
+        if (!flutterwaveKey) flutterwaveKey = flutterwaveSecret();
+        const fwStatus = await queryFlutterwaveTransferStatus(flutterwaveKey, transferId);
+        // Normalize to the Monnify vocabulary the branches below use:
+        // SUCCESSFUL -> SUCCESS (settle), FAILED -> FAILED (refund),
+        // NEW / PENDING / UNKNOWN -> anything else (still pending).
+        providerStatus = fwStatus === 'SUCCESSFUL' ? 'SUCCESS' : fwStatus;
+      } else {
+        if (!monnifyToken) monnifyToken = await monnifyLogin();
+        providerStatus = await queryDisbursementStatus(monnifyToken, tx.reference);
+      }
 
       // SUCCESS and COMPLETED are both successful (Monnify's status
       // reference). AWAITING_PROCESSING / IN_PROGRESS are still processing.
+      // Flutterwave SUCCESSFUL is normalized to SUCCESS above.
       if (['SUCCESS', 'COMPLETED'].includes(providerStatus)) {
         // The money reached the bank. Mark it successful; nothing to refund.
         // Check the database error: a failed update is NOT "already

@@ -1,0 +1,201 @@
+// supabase/functions/flutterwave-fee-initialize/index.ts
+//
+// Starts a Flutterwave payment for a fee (verification or sponsorship).
+// The Flutterwave Inline modal collects the payment client-side, so this
+// function does NOT call Flutterwave — it only validates, quotes the fee +
+// gateway fee, and creates the PENDING row the reconcile later settles.
+//
+// POST { kind: 'verification' | 'sponsorship', productId?, document_url?,
+//        selfie_url?, document_type? } with the user JWT.
+// Returns { success, paymentReference, gatewayTotal, gatewayFee,
+//           gatewayVat, customerName, customerEmail }.
+//   { success: true, alreadyPaid: true } — verification was already paid
+//     (a pending or approved verification already exists).
+//   { success: true, already_paid: false, free_retry: true } — the last
+//     verification was rejected, so the retry is free: no row is created
+//     and no payment is started. The app re-files the application without
+//     a payment method.
+//
+// Fee math: Flutterwave local collections are 2% of the fee amount, plus
+// 7.5% VAT charged ON the gateway fee, both rounded up. The buyer pays
+// fee + gateway fee + VAT on top. Example: verification ₦1,500 → ₦30 fee
+// + ₦3 VAT = ₦1,533 total. Sponsorship ₦1,000 → ₦20 fee + ₦2 VAT =
+// ₦1,022 total.
+//
+// No Flutterwave env vars are needed here. The public key is a public
+// client credential and lives in the app as
+// NEXT_PUBLIC_FLUTTERWAVE_PUBLIC_KEY. The SECRET key stays only in
+// Supabase secrets (webhook + reconcile).
+
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+};
+
+const VERIFICATION_FEE = 1500; // keep in sync with verification/page.tsx
+const SPONSOR_PRICE = 1000; // keep in sync with sponsorships/page.tsx
+const SPONSOR_DAYS = 7;
+const GATEWAY_RATE = 0.02; // Flutterwave local collections 2%
+const GATEWAY_VAT_RATE = 0.075; // 7.5% VAT charged on the gateway fee
+
+const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
+const supabase = createClient(supabaseUrl, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    status,
+  });
+
+Deno.serve(async (req) => {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
+  try {
+    const authHeader = req.headers.get('Authorization');
+    if (!authHeader) throw new Error('Missing Authorization header');
+    const { data: { user }, error: authError } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
+    if (authError || !user) throw new Error('Unauthorized');
+    const body = await req.json().catch(() => ({}));
+    const kind = body?.kind;
+    if (kind !== 'verification' && kind !== 'sponsorship') throw new Error('Unknown fee kind');
+
+    let fee = 0;
+    let title = '';
+    let productId: string | null = null;
+    const meta: Record<string, unknown> = { provider: 'flutterwave', kind };
+
+    if (kind === 'verification') {
+      // One-time fee. A pending or approved verification means it was
+      // already paid — never charge again. A rejected verification means
+      // the retry is free: return free_retry and create NO row, so the app
+      // re-files the application without a payment method.
+      const { data: prior, error: priorError } = await supabase
+        .from('verifications')
+        .select('id, status')
+        .eq('user_id', user.id)
+        .limit(1);
+      if (priorError) throw new Error(`Database Error (Verification): ${priorError.message}`);
+      if (prior && prior.length > 0) {
+        if (String(prior[0].status ?? '').toLowerCase() === 'rejected') {
+          return json({ success: true, already_paid: false, free_retry: true });
+        }
+        return json({ success: true, alreadyPaid: true });
+      }
+      fee = VERIFICATION_FEE;
+      title = 'Verification fee';
+      meta.document_url = body?.document_url ?? null;
+      meta.selfie_url = body?.selfie_url ?? null;
+      meta.document_type = body?.document_type ?? null;
+    } else {
+      productId = body?.productId ?? body?.product_id ?? null;
+      if (!productId) throw new Error('Missing product_id');
+      const { data: product, error: productError } = await supabase
+        .from('products')
+        .select('id, seller_id, status, title')
+        .eq('id', productId)
+        .single();
+      if (productError || !product) throw new Error('Listing not found');
+      if (product.seller_id !== user.id) throw new Error('This is not your listing');
+      if (product.status !== 'ACTIVE' && product.status !== 'APPROVED') {
+        throw new Error('Only an active listing can be sponsored');
+      }
+      fee = SPONSOR_PRICE;
+      title = `Sponsored: ${product.title}`;
+      meta.product_id = productId;
+      meta.sponsor_days = SPONSOR_DAYS;
+    }
+
+    // Flutterwave gateway fee: 2% of the fee, rounded UP so the collected
+    // amount always covers it, plus 7.5% VAT on the fee, also rounded up.
+    const gatewayFee = Math.ceil(fee * GATEWAY_RATE);
+    const gatewayVat = Math.ceil(gatewayFee * GATEWAY_VAT_RATE);
+    const gatewayTotal = fee + gatewayFee + gatewayVat;
+
+    // Unique transaction reference. Flutterwave rejects a tx_ref it has
+    // seen before, so this is generated fresh on every attempt with a full
+    // UUID (122 bits of entropy). The Inline modal collects the payment
+    // with this tx_ref.
+    const paymentReference =
+      `FLW-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`;
+
+    const { data: profile } = await supabase
+      .from('users')
+      .select('full_name')
+      .eq('id', user.id)
+      .maybeSingle();
+    const customerName = profile?.full_name || user.email || 'Vendi user';
+    const customerEmail = user.email || '';
+
+    // The payer's wallet must exist (the fee pages create it on first
+    // use). Its id anchors the fee row; the balance is NOT debited — the
+    // money comes from Flutterwave, and a refund (if fulfilment fails)
+    // is credited to this wallet.
+    const { data: wallet } = await supabase
+      .from('wallets')
+      .select('id')
+      .eq('user_id', user.id)
+      .maybeSingle();
+    if (!wallet) throw new Error('Wallet not found');
+
+    // Idempotency: a still-pending fee row for this user + kind (+ product
+    // for sponsorship) is returned instead of starting a second one. Two
+    // rapid taps (or a double submit) would otherwise create two rows the
+    // buyer could pay twice — for verification the second payment would
+    // have nothing left to file. A pending row is still payable: its
+    // tx_ref is fresh and unused, so the app opens Inline with it.
+    let pendingQuery = supabase
+      .from('transactions')
+      .select('reference, metadata')
+      .eq('user_id', user.id)
+      .eq('type', 'debit')
+      .eq('status', 'pending')
+      .eq('metadata->>provider', 'flutterwave')
+      .eq('metadata->>kind', kind)
+      .order('created_at', { ascending: false })
+      .limit(1);
+    if (kind === 'sponsorship') {
+      pendingQuery = pendingQuery.eq('metadata->>product_id', productId);
+    }
+    const { data: pendingRow } = await pendingQuery.maybeSingle();
+    if (pendingRow) {
+      const pm = pendingRow.metadata ?? {};
+      return json({
+        success: true,
+        resumed: true,
+        paymentReference: pendingRow.reference,
+        gatewayTotal: Number(pm.gateway_total ?? 0),
+        gatewayFee: Number(pm.gateway_fee ?? 0),
+        gatewayVat: Number(pm.gateway_vat ?? 0),
+        customerName,
+        customerEmail,
+      });
+    }
+
+    const { error: insertError } = await supabase.from('transactions').insert({
+      user_id: user.id,
+      wallet_id: wallet.id,
+      type: 'debit',
+      status: 'pending',
+      amount: -gatewayTotal,
+      title,
+      reference: paymentReference,
+      metadata: {
+        ...meta,
+        fee_amount: fee,
+        fee,
+        gateway_fee: gatewayFee,
+        gateway_vat: gatewayVat,
+        gateway_total: gatewayTotal,
+        payment_reference: paymentReference,
+        flutterwave_transaction_id: null,
+        fee_paid: false,
+      },
+    });
+    if (insertError) throw new Error('Could not start the fee payment');
+
+    return json({ success: true, paymentReference, gatewayTotal, gatewayFee, gatewayVat, customerName, customerEmail });
+  } catch (e: any) {
+    return json({ success: false, error: e?.message || 'Could not start the fee payment' }, 400);
+  }
+});
