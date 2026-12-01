@@ -11,7 +11,7 @@ interface PinPadModalProps {
   pin: string;
   totalCharge: number;
   onPinPress: (digit: string) => void;
-  onBackspace: () => void;
+  onBackspace: () => void; 
 }
 
 // Same easing and duration the old `transition-transform duration-300` classes used.
