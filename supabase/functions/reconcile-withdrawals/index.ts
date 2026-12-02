@@ -36,17 +36,22 @@
 //   - Flutterwave SUCCESSFUL -> mark the row successful.
 //   - Flutterwave FAILED -> refund atomically, same as Monnify FAILED.
 //   - Flutterwave NEW / PENDING / lookup failure -> leave it pending.
-//     A Flutterwave row with no stored transfer id cannot be checked (the
-//     create call never returned one) — it stays pending for the webhook
-//     or manual review, and is reported as NO_TRANSFER_ID.
+//     A Flutterwave row with no stored transfer id is looked up by the
+//     withdrawal reference (GET /v3/transfers?reference=...); only when
+//     Flutterwave has no record of that reference either does it stay
+//     pending for the webhook or manual review, reported as NO_TRANSFER_ID.
 //
 // Monnify endpoint (confirmed in Monnify's own docs + Go wrapper):
 //   GET /api/v2/disbursements/single/summary?reference=<reference>
 //   Bearer token. responseBody.status is SUCCESS, FAILED, PENDING,
 //   IN_PROGRESS, PENDING_AUTHORIZATION or OTP_EMAIL_DISPATCH_FAILED.
 //
-// Flutterwave endpoint (Flutterwave docs):
+// Flutterwave endpoints (Flutterwave docs):
 //   GET /v3/transfers/{id}
+//   GET /v3/transfers?reference=<reference> — the `reference` query
+//   parameter is documented as "the merchant's unique reference for the
+//   transfer"; process-withdrawal sends the withdrawal reference, so a
+//   transfer whose create call failed ambiguously is findable this way.
 //   Bearer secret key. data.status is NEW, PENDING, SUCCESSFUL or FAILED.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
@@ -172,6 +177,34 @@ async function queryFlutterwaveTransferStatus(secretKey: string, transferId: str
   }
 }
 
+/** Looks a Flutterwave transfer up by the merchant reference
+ * (GET /v3/transfers?reference=... — the `reference` query parameter is
+ * documented in Flutterwave's API reference as "the merchant's unique
+ * reference for the transfer"). process-withdrawal sends the withdrawal
+ * reference as the transfer reference, so a transfer whose create call
+ * failed ambiguously is findable this way. Returns the first transfer
+ * whose reference matches EXACTLY, or null when Flutterwave has no record
+ * of it. The list response carries the transfers in data.transfers (with
+ * page_info); a bare array in data is also accepted. Throws on a lookup
+ * failure, so the caller never settles a row it could not verify — a
+ * failed lookup is reported as LOOKUP_FAILED, not guessed. */
+async function queryFlutterwaveTransferByReference(secretKey: string, reference: string): Promise<any | null> {
+  const res = await fetch(
+    `${FLUTTERWAVE_BASE}/v3/transfers?reference=${encodeURIComponent(reference)}`,
+    { headers: { Authorization: `Bearer ${secretKey}` }, signal: AbortSignal.timeout(15000) },
+  );
+  const data = await res.json().catch(() => null);
+  if (!res.ok || data?.status !== 'success' || !data?.data) {
+    throw new Error('Flutterwave transfer lookup failed');
+  }
+  const list = Array.isArray(data.data?.transfers)
+    ? data.data.transfers
+    : Array.isArray(data.data)
+      ? data.data
+      : [];
+  return list.find((t: any) => String(t?.reference ?? '') === reference) ?? null;
+}
+
 /** Constant-time string comparison (for secrets). Ordinary === returns
  * false on the first differing character, leaking timing information. */
 function constantTimeEqual(a: string, b: string): boolean {
@@ -285,18 +318,44 @@ Deno.serve(async (req) => {
 
       if (provider === 'flutterwave') {
         // Flutterwave is checked by its numeric transfer id, stored in the
-        // row metadata by process-withdrawal. Without it there is nothing
-        // to look up: the create call never returned an id, so the transfer
-        // may not exist at all. Leave it pending for the webhook or manual
-        // review — never refund on a row whose transfer cannot be found.
-        const transferId = meta.flutterwave_transfer_id != null ? String(meta.flutterwave_transfer_id) : '';
+        // row metadata by process-withdrawal. When the create call failed
+        // ambiguously (network error after send) there is no stored id —
+        // look the transfer up by the withdrawal reference instead
+        // (GET /v3/transfers?reference=...; process-withdrawal sends the
+        // withdrawal reference as the transfer reference, so a transfer
+        // that was created is findable). If Flutterwave has no record of
+        // it, the transfer never happened: leave the row pending for the
+        // webhook or a later check — never refund on a lookup that found
+        // nothing, because a later check may find it.
+        let transferId = meta.flutterwave_transfer_id != null ? String(meta.flutterwave_transfer_id) : '';
+        let fwStatus: string;
         if (!transferId) {
-          stillPending++;
-          results.push({ reference: tx.reference, outcome: 'still_pending', providerStatus: 'NO_TRANSFER_ID', provider: 'flutterwave' });
-          continue;
+          if (!flutterwaveKey) flutterwaveKey = flutterwaveSecret();
+          let found: any = null;
+          try {
+            found = await queryFlutterwaveTransferByReference(flutterwaveKey, tx.reference);
+          } catch (e) {
+            console.error('Flutterwave transfer lookup by reference failed:', tx.reference, e);
+            stillPending++;
+            results.push({ reference: tx.reference, outcome: 'still_pending', providerStatus: 'LOOKUP_FAILED', provider: 'flutterwave' });
+            continue;
+          }
+          if (!found || found.id == null) {
+            stillPending++;
+            results.push({ reference: tx.reference, outcome: 'still_pending', providerStatus: 'NO_TRANSFER_ID', provider: 'flutterwave' });
+            continue;
+          }
+          transferId = String(found.id);
+          // Store the id so future checks use the direct endpoint, and
+          // use the status the lookup already returned — it is current.
+          await supabase.from('transactions').update({
+            metadata: { ...meta, flutterwave_transfer_id: transferId },
+          }).eq('id', tx.id).eq('status', 'pending');
+          fwStatus = String(found.status ?? '').toUpperCase() || 'UNKNOWN';
+        } else {
+          if (!flutterwaveKey) flutterwaveKey = flutterwaveSecret();
+          fwStatus = await queryFlutterwaveTransferStatus(flutterwaveKey, transferId);
         }
-        if (!flutterwaveKey) flutterwaveKey = flutterwaveSecret();
-        const fwStatus = await queryFlutterwaveTransferStatus(flutterwaveKey, transferId);
         // Normalize to the Monnify vocabulary the branches below use:
         // SUCCESSFUL -> SUCCESS (settle), FAILED -> FAILED (refund),
         // NEW / PENDING / UNKNOWN -> anything else (still pending).

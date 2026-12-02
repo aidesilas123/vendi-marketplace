@@ -871,3 +871,8 @@ entrypoint = "./functions/flutterwave-fee-reconcile/index.ts"
 # Specifies static files to be bundled with the function. Supports glob patterns.
 # For example, if you want to serve static HTML pages in your function:
 # static_files = [ "./functions/flutterwave-fee-reconcile/*.html" ]
+[functions.refile-verification]
+   enabled = true
+   verify_jwt = true
+   import_map = "./functions/refile-verification/deno.json"
+   entrypoint = "./functions/refile-verification/index.ts"

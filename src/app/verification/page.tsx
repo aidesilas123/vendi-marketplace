@@ -346,10 +346,6 @@ export default function VerificationPage() {
   const [pinMode, setPinMode] = useState<'create' | 'confirm' | 'verify'>('verify');
   const [pin, setPin] = useState('');
   const [tempPin, setTempPin] = useState('');
-  // A Flutterwave free_retry opens the PIN pad to re-file the application:
-  // the charge endpoint skips the charge for a paid row, so the re-submit
-  // is free — the PIN pad shows ₦0 for it instead of the fee.
-  const [freeRetryPin, setFreeRetryPin] = useState(false);
   // Monnify fee + total for display (fee + 1.5% gateway fee). Flutterwave
   // fee + total for display (fee + 2% gateway fee + 7.5% VAT on the fee).
   // The server is authoritative; these are only the numbers shown before
@@ -586,6 +582,33 @@ export default function VerificationPage() {
     }
   };
 
+  // Re-files a rejected application for free: no PIN, no wallet charge.
+  // The server only re-files when the caller's row is 'rejected' — a
+  // pending or approved application is never touched this way.
+  const refileVerification = async () => {
+    if (!profile || !docUrl || !selfieUrl) return false;
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const token = session?.access_token;
+      if (!token) throw new Error('Please sign in again to submit.');
+      const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/refile-verification`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          document_type: docType,
+          document_url: docUrl,
+          selfie_url: selfieUrl,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) throw new Error(data?.error || 'Could not re-submit your verification.');
+      return true;
+    } catch (err: any) {
+      showError('Submission Error', err.message || 'Could not re-submit your verification. Please try again.');
+      return false;
+    }
+  };
+
   const submitWithFlutterwave = async () => {
     if (!profile || !docUrl || !selfieUrl) return;
     setFlutterwaveProcessing(true);
@@ -611,15 +634,18 @@ export default function VerificationPage() {
       const init = await initRes.json().catch(() => null);
       if (!initRes.ok || !init?.success) throw new Error(init?.error || 'Could not start the online payment.');
       if (init.free_retry) {
-        // A rejected application retries free — no payment is taken and the
-        // server created no payment row, so the application still needs to
-        // be re-filed with the new documents. The wallet charge endpoint
-        // does that for free (it skips the charge when a paid row exists);
-        // it just needs the wallet PIN to authorize the call, so open the
-        // PIN pad for it. The pad shows ₦0 — nothing is charged.
-        showGlobalToast('Your retry is free — no payment needed. Enter your wallet PIN to re-submit your application.');
-        setFreeRetryPin(true);
-        await handleWalletPayClick();
+        // A rejected application retries free — no payment is taken and
+        // the server created no payment row. Re-file it with the new
+        // documents through refile-verification: no PIN, no wallet charge.
+        // The fee was already paid once; the PIN authorizes a money spend
+        // and nothing is spent here.
+        const refiled = await refileVerification();
+        if (refiled) {
+          await refetchVerification();
+          setRetrying(false);
+          setStep(1);
+          showGlobalToast('Verification re-submitted. We will review it shortly.');
+        }
         return;
       }
       if (init.alreadyPaid) {
@@ -715,7 +741,6 @@ export default function VerificationPage() {
       showError('Submission Error', err.message || 'Could not submit your verification. Please try again.');
     } finally {
       setIsSubmitting(false);
-      setFreeRetryPin(false);
     }
   };
 
@@ -828,10 +853,10 @@ export default function VerificationPage() {
       {/* Wallet PIN pad (same pattern as the /buy checkout sheet) */}
       <PinPadModal
         isOpen={pinOpen}
-        onClose={() => { setPinOpen(false); setPin(''); setTempPin(''); setFreeRetryPin(false); }}
+        onClose={() => { setPinOpen(false); setPin(''); setTempPin(''); }}
         pinMode={pinMode}
         pin={pin}
-        totalCharge={freeRetryPin ? 0 : VERIFICATION_FEE}
+        totalCharge={VERIFICATION_FEE}
         onPinPress={handlePinPress}
         onBackspace={handlePinBackspace}
       />

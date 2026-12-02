@@ -1,36 +1,40 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Vendi gap fixes — apply to the repo
 
-## Getting Started
+Fixes gaps 1 and 2 from the Flutterwave README. Gap 3 (Monnify N2,000 cap) is
+already in the repo. Gap 4 (Oracle proxy) cannot be fixed in code.
 
-First, run the development server:
+## What is in here
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+- `supabase/functions/refile-verification/` (NEW) — re-files a rejected
+  verification free, with no PIN and no wallet charge. Only re-files when the
+  caller's row is `rejected`; pending or approved rows are never touched.
+- `supabase/functions/reconcile-withdrawals/index.ts` — when a Flutterwave
+  withdrawal has no stored transfer id, looks the transfer up by the
+  withdrawal reference (`GET /v3/transfers?reference=...`). If Flutterwave
+  has no record of the reference, the row stays pending as NO_TRANSFER_ID.
+- `src/app/verification/page.tsx` — on a free retry, calls
+  `refile-verification` with the new documents instead of opening the PIN pad.
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Checked against the repo at commit 8f879b6 (2026-12-01): the two modified
+files differ from the repo ONLY by these fixes, so overwriting is safe.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Apply steps
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
-
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+1. Copy the contents of the `gap-fixes` folder into `C:\Users\USER\Desktop\Vendi`,
+   merging/overwriting. (Do not copy the `gap-fixes` folder itself in.)
+2. Create the new function folder (CLI writes the deno.json for you; leave it
+   alone, replace only index.ts — or just copy the folder in, it already has
+   the matching deno.json):
+   `npx supabase functions new refile-verification`
+3. Add this block to `supabase/config.toml`:
+   ```
+   [functions.refile-verification]
+   enabled = true
+   verify_jwt = true
+   import_map = "./functions/refile-verification/deno.json"
+   entrypoint = "./functions/refile-verification/index.ts"
+   ```
+4. Deploy:
+   `supabase functions deploy refile-verification`
+   `supabase functions deploy reconcile-withdrawals`
+5. Rebuild the APK (the verification page changed), then push.
