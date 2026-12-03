@@ -9,9 +9,6 @@ const corsHeaders = {
 const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
 const supabase = createClient(supabaseUrl, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
 /**
  * Errors safe to show the buyer as-is (validation / business rules).
  * Anything else is an internal failure and the client only gets a generic
@@ -19,24 +16,61 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  */
 class UserError extends Error {}
 
-/** Optimistic-lock balance change (same helper as process-withdrawal). */
-async function adjustBalance(walletId: string, delta: number, requireSufficient = false) {
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const { data: w, error } = await supabase.from('wallets').select('balance').eq('id', walletId).single();
-    if (error || !w) throw new Error('Wallet not found');
-    const next = round2(Number(w.balance) + delta);
-    if (requireSufficient && next < 0) throw new UserError('Insufficient verified funds');
-    const { data: updated, error: updateError } = await supabase
-      .from('wallets')
-      .update({ balance: next, updated_at: new Date().toISOString() })
-      .eq('id', walletId)
-      .eq('balance', w.balance)
-      .select('id');
-    if (updateError) throw new Error('Failed to update balance');
-    if (updated && updated.length > 0) return next;
-    await sleep(40 * (attempt + 1));
+/**
+ * Atomic escrow hold (ChatGPT audit: non-atomic money moves). Debits the
+ * wallet, inserts the escrow_hold row and claims the product SOLD in one
+ * database transaction (see supabase_notes/create-escrow-hold.sql). A
+ * failure throws before any money moves — there is no partial state to
+ * refund, so the old H16 manual-refund path is gone. Known business
+ * errors from the RPC (insufficient funds, already sold) surface as
+ * UserError so the buyer sees the same message as before; anything else
+ * is an internal failure.
+ */
+async function createEscrowHold(args: {
+  walletId: string;
+  userId: string;
+  productId: string;
+  sellerId: string;
+  totalCharge: number;
+  itemPrice: number;
+  buyerFee: number;
+  sellerFee: number;
+  platformRevenue: number;
+  platformFeePercent: number;
+  isPromo: boolean | null;
+  wasNegotiated: boolean;
+  title: string;
+  reference: string;
+}): Promise<{ escrow_id: string; reference: string; duplicate: boolean }> {
+  const { data, error } = await supabase.rpc('create_escrow_hold', {
+    p_wallet_id: args.walletId,
+    p_user_id: args.userId,
+    p_product_id: args.productId,
+    p_seller_id: args.sellerId,
+    p_total_charge: args.totalCharge,
+    p_item_price: args.itemPrice,
+    p_buyer_fee: args.buyerFee,
+    p_seller_fee: args.sellerFee,
+    p_platform_revenue: args.platformRevenue,
+    p_platform_fee_percent: args.platformFeePercent,
+    p_is_promo: args.isPromo,
+    p_was_negotiated: args.wasNegotiated,
+    p_title: args.title,
+    p_reference: args.reference,
+  });
+  if (error || !data) {
+    const msg = error?.message || 'Failed to create escrow hold';
+    const BUSINESS_ERRORS = [
+      'Insufficient verified funds',
+      'This item has already been sold',
+      'Product not found',
+      'Wallet not found',
+      'You cannot purchase your own item',
+    ];
+    if (BUSINESS_ERRORS.some((m) => msg.includes(m))) throw new UserError(msg);
+    throw new Error(msg);
   }
-  throw new Error('Your wallet is busy. Please try again.');
+  return data as { escrow_id: string; reference: string; duplicate: boolean };
 }
 
 /** Asks manage-pin to verify the PIN, so the check can't be skipped (H15). */
@@ -106,11 +140,6 @@ async function resolveInstitutionSettings(
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
-  // Bookkeeping so a failure after the debit can give the money back (H16).
-  let walletId: string | null = null;
-  let debitedAmount = 0;
-  let escrowRowId: string | null = null;
-
   try {
     const authHeader = req.headers.get('Authorization')!;
     if (!authHeader) throw new UserError('Missing Authorization header');
@@ -158,6 +187,16 @@ Deno.serve(async (req) => {
         itemPrice = offerPrice; // Valid offer accepted!
     }
 
+    // Price bait-and-switch (ChatGPT audit): the buyer saw a price when
+    // they tapped pay. If the seller changed the price since, refuse here —
+    // before the PIN check, the debit or the escrow row. expectedPrice is
+    // the item price the buy page displayed (agreed offer, or base price).
+    // Absent on old app versions, so it is only checked when sent.
+    const expectedPrice = body.expectedPrice != null ? Number(body.expectedPrice) : null;
+    if (expectedPrice !== null && Number.isFinite(expectedPrice) && expectedPrice !== itemPrice) {
+      throw new UserError('The price of this item changed. Please go back and check the new price before paying.');
+    }
+
     // 3. Fetch Platform Settings & Calculate Math (No Splitting)
     // Fee % comes from the LISTING's institution (global row as fallback).
     let settings: InstitutionSettings;
@@ -191,81 +230,48 @@ Deno.serve(async (req) => {
     // 4. PIN is verified HERE on the server, before any money moves.
     await verifyPin(authHeader, pin);
 
-    // 5. Fetch Wallet & Verify Total Balance
+    // 5. Fetch Wallet & Verify Total Balance (pre-check only — the RPC
+    //    re-checks the balance under the wallet row lock, which is the
+    //    authoritative check).
     const { data: wallet, error: walletError } = await supabase.from('wallets').select('*').eq('user_id', user.id).single();
     if (walletError) {
       console.error('[process-escrow] wallet lookup failed:', walletError.message);
       throw new UserError('Wallet not found');
     }
     if (!wallet) throw new UserError('Wallet not found');
-    walletId = wallet.id;
 
     if (Number(wallet.balance) < totalCharge) {
         throw new UserError(`Insufficient funds. You need ₦${totalCharge.toLocaleString()} to cover the item and escrow fee.`);
     }
 
-    // 6. Lock Funds with an optimistic lock (C7): the debit only applies if
-    //    the balance is still what we read, so two simultaneous escrows can
-    //    never spend the same money twice.
-    await adjustBalance(wallet.id, -totalCharge, true);
-    debitedAmount = totalCharge;
-
+    // 6. Atomic hold (ChatGPT audit: non-atomic money moves). The debit,
+    //    the escrow_hold row and the SOLD claim now happen in ONE database
+    //    transaction inside create_escrow_hold — either all three happen
+    //    or none do, so a timeout can no longer leave money taken with no
+    //    hold row. The reference is the idempotency key: a retried call
+    //    with the same reference returns the existing hold instead of
+    //    charging twice.
     // L10: the reference must not be guessable — it used to be built from
     // Date.now(), so anyone who knew roughly when a payment happened could
     // enumerate references. The suffix is now 32 random hex chars
     // (crypto.randomUUID, 122 bits); the ESC- prefix stays.
     const orderRef = `ESC-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`;
-
-    // 7. Record Transaction with the exact JSON snapshot. If this throws,
-    //    the catch block credits the wallet back (H16).
-    const { data: escrowRow, error: txError } = await supabase.from('transactions').insert({
-      wallet_id: wallet.id,
-      user_id: user.id,
-      product_id: product.id,
-      seller_id: product.seller_id,
-      amount: -totalCharge,
-      type: 'escrow_hold',
-      status: 'pending',
+    await createEscrowHold({
+      walletId: wallet.id,
+      userId: user.id,
+      productId: product.id,
+      sellerId: product.seller_id,
+      totalCharge,
+      itemPrice,
+      buyerFee,
+      sellerFee,
+      platformRevenue,
+      platformFeePercent,
+      isPromo: settings.is_launch_promo_active ?? null,
+      wasNegotiated: offerPrice !== null,
       title: `Escrow Hold: ${product.title}`,
       reference: orderRef,
-      metadata: {
-          item_price: itemPrice,
-          buyer_fee_paid: buyerFee,
-          seller_fee_owed: sellerFee,
-          platform_revenue: platformRevenue,
-          platform_fee_percentage: platformFeePercent,
-          is_promo: settings.is_launch_promo_active,
-          was_negotiated: offerPrice !== null,
-          // L9: wallet-funded escrows are already settled — the buyer
-          // funded their wallet earlier, so there is no Monnify
-          // collection still to settle. release-escrow reads this to
-          // give the payout the same-day settlement time instead of
-          // the card (next-day) default.
-          payment_method: 'wallet',
-      }
-    }).select('id').single();
-    if (txError || !escrowRow) {
-      console.error('[process-escrow] escrow insert failed:', txError?.message);
-      throw new Error('Failed to record transaction');
-    }
-    escrowRowId = escrowRow.id;
-
-    // 8. Claim the product as SOLD — only if it is still for sale (C7). If
-    //    another buyer took it in the meantime this touches 0 rows and the
-    //    money goes straight back (H16); the listing is never sold twice.
-    const { data: claimedProduct, error: updateProductError } = await supabase
-      .from('products')
-      .update({ status: 'SOLD' })
-      .eq('id', product.id)
-      .neq('status', 'SOLD')
-      .select('id');
-    if (updateProductError) {
-      console.error('[process-escrow] product claim failed:', updateProductError.message);
-      throw new Error('Failed to update product status');
-    }
-    if (!claimedProduct || claimedProduct.length === 0) {
-      throw new UserError('This item has already been sold');
-    }
+    });
 
     // Return reference key exactly as the frontend expects it
     return new Response(JSON.stringify({ success: true, reference: orderRef }), {
@@ -274,33 +280,6 @@ Deno.serve(async (req) => {
 
   } catch (error: any) {
     console.error('Escrow Error:', error);
-    // H16: the debit already happened — give the money back before reporting
-    // the failure. If a hold row was recorded, void it FIRST so the same
-    // money can never be refunded twice (once here, once via cancel-escrow).
-    // If the void fails, the money stays held in escrow and the buyer can
-    // still recover it through cancel-escrow — never credit blindly on top
-    // of a live hold row.
-    if (debitedAmount > 0 && walletId) {
-      try {
-        if (escrowRowId) {
-          const { data: voided } = await supabase
-            .from('transactions')
-            .update({ status: 'cancelled' })
-            .eq('id', escrowRowId)
-            .eq('status', 'pending')
-            .select('id');
-          if (!voided || voided.length === 0) {
-            console.error('[process-escrow] REFUND BLOCKED — could not void hold row, money stays in escrow:', escrowRowId);
-          } else {
-            await adjustBalance(walletId, debitedAmount);
-          }
-        } else {
-          await adjustBalance(walletId, debitedAmount);
-        }
-      } catch (refundError) {
-        console.error('[process-escrow] REFUND FAILED — reconcile manually:', walletId, debitedAmount, refundError);
-      }
-    }
     if (error instanceof UserError) {
       return new Response(JSON.stringify({ error: error.message }), {
         headers: { ...corsHeaders, 'Content-Type': 'application/json' }, status: 400

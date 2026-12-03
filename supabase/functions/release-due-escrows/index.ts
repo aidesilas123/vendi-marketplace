@@ -23,11 +23,11 @@
 // token can never trigger it.
 //
 // The release logic is release-escrow's, adapted for service-role +
-// iteration: claim-first (pending -> successful, conditional), the
-// seller's pending_balance is credited under an optimistic lock, and
-// the ledger row is written before the claim is final. A failure after
-// the claim reverses the credit and gives the escrow back, so the next
-// run retries cleanly. One bad row never stops the batch.
+// iteration: the claim, the seller's pending_balance credit and the
+// ledger row now happen in ONE database transaction inside
+// release_escrow_payout (ChatGPT audit: non-atomic money moves). A
+// failure rolls everything back, so the next run retries cleanly. One
+// bad row never stops the batch.
 //
 // SCAFFOLDING: run `npx supabase functions new release-due-escrows`
 // first, then replace the generated index.ts with this file. Then set
@@ -50,8 +50,39 @@ const json = (body: unknown, status = 200) =>
     status,
   });
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/**
+ * Atomic escrow release (ChatGPT audit: non-atomic money moves). Claims
+ * the hold, credits the seller's pending_balance and inserts the payout
+ * row in one database transaction (see
+ * supabase_notes/release-escrow-payout.sql). A failure throws before any
+ * money moves — there is nothing to reverse, and the next sweep retries
+ * cleanly.
+ */
+async function releaseEscrowPayout(supabase: any, args: {
+  transactionId: string;
+  sellerId: string;
+  payoutAmount: number;
+  itemPrice: number;
+  sellerFee: number;
+  paymentMethod: string;
+  availableAt: string;
+  creditReference: string;
+  title: string;
+}): Promise<{ credit_id: string; credit_ref: string; payout: number; duplicate: boolean }> {
+  const { data, error } = await supabase.rpc('release_escrow_payout', {
+    p_transaction_id: args.transactionId,
+    p_seller_id: args.sellerId,
+    p_payout_amount: args.payoutAmount,
+    p_item_price: args.itemPrice,
+    p_seller_fee: args.sellerFee,
+    p_payment_method: args.paymentMethod,
+    p_available_at: args.availableAt,
+    p_credit_reference: args.creditReference,
+    p_title: args.title,
+  });
+  if (error || !data) throw new Error(error?.message || 'Failed to release escrow');
+  return data as { credit_id: string; credit_ref: string; payout: number; duplicate: boolean };
+}
 
 function constantTimeEqual(a: string, b: string): boolean {
   const encoder = new TextEncoder();
@@ -88,26 +119,6 @@ function settlementTime(paymentMethod: string, paidAt: Date): Date {
   if (day === 6) next.setUTCDate(next.getUTCDate() + 2);
   else if (day === 0) next.setUTCDate(next.getUTCDate() + 1);
   return next;
-}
-
-/** Optimistic-lock credit to a seller's pending_balance (same helper as
-    release-escrow): the update only applies if pending_balance is still
-    what we read, so two concurrent releases can never both add it. */
-async function adjustPendingBalance(supabase: any, walletId: string, delta: number) {
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const { data: w, error } = await supabase.from('wallets').select('pending_balance').eq('id', walletId).single();
-    if (error || !w) throw new Error('Seller wallet not found');
-    const { data: updated, error: updateError } = await supabase
-      .from('wallets')
-      .update({ pending_balance: round2(Number(w.pending_balance ?? 0) + delta), updated_at: new Date().toISOString() })
-      .eq('id', walletId)
-      .eq('pending_balance', w.pending_balance ?? 0)
-      .select('id');
-    if (updateError) throw new Error('Failed to credit seller');
-    if (updated && updated.length > 0) return;
-    await sleep(40 * (attempt + 1));
-  }
-  throw new Error('Seller wallet is busy. Please try again.');
 }
 
 /** Best-effort push to one user (service-role call into send-push). */
@@ -167,68 +178,30 @@ async function releaseOne(supabase: any, supabaseUrl: string, serviceRoleKey: st
     return 'skipped';
   }
 
-  // CLAIM first: pending -> successful, conditional. A second sweep (or
-  // a double-run) finds the row already 'successful' and aborts here.
-  const { data: claimed, error: claimError } = await supabase
-    .from('transactions')
-    .update({ status: 'successful', updated_at: new Date().toISOString() })
-    .eq('id', tx.id)
-    .eq('status', 'pending')
-    .select('id');
-  if (claimError) {
-    console.error('[release-due-escrows] claim failed on', ref, claimError.message);
-    return 'failed';
-  }
-  if (!claimed || claimed.length === 0) return 'skipped'; // already processed
-
-  let credited = false;
-  let sellerWallet: any = null;
+  // CLAIM + credit + payout row, atomically (ChatGPT audit: non-atomic
+  // money moves). release_escrow_payout does all three in ONE database
+  // transaction — either the hold is marked successful, the seller is
+  // credited and the payout row is written, or none of it happens. A
+  // failure rolls everything back, so the next sweep retries cleanly and
+  // there is nothing to reverse here. The reference is the idempotency
+  // key: a retried call with the same reference returns the existing
+  // payout instead of paying twice.
+  const paymentMethod = String(meta.payment_method ?? '');
+  const availableAt = settlementTime(paymentMethod, new Date(tx.created_at));
+  const creditRef = `REL-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`;
   try {
-    const paymentMethod = String(meta.payment_method ?? '');
-    const availableAt = settlementTime(paymentMethod, new Date(tx.created_at));
-
-    const { data: foundWallet, error: walletError } = await supabase.from('wallets').select('*').eq('user_id', sellerId).single();
-    sellerWallet = foundWallet;
-    if (!sellerWallet || walletError) {
-      const { data: newWallet, error: createError } = await supabase.from('wallets').insert({ user_id: sellerId, balance: 0 }).select().single();
-      if (createError) throw new Error(`Could not locate or create seller wallet: ${createError.message}`);
-      sellerWallet = newWallet;
-    }
-
-    await adjustPendingBalance(supabase, sellerWallet.id, payoutAmount);
-    credited = true;
-
-    const creditRef = `REL-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`;
-    const { error: creditTxError } = await supabase.from('transactions').insert({
-      wallet_id: sellerWallet.id,
-      user_id: sellerId,
-      amount: payoutAmount,
-      type: 'credit',
-      status: 'successful',
+    await releaseEscrowPayout(supabase, {
+      transactionId: tx.id,
+      sellerId,
+      payoutAmount,
+      itemPrice,
+      sellerFee,
+      paymentMethod,
+      availableAt: availableAt.toISOString(),
+      creditReference: creditRef,
       title: `Payment Received: ${String(tx.title ?? '').replace('Escrow Hold: ', '')}`,
-      reference: creditRef,
-      metadata: {
-        original_ref: ref,
-        item_price: itemPrice,
-        fee_deducted: sellerFee,
-        payment_method: paymentMethod || null,
-        available_at: availableAt.toISOString(),
-        bucket: 'pending',
-        released_by: 'inspection_window',
-      },
     });
-    if (creditTxError) throw new Error(`Could not record the seller payout: ${creditTxError.message}`);
   } catch (e) {
-    // Money did not fully move: take back any pending credit, then give
-    // the escrow back so the next run retries.
-    if (credited && sellerWallet) {
-      try {
-        await adjustPendingBalance(supabase, sellerWallet.id, -payoutAmount);
-      } catch (reverseError) {
-        console.error('[release-due-escrows] CRITICAL — payout credited but could not be reversed; reconcile manually:', ref, reverseError);
-      }
-    }
-    await supabase.from('transactions').update({ status: 'pending' }).eq('id', tx.id);
     console.error('[release-due-escrows] release failed on', ref, (e as any)?.message ?? e);
     return 'failed';
   }

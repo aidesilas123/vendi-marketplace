@@ -309,7 +309,10 @@ export default function BuyPage() {
       const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/flutterwave-checkout-initialize`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ productId: product.id, offerPrice: negotiatedOffer }),
+        // expectedPrice is the item price shown to the buyer when they
+        // tapped pay (agreed offer, or base price). The server rejects the
+        // checkout if the seller changed the price since.
+        body: JSON.stringify({ productId: product.id, offerPrice: negotiatedOffer, expectedPrice: itemPrice }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Could not start the online payment');
@@ -546,7 +549,7 @@ export default function BuyPage() {
       const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/process-escrow`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${session?.access_token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ productId: product.id, offerPrice: negotiatedOffer, pin })
+        body: JSON.stringify({ productId: product.id, offerPrice: negotiatedOffer, pin, expectedPrice: itemPrice })
       });
       const data = await res.json();
 

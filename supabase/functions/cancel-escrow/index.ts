@@ -28,9 +28,6 @@ const json = (body: unknown, status = 200) =>
     status,
   });
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
 /**
  * Errors safe to show the buyer as-is (validation / business rules).
  * Anything else is an internal failure and the client only gets a generic
@@ -39,32 +36,46 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 class UserError extends Error {}
 
 /**
- * Credits a wallet with an optimistic lock (same helper as
- * process-withdrawal): the update only applies if the balance is still
- * what we read, so a deposit/withdrawal landing at the same moment can
- * never overwrite the refund.
+ * Atomic cancel + refund (ChatGPT audit: non-atomic money moves). Claims
+ * the hold, credits the wallet, inserts the refund row, records the
+ * cancellation and restores the listing in one database transaction (see
+ * supabase_notes/cancel-escrow-refund.sql). A failure throws before any
+ * money moves. Known business errors from the RPC surface as UserError so
+ * the buyer sees the same message as before; anything else is internal.
  */
-async function adjustBalance(supabase: any, walletId: string, delta: number) {
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const { data: w, error } = await supabase.from('wallets').select('balance').eq('id', walletId).single();
-    if (error || !w) {
-      console.error('[cancel-escrow] wallet lookup failed:', error?.message);
-      throw new Error('Wallet not found');
-    }
-    const { data: updated, error: updateError } = await supabase
-      .from('wallets')
-      .update({ balance: round2(Number(w.balance) + delta), updated_at: new Date().toISOString() })
-      .eq('id', walletId)
-      .eq('balance', w.balance)
-      .select('id');
-    if (updateError) {
-      console.error('[cancel-escrow] balance update failed:', updateError.message);
-      throw new Error('Failed to update balance');
-    }
-    if (updated && updated.length > 0) return;
-    await sleep(40 * (attempt + 1));
+async function cancelEscrowRefund(supabase: any, args: {
+  transactionId: string;
+  userId: string;
+  refundAmount: number;
+  refundReference: string;
+  reasonCode: string;
+  reasonLabel: string;
+  note: string;
+}): Promise<{ refund_id: string; refund_ref: string; refund_amount: number; duplicate: boolean }> {
+  const { data, error } = await supabase.rpc('cancel_escrow_refund', {
+    p_transaction_id: args.transactionId,
+    p_user_id: args.userId,
+    p_refund_amount: args.refundAmount,
+    p_refund_reference: args.refundReference,
+    p_reason_code: args.reasonCode,
+    p_reason_label: args.reasonLabel,
+    p_note: args.note,
+  });
+  if (error || !data) {
+    const msg = error?.message || 'Failed to process refund';
+    const BUSINESS_ERRORS = [
+      'Receipt was already confirmed',
+      'You must wait 24 hours',
+      'This transaction has already been processed or cancelled',
+      'Wallet not found',
+      'You do not have permission',
+      'This order cannot be refunded automatically',
+      'Refund amount does not match',
+    ];
+    if (BUSINESS_ERRORS.some((m) => msg.includes(m))) throw new UserError(msg);
+    throw new Error(msg);
   }
-  throw new UserError('Your wallet is busy. Please try again.');
+  return data as { refund_id: string; refund_ref: string; refund_amount: number; duplicate: boolean };
 }
 
 Deno.serve(async (req) => {
@@ -112,6 +123,18 @@ Deno.serve(async (req) => {
     if (!transaction) throw new UserError('Transaction not found');
     if (transaction.status !== 'pending') throw new UserError('This transaction has already been processed or cancelled');
 
+    const meta = transaction.metadata ?? {};
+    // High 4 (ChatGPT audit): receipt already confirmed means the buyer
+    // has the item — the order can no longer be cancelled. Confirming
+    // receipt starts the inspection window; cancelling after that would
+    // let a buyer take the item and get a full refund. The RPC enforces
+    // this too; this check gives the buyer the clear error up front. If
+    // there is a problem with the item, the buyer must raise a dispute
+    // inside the inspection window instead.
+    if (meta.inspection_ends_at) {
+      throw new UserError('Receipt was already confirmed for this order, so it can no longer be cancelled. If there is a problem with the item, raise a dispute instead.');
+    }
+
     const { data: buyerWallet, error: buyerWalletError } = await supabase
       .from('wallets')
       .select('*')
@@ -133,87 +156,33 @@ Deno.serve(async (req) => {
     // (item price + platform fee), read from the escrow metadata — never
     // abs(amount) of an arbitrary row. A hold row without that snapshot is
     // refused rather than refunded blind.
-    const meta = transaction.metadata ?? {};
     const refundAmount = Number(meta.item_price ?? 0) + Number(meta.buyer_fee_paid ?? 0);
     if (!Number.isFinite(refundAmount) || refundAmount <= 0) {
       console.error('[cancel-escrow] refusing refund: escrow metadata has no item_price/buyer_fee_paid', transactionRef);
       throw new UserError('This order cannot be refunded automatically. Contact support.');
     }
 
-    // 1) CLAIM the order before any money moves. The update only matches while the status is still
-    //    'pending', so two taps (or two devices) can never both get a refund.
-    const { data: claimed, error: claimError } = await supabase
-      .from('transactions')
-      .update({ status: 'cancelled', updated_at: new Date().toISOString() })
-      .eq('id', transaction.id)
-      .eq('status', 'pending')
-      .select('id');
-    if (claimError) {
-      console.error('[cancel-escrow] claim failed:', claimError.message);
-      throw new UserError('Could not finalize this cancellation. Please try again.');
-    }
-    if (!claimed || claimed.length === 0) {
-      throw new UserError('This transaction has already been processed or cancelled');
-    }
-
-    const revertClaim = async () => {
-      const { error } = await supabase.from('transactions').update({ status: 'pending', updated_at: new Date().toISOString() }).eq('id', transaction.id);
-      if (error) console.error('[cancel-escrow] could not revert claim:', error.message);
-    };
-
-    // 2) Credit the wallet with an optimistic lock (M19), not a blind
-    //    read-modify-write.
-    try {
-      await adjustBalance(supabase, buyerWallet.id, refundAmount);
-    } catch (e) {
-      await revertClaim();
-      throw new UserError('Failed to process refund: could not update your wallet.');
-    }
-
-    // From here the money has moved, so a bookkeeping failure is logged but never reported
-    // to the buyer as a failed cancellation.
+    // Atomic cancel + refund (ChatGPT audit: non-atomic money moves).
+    // The claim, the wallet credit, the refund row, the cancellation
+    // record and the listing restore now happen in ONE database
+    // transaction inside cancel_escrow_refund — either all happen or
+    // none do. A failure throws before any money moves, so the buyer can
+    // retry cleanly. The reference is the idempotency key: a retried
+    // call with the same reference returns the existing refund instead
+    // of paying twice.
     // L10: the refund reference used to be a Date.now() substring
     // (guessable). It is now 32 random hex chars (crypto.randomUUID,
     // 122 bits).
     const refundRef = `REF-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`;
-
-    const { error: refundTxError } = await supabase.from('transactions').insert({
-      wallet_id: buyerWallet.id,
-      user_id: user.id,
-      amount: refundAmount,
-      type: 'refund',
-      status: 'successful', // matches your DB enum
-      title: `Refund: ${String(transaction.title ?? '').replace('Escrow Hold: ', '')}`,
-      reference: refundRef,
-      product_id: productId,
-      seller_id: transaction.seller_id,
-      metadata: {
-        original_ref: transactionRef,
-        fee_retained: 0,
-        refund_reason: `Cancelled by buyer: ${reasonLabel}`,
-        cancelled_order: true, // the app shows refund rows with this flag as CANCELLED
-        cancel_reason: reason,
-      },
+    await cancelEscrowRefund(supabase, {
+      transactionId: transaction.id,
+      userId: user.id,
+      refundAmount,
+      refundReference: refundRef,
+      reasonCode: reason,
+      reasonLabel,
+      note: cleanNote,
     });
-    if (refundTxError) console.error('[cancel-escrow] refund row failed:', refundTxError.message);
-
-    const { error: cancellationError } = await supabase.from('order_cancellations').insert({
-      transaction_ref: transactionRef,
-      refund_ref: refundRef,
-      user_id: user.id,
-      product_id: String(productId),
-      reason_code: reason,
-      reason_label: reasonLabel,
-      note: cleanNote || null,
-      refund_amount: refundAmount,
-    });
-    if (cancellationError) console.error('[cancel-escrow] cancellation record failed:', cancellationError.message);
-
-    const { error: updateProductError } = await supabase
-      .from('products')
-      .update({ status: 'ACTIVE' })
-      .eq('id', productId);
-    if (updateProductError) console.error('[cancel-escrow] could not restore listing:', updateProductError.message);
 
     console.log(`[cancel-escrow] done ref=${transactionRef} refund=${refundAmount} refundRef=${refundRef}`);
 

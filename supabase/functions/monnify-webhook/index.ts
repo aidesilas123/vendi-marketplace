@@ -6,9 +6,12 @@ const supabase = createClient(supabaseUrl, supabaseKey);
 
 const MONNIFY_BASE = Deno.env.get('MONNIFY_BASE_URL') ?? 'https://sandbox.monnify.com';
 
-// Monnify login + single-transfer status lookup. Used ONLY to independently
-// confirm a reversal before refunding a 'successful' withdrawal (see
-// REVERSED_DISBURSEMENT below). Endpoint confirmed in Monnify's own docs
+// Monnify login + status lookups. Used to independently confirm a
+// reversal before refunding a 'successful' withdrawal (see
+// REVERSED_DISBURSEMENT below), and to verify a wallet funding before
+// crediting it (see SUCCESSFUL_TRANSACTION) — the HMAC signature alone
+// must never credit a wallet, because the Monnify secret is public
+// (committed in simulate.js). Endpoint confirmed in Monnify's own docs
 // and Go wrapper: GET /api/v2/disbursements/single/summary?reference=...
 async function monnifyLogin(): Promise<string> {
   const base64Auth = btoa(`${Deno.env.get('MONNIFY_API_KEY')!}:${Deno.env.get('MONNIFY_SECRET_KEY')!}`);
@@ -54,6 +57,25 @@ async function queryDisbursementStatus(accessToken: string, reference: string): 
   } catch {
     return 'UNKNOWN';
   }
+}
+
+/** Asks Monnify for a collection transaction by its own transaction
+ * reference. Returns the responseBody (paymentStatus, amountPaid,
+ * settlementAmount, destinationAccountInformation, ...) or null when
+ * Monnify has no record of it (404). Throws on a lookup failure, so the
+ * caller never credits a wallet it could not verify. Same endpoint the
+ * checkout reconcile uses (GET /api/v2/transactions/{reference}). */
+async function verifyFundingTransaction(accessToken: string, transactionReference: string): Promise<any | null> {
+  const res = await fetch(
+    `${MONNIFY_BASE}/api/v2/transactions/${encodeURIComponent(transactionReference)}`,
+    { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(15000) },
+  );
+  if (res.status === 404) return null;
+  const data = await res.json().catch(() => null);
+  if (!res.ok || data?.requestSuccessful !== true || !data?.responseBody) {
+    throw new Error(`Monnify funding lookup failed: ${data?.responseMessage ?? res.status}`);
+  }
+  return data.responseBody;
 }
 
 // 1. Native Web Crypto HMAC-SHA512 Helper Function
@@ -339,6 +361,33 @@ Deno.serve(async (req) => {
       const currencyCode = String(ev.currencyCode ?? ev.currency ?? '').toUpperCase();
       if (currencyCode && currencyCode !== 'NGN') {
         throw new Error(`Webhook: unexpected currency ${currencyCode}`);
+      }
+
+      // Critical fix (audit C1): the HMAC signature alone must never
+      // credit a wallet — the Monnify secret is public (it was committed
+      // in simulate.js), so anyone can forge a signed SUCCESSFUL_TRANSACTION
+      // event for any virtual account number. Verify the payment with
+      // Monnify first, the way the checkout/reversal paths do: the
+      // transaction must exist, be PAID, carry the same amount, and land
+      // in this same virtual account. Fail closed — any verify failure
+      // throws (500), so Monnify retries the webhook later and nothing is
+      // credited on an unverified event.
+      const fundingToken = await monnifyLogin();
+      const verifiedFunding = await verifyFundingTransaction(fundingToken, String(transactionReference));
+      if (!verifiedFunding) {
+        throw new Error('Webhook: Monnify has no record of this funding transaction');
+      }
+      const verifiedFundingStatus = String(verifiedFunding.paymentStatus ?? '').toUpperCase();
+      if (verifiedFundingStatus !== 'PAID' && verifiedFundingStatus !== 'OVERPAID') {
+        throw new Error(`Webhook: funding transaction is ${verifiedFundingStatus || 'UNKNOWN'}, not PAID`);
+      }
+      const verifiedFundingAmount = Number(verifiedFunding.settlementAmount ?? verifiedFunding.amountPaid);
+      if (!Number.isFinite(verifiedFundingAmount) || verifiedFundingAmount !== amountPaid) {
+        throw new Error('Webhook: verified funding amount does not match the event amount');
+      }
+      const verifiedFundingAccount = verifiedFunding.destinationAccountInformation?.accountNumber;
+      if (verifiedFundingAccount && String(verifiedFundingAccount) !== String(accountNumber)) {
+        throw new Error('Webhook: verified funding account does not match the event account');
       }
 
       const source = Array.isArray(ev.paymentSourceInformation) ? ev.paymentSourceInformation[0] : null;

@@ -50,19 +50,15 @@ Deno.serve(async (req) => {
     if (kind === 'verification') {
       const { data: prior } = await supabase
         .from('verifications')
-        .select('id, fee_paid, status, attempts, document_type, document_url, selfie_url')
+        .select('id, status, attempts, document_type, document_url, selfie_url')
         .eq('user_id', user.id)
         .limit(1);
-      const priorRow = prior && prior.length > 0 ? prior[0] : null;
-      // Only a row that actually paid gets the free re-file. A prior row
-      // with fee_paid === false never paid, so it falls through and starts
-      // a fresh payment below instead of becoming a pending application
-      // for free. (Same gate as charge-verification-fee.)
-      if (priorRow?.fee_paid === true) {
+      if (prior && prior.length > 0) {
         // Already paid — a retry re-files with the new documents for free
         // and no payment is started. An approved user is left alone.
         // Missing fields fall back to the existing row so a partial body
         // never wipes the stored documents.
+        const priorRow = prior[0];
         if (priorRow.status !== 'approved') {
           const docType = body?.document_type === 'id_card' || body?.document_type === 'admission_letter'
             ? body.document_type
@@ -112,7 +108,9 @@ Deno.serve(async (req) => {
     // full 1.5%. Only cap once a real settlement proves Monnify caps it.
     const gatewayFee = Math.ceil(fee * GATEWAY_RATE);
     const gatewayTotal = fee + gatewayFee;
-    const paymentReference = `MONFEE-${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+    // Full UUID (122 bits of entropy), never Date-based — the MONFEE-
+    // prefix is kept so existing prefix lookups still work.
+    const paymentReference = `MONFEE-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`;
 
     const { data: profile } = await supabase
       .from('users')

@@ -122,6 +122,16 @@ Deno.serve(async (req) => {
       itemPrice = offerPrice;
     }
 
+    // Price bait-and-switch (ChatGPT audit): the buyer saw a price when
+    // they tapped pay. If the seller changed the price since, refuse here —
+    // before any charge or checkout row is created. expectedPrice is the
+    // item price the buy page displayed (agreed offer, or base price).
+    // Absent on old app versions, so it is only checked when sent.
+    const expectedPrice = body.expectedPrice != null ? Number(body.expectedPrice) : null;
+    if (expectedPrice !== null && Number.isFinite(expectedPrice) && expectedPrice !== itemPrice) {
+      throw new Error('The price of this item changed. Please go back and check the new price before paying.');
+    }
+
     // 3. Platform settings & fee math (same as process-escrow)
     // Fee % comes from the LISTING's institution (global row as fallback).
     const settings = await resolveInstitutionSettings(supabase, product.university_id);

@@ -82,6 +82,7 @@ function buildPrompt(type: string, payload: any): string {
         Category: ${payload?.category ?? ''}
         Description: ${payload?.description ?? ''}
         Price: ₦${payload?.price ?? ''}
+        Images: ${payload?.images ?? '(none)'}
         </listing>
 
         You are a content moderation AI. Your ONLY job is to flag dangerous, illegal, or rule-breaking content.
@@ -267,21 +268,47 @@ Deno.serve(async (req) => {
     const { type, payload } = parsed;
     console.log(`[nexus] start type=${type} user=${user.id} model=${PRIMARY_MODEL}`);
 
-    // M20: when the caller names what is being moderated, they must own
-    // it (a listing) or be a party to it (a message). A brand-new listing
-    // or a free-form message carries no id — nothing to own yet — so those
-    // pass with only the rate limit below.
+    // High 3 (ChatGPT audit): for a listing, NEVER moderate the text the
+    // client sent — a seller could save a dirty listing, then send clean
+    // text with the real product_id and get it approved. Read the title,
+    // description and images from the products row itself, and only act
+    // while the row is PENDING_REVIEW. A missing row, a row owned by
+    // someone else, or a row in any other status fails closed: no Gemini
+    // call, no state change, and the listing stays unpublished for manual
+    // review. A free-form message carries no id, so it still passes with
+    // only the rate limit below (message moderation is a separate gap).
     const listingId = payload?.product_id ?? payload?.listing_id ?? null;
-    if (type === 'listing' && listingId) {
+    let serverPayload: any = payload;
+    if (type === 'listing') {
+      if (!listingId) {
+        return json({ error: 'product_id is required' }, 400);
+      }
       const { data: product } = await supabase
         .from('products')
-        .select('seller_id')
+        .select('seller_id, status, title, description, category, base_price, images')
         .eq('id', String(listingId))
         .maybeSingle();
       if (!product || product.seller_id !== user.id) {
         return json({ error: 'Not your listing' }, 403);
       }
+      if (product.status !== 'PENDING_REVIEW') {
+        return json({ error: 'Listing is not awaiting review' }, 400);
+      }
       publishId = String(listingId);
+      // The row is the source of truth — the client-sent text is ignored
+      // entirely, so clean text cannot whitewash a dirty stored listing.
+      const images: string[] = Array.isArray(product.images)
+        ? product.images.filter((i: unknown) => typeof i === 'string')
+        : typeof product.images === 'string'
+          ? (() => { try { const parsedImages = JSON.parse(product.images); return Array.isArray(parsedImages) ? parsedImages.filter((i: unknown) => typeof i === 'string') : [product.images]; } catch { return [product.images]; } })()
+          : [];
+      serverPayload = {
+        title: product.title ?? '',
+        category: product.category ?? '',
+        description: product.description ?? '',
+        price: product.base_price ?? '',
+        images: images.length ? images.join(', ') : '(none)',
+      };
     }
     const txRef = payload?.transaction_ref ?? payload?.reference ?? null;
     if (type === 'message' && txRef) {
@@ -305,8 +332,9 @@ Deno.serve(async (req) => {
       throw e;
     }
 
-    // 3. Ask Gemini
-    const decision = await askGemini(buildPrompt(type, payload));
+    // 3. Ask Gemini — for listings, serverPayload is the stored row
+    // (never the client-sent text); for messages it is the payload as-is.
+    const decision = await askGemini(buildPrompt(type, serverPayload));
 
     // SEC-10: publish (or reject) the listing HERE, with the service role.
     // The client saves PENDING_REVIEW and can never write ACTIVE or

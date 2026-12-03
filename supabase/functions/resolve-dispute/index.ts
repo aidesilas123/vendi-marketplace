@@ -22,28 +22,31 @@
 //     and the deal resumes, still waiting for confirmation.
 //   IN INSPECTION (receipt confirmed): the buyer has the item.
 //     'release' pays the seller (buyer keeps the item). 'refund' only
-//     DECIDES the refund — the dispute goes to 'awaiting_return' and
-//     the money moves only when the seller collects the item and
-//     confirms it back in the app (confirm-return executes it: item
-//     price + buyer fee back to the buyer's wallet in full, listing
-//     back to ACTIVE). 'dismiss' rejects the dispute and the inspection
-//     window continues.
+//     DECIDES the refund — the dispute goes to 'awaiting_return' and a
+//     6-digit return code is minted for the seller; the money moves
+//     only when the buyer confirms the return with that code
+//     (confirm-return executes it: item price + buyer fee back to the
+//     buyer's wallet in full, listing back to ACTIVE). 'dismiss'
+//     rejects the dispute and the inspection window continues.
 // Nothing moves automatically on a dispute — a human decides, and the
-// refund moves only on the seller's confirmation (or an admin forcing
-// it through confirm-return), except the before-receipt refund above,
-// where there is no item to return.
+// refund moves only when the buyer confirms the return with the
+// seller's code (or an admin forcing it through confirm-return),
+// except the before-receipt refund above, where there is no item to
+// return.
 //
-// Claim-first (the money-moving paths — 'release' and the
-// before-receipt 'refund'): the transaction is claimed disputed
-// → processing BEFORE any money moves, and the dispute row is marked
-// resolved (conditionally, only from 'open' / 'under_review') before the
-// payout. A failure before the money moves reverts both claims so an
-// admin retry can run clean; a failure after the money moves is logged
-// loudly for manual reconciliation and never silently retried (a retry
-// could double-pay). The in-inspection 'refund' path claims nothing —
-// it only records the decision ('awaiting_return'); the money moves in
-// confirm-return. 'dismiss' claims nothing either — its dispute update
-// is its exactly-once guard.
+// Atomic money moves (ChatGPT audit: non-atomic money moves). The
+// money-moving paths ('release' and the before-receipt 'refund') call
+// one Postgres function each (resolve_dispute_release /
+// resolve_dispute_refund) that claims the escrow, marks the dispute
+// resolved, moves the money and writes the ledger row in ONE database
+// transaction — either all of it happens or none does. A failure throws
+// before any money moves, so an admin retry runs cleanly. The
+// in-inspection 'refund' path claims nothing — it mints the return
+// code and only records the decision ('awaiting_return'); the money
+// moves in confirm-return.
+// 'dismiss' claims nothing either — its dispute update is conditional
+// on the row still being 'open' / 'under_review', and that condition is
+// its exactly-once guard.
 //
 // SCAFFOLDING: run `npx supabase functions new resolve-dispute` first,
 // then replace the generated index.ts with this file (no deno.json is
@@ -68,8 +71,65 @@ const json = (body: unknown, status = 200) =>
     status,
   });
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/**
+ * Atomic dispute release (ChatGPT audit: non-atomic money moves). Marks
+ * the dispute resolved, marks the escrow successful, credits the seller's
+ * pending_balance and inserts the payout row in one database transaction
+ * (see supabase_notes/resolve-dispute-release.sql). A failure throws
+ * before any money moves.
+ */
+async function resolveDisputeRelease(args: {
+  transactionId: string;
+  adminId: string;
+  adminNote: string;
+  payoutAmount: number;
+  itemPrice: number;
+  sellerFee: number;
+  paymentMethod: string;
+  availableAt: string;
+  creditReference: string;
+}): Promise<{ credit_id: string; credit_ref: string; payout: number; duplicate: boolean }> {
+  const { data, error } = await supabase.rpc('resolve_dispute_release', {
+    p_transaction_id: args.transactionId,
+    p_admin_id: args.adminId,
+    p_admin_note: args.adminNote,
+    p_payout_amount: args.payoutAmount,
+    p_item_price: args.itemPrice,
+    p_seller_fee: args.sellerFee,
+    p_payment_method: args.paymentMethod,
+    p_available_at: args.availableAt,
+    p_credit_reference: args.creditReference,
+  });
+  if (error || !data) throw new Error(error?.message || 'Failed to release payout');
+  return data as { credit_id: string; credit_ref: string; payout: number; duplicate: boolean };
+}
+
+/**
+ * Atomic before-receipt dispute refund (ChatGPT audit: non-atomic money
+ * moves). Marks the dispute resolved, cancels the escrow, credits the
+ * buyer, inserts the refund row and restores the listing in one database
+ * transaction (see supabase_notes/resolve-dispute-refund.sql). A failure
+ * throws before any money moves.
+ */
+async function resolveDisputeRefund(args: {
+  transactionId: string;
+  adminId: string;
+  adminNote: string;
+  refundAmount: number;
+  itemPrice: number;
+  buyerFee: number;
+}): Promise<{ refund_id: string; refund_ref: string; refund: number; duplicate: boolean }> {
+  const { data, error } = await supabase.rpc('resolve_dispute_refund', {
+    p_transaction_id: args.transactionId,
+    p_admin_id: args.adminId,
+    p_admin_note: args.adminNote,
+    p_refund_amount: args.refundAmount,
+    p_item_price: args.itemPrice,
+    p_buyer_fee: args.buyerFee,
+  });
+  if (error || !data) throw new Error(error?.message || 'Failed to refund buyer');
+  return data as { refund_id: string; refund_ref: string; refund: number; duplicate: boolean };
+}
 
 // Monnify settlement (copied from release-escrow): a bank transfer settles
 // the same day by 22:00 WAT, a card the next day (T+1, excluding weekends),
@@ -90,42 +150,6 @@ function settlementTime(paymentMethod: string, paidAt: Date): Date {
   if (day === 6) next.setUTCDate(next.getUTCDate() + 2);
   else if (day === 0) next.setUTCDate(next.getUTCDate() + 1);
   return next;
-}
-
-/** Optimistic-lock balance change (same helper as process-withdrawal). */
-async function adjustBalance(walletId: string, delta: number) {
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const { data: w, error } = await supabase.from('wallets').select('balance').eq('id', walletId).single();
-    if (error || !w) throw new Error('Wallet not found');
-    const { data: updated, error: updateError } = await supabase
-      .from('wallets')
-      .update({ balance: round2(Number(w.balance) + delta), updated_at: new Date().toISOString() })
-      .eq('id', walletId)
-      .eq('balance', w.balance)
-      .select('id');
-    if (updateError) throw new Error('Failed to update balance');
-    if (updated && updated.length > 0) return;
-    await sleep(40 * (attempt + 1));
-  }
-  throw new Error('Wallet busy');
-}
-
-/** Optimistic-lock credit to a seller's pending_balance. */
-async function adjustPendingBalance(walletId: string, delta: number) {
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const { data: w, error } = await supabase.from('wallets').select('pending_balance').eq('id', walletId).single();
-    if (error || !w) throw new Error('Seller wallet not found');
-    const { data: updated, error: updateError } = await supabase
-      .from('wallets')
-      .update({ pending_balance: round2(Number(w.pending_balance ?? 0) + delta), updated_at: new Date().toISOString() })
-      .eq('id', walletId)
-      .eq('pending_balance', w.pending_balance ?? 0)
-      .select('id');
-    if (updateError) throw new Error('Failed to credit seller');
-    if (updated && updated.length > 0) return;
-    await sleep(40 * (attempt + 1));
-  }
-  throw new Error('Seller wallet is busy. Please try again.');
 }
 
 /** Best-effort push to one user (service-role call into send-push). */
@@ -157,23 +181,13 @@ async function sendPush(
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
-  // Bookkeeping: what this call has already changed, so a failure can
-  // revert the claims (but never un-move money that already moved).
-  let txClaimed = false;
-  let disputeResolved = false;
+  // disputeOriginalStatus is kept for the 'dismiss' rollback below; the
+  // money-moving paths no longer need bookkeeping — the RPCs are atomic,
+  // so a failure means nothing moved and an admin retry runs cleanly.
   let disputeOriginalStatus: string | null = null;
-  let creditedPending = false;
-  let creditedBalance = false;
-  // Set once the ledger row for the money move exists. A reversal is only
-  // safe while the move has NO ledger row — once the row is written, the
-  // money must stay moved and a human reconciles instead.
-  let ledgerWritten = false;
-  let sellerWalletId: string | null = null;
-  let buyerWalletId: string | null = null;
   let payoutAmount = 0;
   let refundAmount = 0;
   let transactionRef = '';
-  let transactionId: string | null = null;
 
   try {
     const authHeader = req.headers.get('Authorization');
@@ -214,7 +228,6 @@ Deno.serve(async (req) => {
     if (transaction.status !== 'disputed') {
       throw new Error(`Cannot resolve a transaction that is ${transaction.status}`);
     }
-    transactionId = transaction.id;
 
     const { data: dispute, error: disputeError } = await supabase
       .from('disputes')
@@ -245,10 +258,11 @@ Deno.serve(async (req) => {
     }
 
     // 'refund' IN INSPECTION — the buyer has the item, but NO money moves
-    // here. The dispute is marked 'awaiting_return' (the decision record)
-    // and the seller is told to collect the item and confirm in-app; only
-    // that confirmation (confirm-return) moves the refund. The transaction
-    // stays 'disputed' (money held) and the listing stays SOLD until the
+    // here. A 6-digit return code is minted for the seller and the
+    // dispute is marked 'awaiting_return' (the decision record); only
+    // the buyer confirming the return with the seller's code
+    // (confirm-return) moves the refund. The transaction stays
+    // 'disputed' (money held) and the listing stays SOLD until the
     // refund executes. (A BEFORE-RECEIPT refund does not come here — it
     // goes through the claim flow below and pays out immediately, because
     // there is no item to return.) The conditional update (only from
@@ -256,6 +270,25 @@ Deno.serve(async (req) => {
     // deciding the same dispute aborts here. Notifications are best
     // effort — a failed push never fails the decision.
     if (resolution === 'refund' && !isPreConfirm) {
+      // Mint the return code FIRST, before the decision is recorded:
+      // the seller shows it to the buyer when the item is handed back,
+      // and the buyer confirming with it (confirm-return) is what moves
+      // the refund. A failed insert aborts before the dispute is
+      // marked — an orphan code row is harmless if the dispute update
+      // then fails.
+      const returnCode = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
+      const { error: codeError } = await supabase
+        .from('handover_codes')
+        .insert({
+          transaction_id: transaction.id,
+          transaction_ref: transactionRef,
+          kind: 'return',
+          buyer_id: transaction.user_id,
+          seller_id: transaction.seller_id,
+          code: returnCode,
+        });
+      if (codeError) throw new Error(`Failed to create the return code: ${codeError.message}`);
+
       const nowIso = new Date().toISOString();
       const awaitingUpdate: Record<string, unknown> = {
         status: 'awaiting_return',
@@ -279,7 +312,7 @@ Deno.serve(async (req) => {
           userId: transaction.seller_id,
           type: 'dispute',
           title: 'Return requested — collect your item',
-          body: withNote(`The admin decided the buyer should be refunded ₦${refundAmount.toLocaleString()} in full. Please arrange to collect "${itemTitle}" and confirm in the app once you have it back — the refund moves only after your confirmation.`),
+          body: withNote(`The admin decided the buyer should be refunded ₦${refundAmount.toLocaleString()} in full. Please arrange to collect "${itemTitle}" — your 6-digit return code is shown in the app. Read it out to the buyer once you have the item back; the buyer confirming with it is what moves the refund.`),
           route: `/dispute?ref=${transactionRef}`,
           data: { transaction_ref: transactionRef, reference: transactionRef },
         });
@@ -288,7 +321,7 @@ Deno.serve(async (req) => {
         userId: transaction.user_id,
         type: 'dispute',
         title: 'Dispute decided in your favour',
-        body: withNote(`The admin decided you should be refunded ₦${refundAmount.toLocaleString()} in full. The seller has been asked to collect "${itemTitle}" — once they confirm they have it back, the refund goes straight to your wallet.`),
+        body: withNote(`The admin decided you should be refunded ₦${refundAmount.toLocaleString()} in full. The seller has been asked to collect "${itemTitle}" — once you confirm the return with the seller's code, the refund goes straight to your wallet.`),
         route: `/dispute?ref=${transactionRef}`,
         data: { transaction_ref: transactionRef, reference: transactionRef },
       });
@@ -362,235 +395,73 @@ Deno.serve(async (req) => {
       return json({ success: true, resolution: 'dismiss' });
     }
 
-    // 1) CLAIM the escrow FIRST (disputed → processing). A second admin
-    //    (or a double-tap) resolving the same dispute aborts here.
-    const { data: claimed, error: claimError } = await supabase
-      .from('transactions')
-      .update({ status: 'processing' })
-      .eq('id', transaction.id)
-      .eq('status', 'disputed')
-      .select('id');
-    if (claimError) throw new Error(`Failed to claim dispute: ${claimError.message}`);
-    if (!claimed || claimed.length === 0) {
-      throw new Error('This dispute is already being resolved');
+    // Money moves are atomic (ChatGPT audit: non-atomic money moves).
+    // The claim, the dispute resolution, the credit and the ledger row
+    // now happen in ONE database transaction inside the RPC — either all
+    // of them happen or none do. A failure throws before any money moves,
+    // so there is nothing to revert here and an admin retry runs cleanly.
+    // The in-inspection 'refund' and 'dismiss' paths above move no money
+    // and are unchanged.
+    if (resolution === 'release') {
+      // Seller was right: pay the seller from escrow.
+      const sellerId = transaction.seller_id;
+      if (!sellerId) throw new Error('Transaction record is missing the seller ID.');
+      const paymentMethod = String(meta.payment_method ?? '');
+      const availableAt = settlementTime(paymentMethod, new Date(transaction.created_at));
+
+      // L10: the credit reference used to be a Date.now() substring
+      // (guessable). It is now 32 random hex chars (crypto.randomUUID,
+      // 122 bits).
+      const creditRef = `REL-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`;
+      await resolveDisputeRelease({
+        transactionId: transaction.id,
+        adminId: user.id,
+        adminNote,
+        payoutAmount,
+        itemPrice: Number(meta.item_price ?? 0),
+        sellerFee: Number(meta.seller_fee_owed ?? 0),
+        paymentMethod,
+        availableAt: availableAt.toISOString(),
+        creditReference: creditRef,
+      });
+      return json({ success: true, resolution: 'release', payout: payoutAmount });
     }
-    txClaimed = true;
 
-    const revertClaims = async () => {
-      if (disputeResolved) {
-        const { error } = await supabase
-          .from('disputes')
-          .update({ status: disputeOriginalStatus, resolved_by: null, resolved_at: null, updated_at: new Date().toISOString() })
-          .eq('transaction_ref', transactionRef);
-        if (error) console.error('[resolve-dispute] could not revert dispute resolution:', error.message);
-        disputeResolved = false;
-      }
-      if (txClaimed) {
-        const { error } = await supabase
-          .from('transactions')
-          .update({ status: 'disputed' })
-          .eq('id', transaction.id);
-        if (error) console.error('[resolve-dispute] could not revert claim:', error.message);
-        txClaimed = false;
-      }
-    };
+    // Only the before-receipt 'refund' reaches here: the buyer never
+    // received the item, so there is nothing to return — refund in full
+    // NOW, no awaiting_return. The RPC marks the dispute resolved,
+    // cancels the escrow, credits the buyer, writes the refund row and
+    // restores the listing in one transaction.
+    const refunded = await resolveDisputeRefund({
+      transactionId: transaction.id,
+      adminId: user.id,
+      adminNote,
+      refundAmount,
+      itemPrice: Number(meta.item_price ?? 0),
+      buyerFee: Number(meta.buyer_fee_paid ?? 0),
+    });
 
-    // 2) Mark the dispute resolved BEFORE any money moves. If the row is
-    //    already resolved (or the resolved_by/resolved_at columns do not
-    //    exist yet), this fails and the claims revert — no money moves.
-    const nowIso = new Date().toISOString();
-    const resolveUpdate: Record<string, unknown> = {
-      status: 'resolved',
-      resolved_by: user.id,
-      resolved_at: nowIso,
-      updated_at: nowIso,
-    };
-    if (adminNote) resolveUpdate.admin_notes = adminNote;
-    const { data: resolved, error: resolveError } = await supabase
-      .from('disputes')
-      .update(resolveUpdate)
-      .eq('transaction_ref', transactionRef)
-      .in('status', ['open', 'under_review'])
-      .select('id');
-    if (resolveError) throw new Error(`Failed to mark dispute resolved: ${resolveError.message}`);
-    if (!resolved || resolved.length === 0) {
-      await revertClaims();
-      throw new Error('This dispute has already been resolved');
+    const itemTitle = String(transaction.title ?? '').replace('Escrow Hold: ', '') || 'the item';
+    await sendPush({
+      userId: transaction.user_id,
+      type: 'dispute',
+      title: `₦${refundAmount.toLocaleString()} refunded to your wallet`,
+      body: withNote(`The admin refunded you in full for "${itemTitle}" — the seller never handed the item over, so there is nothing to return. The money is back in your wallet.`),
+      route: `/dispute?ref=${transactionRef}`,
+      data: { transaction_ref: transactionRef, reference: transactionRef },
+    });
+    if (transaction.seller_id) {
+      await sendPush({
+        userId: transaction.seller_id,
+        type: 'dispute',
+        title: 'Dispute closed — buyer refunded',
+        body: withNote(`The admin refunded the buyer in full for "${itemTitle}" because the item was never handed over. The listing is back on sale and the case is closed.`),
+        route: `/dispute?ref=${transactionRef}`,
+        data: { transaction_ref: transactionRef, reference: transactionRef },
+      });
     }
-    disputeResolved = true;
 
-    try {
-      if (resolution === 'release') {
-        // Seller was right: pay the seller from escrow.
-        const sellerId = transaction.seller_id;
-        if (!sellerId) throw new Error('Transaction record is missing the seller ID.');
-        const paymentMethod = String(meta.payment_method ?? '');
-        const availableAt = settlementTime(paymentMethod, new Date(transaction.created_at));
-
-        let { data: sellerWallet, error: sellerWalletError } = await supabase.from('wallets').select('*').eq('user_id', sellerId).single();
-        if (!sellerWallet || sellerWalletError) {
-          const { data: newWallet, error: createError } = await supabase.from('wallets').insert({ user_id: sellerId, balance: 0 }).select().single();
-          if (createError) throw new Error(`Could not locate or create seller wallet: ${createError.message}`);
-          sellerWallet = newWallet;
-        }
-        sellerWalletId = sellerWallet.id;
-
-        await adjustPendingBalance(sellerWallet.id, payoutAmount);
-        creditedPending = true;
-
-        // L10: the credit reference used to be a Date.now() substring
-        // (guessable). It is now 32 random hex chars (crypto.randomUUID,
-        // 122 bits).
-        const creditRef = `REL-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`;
-        const { error: creditTxError } = await supabase.from('transactions').insert({
-          wallet_id: sellerWallet.id,
-          user_id: sellerId,
-          amount: payoutAmount,
-          type: 'credit',
-          status: 'successful',
-          title: `Payment Received: ${String(transaction.title ?? '').replace('Escrow Hold: ', '')}`,
-          reference: creditRef,
-          metadata: {
-            original_ref: transactionRef,
-            item_price: Number(meta.item_price ?? 0),
-            fee_deducted: Number(meta.seller_fee_owed ?? 0),
-            payment_method: paymentMethod || null,
-            available_at: availableAt.toISOString(),
-            bucket: 'pending',
-            dispute_resolution: 'release',
-            resolved_by: user.id,
-          },
-        });
-        if (creditTxError) throw new Error(`Failed to record seller income: ${creditTxError.message}`);
-        ledgerWritten = true;
-
-        const { data: done, error: doneError } = await supabase
-          .from('transactions')
-          .update({ status: 'successful' })
-          .eq('id', transaction.id)
-          .eq('status', 'processing')
-          .select('id');
-        if (doneError || !done || done.length === 0) {
-          console.error('[resolve-dispute] CRITICAL — seller paid but escrow could not be marked successful; reconcile manually:', transactionRef);
-          throw new Error('Failed to finalize the release. The payout was recorded — reconcile manually before retrying.');
-        }
-        txClaimed = false;
-        return json({ success: true, resolution: 'release', payout: payoutAmount });
-      }
-
-      if (resolution === 'refund') {
-        // BEFORE RECEIPT only reaches here: the buyer never received the
-        // item, so there is nothing to return — refund in full NOW, no
-        // awaiting_return. Mechanics mirror confirm-return: buyer wallet
-        // credited in full, listing back to ACTIVE, escrow cancelled.
-        const { data: buyerWallet, error: buyerWalletError } = await supabase
-          .from('wallets')
-          .select('id')
-          .eq('id', transaction.wallet_id)
-          .single();
-        if (buyerWalletError || !buyerWallet) throw new Error('Buyer wallet not found');
-        buyerWalletId = buyerWallet.id;
-
-        await adjustBalance(buyerWallet.id, refundAmount);
-        creditedBalance = true;
-
-        const refundRef = `RFND-${transactionRef}`;
-        const { error: refundTxError } = await supabase.from('transactions').insert({
-          wallet_id: buyerWallet.id,
-          user_id: transaction.user_id,
-          amount: refundAmount,
-          type: 'refund',
-          status: 'successful',
-          title: `Refund: ${String(transaction.title ?? '').replace('Escrow Hold: ', '')}`,
-          reference: refundRef,
-          product_id: transaction.product_id,
-          seller_id: transaction.seller_id,
-          metadata: {
-            original_ref: transactionRef,
-            dispute_resolution: 'refund',
-            resolved_by: user.id,
-            pre_confirm_refund: true,
-          },
-        });
-        if (refundTxError) throw new Error(`Failed to record refund: ${refundTxError.message}`);
-        ledgerWritten = true;
-
-        // The item returns to sale (best effort — never blocks the refund).
-        if (transaction.product_id) {
-          const { error: productError } = await supabase
-            .from('products')
-            .update({ status: 'ACTIVE' })
-            .eq('id', transaction.product_id);
-          if (productError) console.error('[resolve-dispute] could not restore listing:', productError.message);
-        }
-
-        const { data: done, error: doneError } = await supabase
-          .from('transactions')
-          .update({ status: 'cancelled' })
-          .eq('id', transaction.id)
-          .eq('status', 'processing')
-          .select('id');
-        if (doneError || !done || done.length === 0) {
-          console.error('[resolve-dispute] CRITICAL — buyer refunded but escrow could not be marked cancelled; reconcile manually:', transactionRef);
-          throw new Error('Failed to finalize the refund. The refund was recorded — reconcile manually before retrying.');
-        }
-        txClaimed = false;
-
-        const itemTitle = String(transaction.title ?? '').replace('Escrow Hold: ', '') || 'the item';
-        await sendPush({
-          userId: transaction.user_id,
-          type: 'dispute',
-          title: `₦${refundAmount.toLocaleString()} refunded to your wallet`,
-          body: withNote(`The admin refunded you in full for "${itemTitle}" — the seller never handed the item over, so there is nothing to return. The money is back in your wallet.`),
-          route: `/dispute?ref=${transactionRef}`,
-          data: { transaction_ref: transactionRef, reference: transactionRef },
-        });
-        if (transaction.seller_id) {
-          await sendPush({
-            userId: transaction.seller_id,
-            type: 'dispute',
-            title: 'Dispute closed — buyer refunded',
-            body: withNote(`The admin refunded the buyer in full for "${itemTitle}" because the item was never handed over. The listing is back on sale and the case is closed.`),
-            route: `/dispute?ref=${transactionRef}`,
-            data: { transaction_ref: transactionRef, reference: transactionRef },
-          });
-        }
-
-        return json({ success: true, resolution: 'refund', refunded_immediately: true, refund: refundAmount });
-      }
-
-      // Only 'release' and the before-receipt 'refund' reach this far —
-      // the in-inspection 'refund' returns early above (awaiting_return)
-      // and 'dismiss' returns early above that. Nothing else to do here.
-    } catch (e) {
-      // A failure after the money moved is NOT auto-reverted: reverting
-      // the claims would let a retry pay twice. Only reverse money that
-      // moved WITHOUT a ledger row behind it (credit succeeded, ledger
-      // insert failed), then revert the claims. Once the ledger row is
-      // written, the money stays moved and the row stays 'processing' with
-      // the dispute resolved, for manual reconciliation.
-      if (creditedPending && !ledgerWritten && sellerWalletId) {
-        try {
-          await adjustPendingBalance(sellerWalletId, -payoutAmount);
-          creditedPending = false;
-        } catch (reverseError) {
-          console.error('[resolve-dispute] CRITICAL — payout credited but could not be reversed; reconcile manually:', transactionRef, reverseError);
-        }
-      }
-      if (creditedBalance && !ledgerWritten && buyerWalletId) {
-        try {
-          await adjustBalance(buyerWalletId, -refundAmount);
-          creditedBalance = false;
-        } catch (reverseError) {
-          console.error('[resolve-dispute] CRITICAL — refund credited but could not be reversed; reconcile manually:', transactionRef, reverseError);
-        }
-      }
-      // If money was taken back (or never moved), the claims can be
-      // reverted safely; if money stayed moved, the dispute row stays
-      // resolved and the transaction stays processing for manual fix.
-      if (!creditedPending && !creditedBalance) await revertClaims();
-      throw e;
-    }
+    return json({ success: true, resolution: 'refund', refunded_immediately: true, refund: refunded.refund });
   } catch (error: any) {
     console.error('[resolve-dispute] error:', error?.message ?? error);
     return json({ success: false, error: error?.message ?? 'Could not resolve dispute' }, 400);

@@ -2,7 +2,7 @@
 "use client";
 // src/app/dispute/DisputeStatus.tsx
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import IonIcon from '@/shared/Icon/Icon';
 import {
@@ -43,11 +43,11 @@ interface DisputeStatusProps {
 type StepState = 'done' | 'current' | 'next';
 
 // Timeline states derived from the dispute status + the transaction status
-// (a resolved dispute was either a release — transaction 'successful',
-// buyer keeps the item — or a refund — transaction 'cancelled', item
+// (a resolved dispute was either a release, transaction 'successful' and
+// buyer keeps the item, or a refund, transaction 'cancelled' and item
 // returned). 'awaiting_return' adds a fourth step: the admin decided
-// refund, and the seller must collect the item and confirm it is back
-// before the refund moves.
+// refund, and the seller must collect the item and read out the return
+// code before the refund moves.
 function stepsFor(status: string, txStatus: string): { title: string; note: string; state: StepState }[] {
   const s = status.toLowerCase();
   const t = txStatus.toLowerCase();
@@ -68,7 +68,7 @@ function stepsFor(status: string, txStatus: string): { title: string; note: stri
   if (refundPath) {
     steps.push({
       title: 'Item returned & refunded',
-      note: 'The seller confirms the item is back, then the buyer is refunded in full.',
+      note: 'The seller reads out the return code, the buyer enters it, then the buyer is refunded in full.',
       state: s === 'resolved' ? 'done' : 'current',
     });
   }
@@ -83,8 +83,9 @@ export const DisputeStatus: React.FC<DisputeStatusProps> = ({ transaction, produ
   const [viewerIndex, setViewerIndex] = useState(0);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [cancelling, setCancelling] = useState(false);
-  const [returnOpen, setReturnOpen] = useState(false);
   const [confirmingReturn, setConfirmingReturn] = useState(false);
+  const [returnCodeInput, setReturnCodeInput] = useState('');
+  const [returnCode, setReturnCode] = useState<string | null>(null);
 
   // Evidence images are stored as a JSON string array
   const evidenceImages = useMemo<string[]>(() => {
@@ -105,28 +106,47 @@ export const DisputeStatus: React.FC<DisputeStatusProps> = ({ transaction, produ
   const isResolved = disputeState === 'resolved';
   const isReviewing = disputeState === 'under_review';
   // 'awaiting_return' = the admin decided the buyer should be refunded;
-  // the money stays held until the seller collects the item and confirms.
+  // the money stays held until the buyer enters the return code the
+  // seller reads out.
   const isAwaitingReturn = disputeState === 'awaiting_return';
   // 'withdrawn' = the buyer cancelled the dispute; escrow resumed, no decision.
   const isWithdrawn = disputeState === 'withdrawn';
 
-  // The seller confirms the returned item is back in their hands. This
-  // is what moves the refund — nothing else does.
+  // The seller's return code lives in handover_codes (kind 'return');
+  // only the seller can read it. Fetched while the dispute is waiting
+  // for the return.
+  useEffect(() => {
+    if (!isAwaitingReturn || !isSeller) return;
+    let cancelled = false;
+    supabase.from('handover_codes').select('code').eq('transaction_ref', transaction.reference).eq('kind', 'return').maybeSingle()
+      .then(({ data, error }) => {
+        if (!cancelled && !error && data) setReturnCode((data as any).code ?? null);
+      });
+    return () => { cancelled = true; };
+  }, [isAwaitingReturn, isSeller, transaction.reference]);
+
+  // The buyer enters the 6-digit return code the seller reads out. That
+  // is what proves the item is back with the seller and moves the refund.
   const handleConfirmReturn = async () => {
     if (confirmingReturn) return;
+    const code = returnCodeInput.trim();
+    if (code.length !== 6) {
+      showGlobalToast('Enter the 6-digit code from the seller', 'error');
+      return;
+    }
     setConfirmingReturn(true);
     try {
       const { data: { session } } = await supabase.auth.getSession();
       const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/confirm-return`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${session?.access_token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ transactionRef: transaction.reference }),
+        body: JSON.stringify({ transaction_ref: transaction.reference, code }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to confirm the return');
 
       showGlobalToast('Return confirmed. The buyer has been refunded in full.', 'success');
-      setReturnOpen(false);
+      setReturnCodeInput('');
       onDisputeChanged?.();
     } catch (error: any) {
       showGlobalToast(error.message || 'Could not confirm the return', 'error');
@@ -234,11 +254,11 @@ export const DisputeStatus: React.FC<DisputeStatusProps> = ({ transaction, produ
                   ? 'The buyer cancelled this dispute. The escrow has resumed and the funds are no longer frozen.'
                   : isAwaitingReturn
                     ? isSeller
-                      ? 'The admin decided the buyer should be refunded. Please arrange to collect the item and confirm in the app once you have it back — the refund moves only after your confirmation.'
-                      : 'The admin decided you should be refunded in full. The seller has been asked to collect the item — once they confirm they have it back, the refund goes straight to your wallet. The money stays held until then.'
+                      ? 'The admin decided the buyer should be refunded. Arrange to collect the item, then read your return code out to the buyer below. Once they enter it, the refund moves.'
+                      : 'The admin decided you should be refunded in full. The seller has been asked to collect the item. At the handover, enter the code the seller reads out below and your refund goes straight to your wallet in full. The money stays held until then.'
                     : isResolved
                       ? transaction.status === 'cancelled'
-                        ? 'An admin decided the buyer was right. The seller confirmed the item is back and the buyer was refunded in full.'
+                        ? 'An admin decided the buyer was right. The item was returned and the buyer was refunded in full.'
                         : 'An admin decided the seller was right. The buyer keeps the item and the seller was paid.'
                       : isReviewing
                         ? 'An admin is actively investigating your dispute. The funds stay frozen until a final decision.'
@@ -304,8 +324,9 @@ export const DisputeStatus: React.FC<DisputeStatusProps> = ({ transaction, produ
             </div>
           )}
 
-          {/* Return & collection — the admin decided refund; the seller must
-              collect the item and confirm it is back before the refund moves. */}
+          {/* Return & collection - the admin decided refund; the seller
+              collects the item and reads out the return code, the buyer
+              enters it, and that is what moves the refund. */}
           {isAwaitingReturn && (
             <div className="mt-6 px-2">
               <h3 className="text-[13px] font-black text-gray-500 dark:text-gray-400 uppercase tracking-widest mb-3">
@@ -313,16 +334,40 @@ export const DisputeStatus: React.FC<DisputeStatusProps> = ({ transaction, produ
               </h3>
               <p className="text-sm text-gray-700 dark:text-gray-300 leading-relaxed">
                 {isSeller
-                  ? 'Arrange a meetup with the buyer to collect the item (chat, WhatsApp and calls stay open). Once it is back in your hands, confirm below — that is what releases the buyer\u2019s refund in full.'
-                  : 'You keep the item until the seller collects it. Arrange the handover in chat — once the seller confirms the item is back, your refund goes straight to your wallet in full.'}
+                  ? 'Arrange a meetup with the buyer to collect the item (chat, WhatsApp and calls stay open). Once it is back in your hands, read your return code out to the buyer below. That is what releases the buyer\u2019s refund in full.'
+                  : 'You keep the item until the seller collects it. Arrange the handover in chat. When you hand it over, enter the code the seller reads out below and your refund goes straight to your wallet in full.'}
               </p>
-              {isSeller && (
-                <Button
-                  onClick={() => setReturnOpen(true)}
-                  className="w-full !bg-green-500 hover:!bg-green-600 !py-3.5 !rounded-full text-xs font-bold mt-4 active:scale-[0.98]"
-                >
-                  I received the item back
-                </Button>
+              {isSeller ? (
+                returnCode ? (
+                  <div className="rounded-2xl p-4 bg-violet-500/10 dark:bg-violet-500/10 text-center mt-4">
+                    <p className="text-[10px] font-bold uppercase tracking-widest text-gray-500 dark:text-gray-400">Your return code</p>
+                    <p className="text-4xl font-black tracking-[0.3em] text-gray-900 dark:text-white mt-2">{returnCode}</p>
+                    <p className="text-xs text-gray-600 dark:text-gray-400 font-medium leading-relaxed mt-2">Read this code out to the buyer. They enter it to confirm the return.</p>
+                  </div>
+                ) : (
+                  <p className="text-sm text-gray-500 dark:text-gray-400 mt-4">Your return code will appear here.</p>
+                )
+              ) : (
+                <div className="mt-4">
+                  <div className="flex gap-2">
+                    <input
+                      value={returnCodeInput}
+                      onChange={(e) => setReturnCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      placeholder="000000"
+                      aria-label="Return code"
+                      className="flex-1 min-w-0 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl px-4 py-3 text-center text-xl font-black tracking-[0.3em] text-gray-900 dark:text-white placeholder:text-gray-300 dark:placeholder:text-gray-600 outline-none focus:border-orange-500"
+                    />
+                    <Button
+                      onClick={handleConfirmReturn}
+                      disabled={confirmingReturn}
+                      className="!bg-green-500 hover:!bg-green-600 !rounded-2xl !px-5 !py-3 text-sm font-bold active:scale-[0.98] disabled:opacity-60"
+                    >
+                      {confirmingReturn ? 'Confirming…' : 'Confirm return'}
+                    </Button>
+                  </div>
+                </div>
               )}
               {adminThreadId ? (
                 <button
@@ -418,32 +463,6 @@ export const DisputeStatus: React.FC<DisputeStatusProps> = ({ transaction, produ
               className="flex-1 !bg-red-500 !text-white !py-3.5 !rounded-full text-xs font-bold active:scale-[0.98] disabled:opacity-60"
             >
               {cancelling ? 'Cancelling…' : 'Yes, cancel'}
-            </Button>
-          </div>
-        </div>
-      </Modal>
-
-      {/* Return confirmation — the seller confirms the item is back; this
-          releases the buyer's full refund and closes the dispute. */}
-      <Modal isOpen={returnOpen} onClose={() => !confirmingReturn && setReturnOpen(false)} title="Item back with you?">
-        <div className="px-6 py-5">
-          <p className="text-sm text-gray-600 dark:text-gray-300 leading-relaxed">
-            Confirming means the item is back in your hands. The buyer will be refunded in full straight away and this dispute will close. Only confirm once you actually have the item.
-          </p>
-          <div className="flex gap-3 mt-6">
-            <Button
-              onClick={() => setReturnOpen(false)}
-              disabled={confirmingReturn}
-              className="flex-1 !bg-gray-200 dark:!bg-gray-800 !text-gray-900 dark:!text-white !py-3.5 !rounded-full text-xs font-bold active:scale-[0.98]"
-            >
-              Not yet
-            </Button>
-            <Button
-              onClick={handleConfirmReturn}
-              disabled={confirmingReturn}
-              className="flex-1 !bg-green-500 !text-white !py-3.5 !rounded-full text-xs font-bold active:scale-[0.98] disabled:opacity-60"
-            >
-              {confirmingReturn ? 'Confirming…' : 'Yes, I have it back'}
             </Button>
           </div>
         </div>

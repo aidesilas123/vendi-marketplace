@@ -233,6 +233,48 @@ export default function OrderDetails() {
     return () => window.clearInterval(t);
   }, [inspectionEndsAt, status]);
 
+  // Handover code: the buyer sees their 6-digit code (created on demand
+  // by the RPC) until receipt is confirmed; the seller enters it to
+  // confirm the handover, which starts the inspection window.
+  const handoverKey = !isSeller && status === 'pending' && !inspectionEndsAt && transaction
+    ? ['handover-code', transaction.reference]
+    : null;
+  const { data: handoverCode } = useSWR(handoverKey, async ([, ref]: [string, string]) => {
+    const { data, error } = await supabase.rpc('get_or_create_handover_code', { p_transaction_ref: ref });
+    if (error) throw error;
+    return data as string | null;
+  });
+
+  const [handoverInput, setHandoverInput] = useState('');
+  const [confirmingHandover, setConfirmingHandover] = useState(false);
+
+  const handleConfirmHandover = async () => {
+    if (confirmingHandover || !transaction) return;
+    const code = handoverInput.trim();
+    if (code.length !== 6) {
+      showToast('Enter the 6-digit code from the buyer', 'error');
+      return;
+    }
+    setConfirmingHandover(true);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/confirm-handover`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${session?.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transactionRef: transaction.reference, code }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not confirm the handover');
+      showToast('Handover confirmed. The inspection window has started.', 'success');
+      setHandoverInput('');
+      mutateOrder();
+    } catch (error: any) {
+      showToast(error.message || 'Could not confirm the handover', 'error');
+    } finally {
+      setConfirmingHandover(false);
+    }
+  };
+
   const images: string[] = product?.images?.length > 0 ? product.images : [];
 
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) =>
@@ -549,6 +591,44 @@ export default function OrderDetails() {
                       ? 'The buyer confirmed receipt. Your payout releases automatically when the window ends, if no dispute is raised.'
                       : 'You confirmed receipt. The money releases to the seller automatically when the window ends, if you raise no dispute. Something wrong? Raise a dispute before then — the payout freezes while the admin reviews it.'}
                 </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* HANDOVER CODE - the buyer sees their code, the seller enters it */}
+        {!isSeller && status === 'pending' && !inspectionEndsAt && handoverCode && (
+          <div className="px-1">
+            <div className="rounded-2xl p-4 bg-orange-50 dark:bg-orange-900/20 text-center">
+              <p className="text-[10px] font-bold uppercase tracking-widest text-gray-500 dark:text-gray-400">Your handover code</p>
+              <p className="text-4xl font-black tracking-[0.3em] text-gray-900 dark:text-white mt-2">{handoverCode}</p>
+              <p className="text-xs text-gray-600 dark:text-gray-400 font-medium leading-relaxed mt-2">Show this code to the seller when you collect your item</p>
+            </div>
+          </div>
+        )}
+
+        {isSeller && status === 'pending' && !inspectionEndsAt && (
+          <div className="px-1">
+            <div className="rounded-2xl p-4 bg-gray-100 dark:bg-gray-800/60">
+              <p className="text-sm font-black text-gray-900 dark:text-white">Confirm handover</p>
+              <p className="text-xs text-gray-600 dark:text-gray-400 font-medium leading-relaxed mt-1">Ask the buyer for their 6-digit code and enter it here. This starts the inspection window.</p>
+              <div className="flex gap-2 mt-3">
+                <input
+                  value={handoverInput}
+                  onChange={(e) => setHandoverInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  placeholder="000000"
+                  aria-label="Handover code"
+                  className="flex-1 min-w-0 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl px-4 py-3 text-center text-xl font-black tracking-[0.3em] text-gray-900 dark:text-white placeholder:text-gray-300 dark:placeholder:text-gray-600 outline-none focus:border-orange-500"
+                />
+                <Button
+                  onClick={handleConfirmHandover}
+                  disabled={confirmingHandover}
+                  className="!bg-green-500 hover:!bg-green-600 !rounded-2xl !px-5 !py-3 text-sm font-bold active:scale-[0.98] disabled:opacity-60"
+                >
+                  {confirmingHandover ? 'Confirming…' : 'Confirm'}
+                </Button>
               </div>
             </div>
           </div>

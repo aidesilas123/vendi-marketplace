@@ -101,15 +101,27 @@ Deno.serve(async (req) => {
     const offerPrice = body.offerPrice ? Number(body.offerPrice) : null;
     if (!productId) throw new Error('Product ID is missing');
 
-    // 1. Fetch product (same guards as process-escrow)
+    // 1. Fetch product (same guards as process-escrow). Only a live listing
+    // can be checked out — DRAFT, PENDING_REVIEW and REJECTED are rejected
+    // here, not just SOLD (same check as flutterwave-checkout-initialize).
     const { data: product, error: productError } = await supabase.from('products').select('*').eq('id', productId).single();
     if (productError) throw new Error(`Database Error (Product): ${productError.message}`);
     if (!product) throw new Error('Product not found');
-    if (product.status === 'SOLD') throw new Error('This item has already been sold');
+    if (product.status !== 'ACTIVE' && product.status !== 'APPROVED') throw new Error('This item is not available for purchase');
     if (product.seller_id === user.id) throw new Error('You cannot purchase your own item');
 
     // 2. Final item price (base price vs negotiated offer)
     const basePrice = Number(product.base_price || 0);
+    // Price bait-and-switch guard: the buyer saw a price on the product
+    // page; if the seller changed base_price since, refuse instead of
+    // charging the new price. The client sends expectedPrice (the price it
+    // displayed). Enforced only when the client sends it, so older app
+    // versions that do not send it keep working.
+    const expectedPrice = body.expectedPrice ? Number(body.expectedPrice) : null;
+    if (expectedPrice !== null) {
+      if (!Number.isFinite(expectedPrice) || expectedPrice <= 0) throw new Error('Invalid expected price');
+      if (expectedPrice !== basePrice) throw new Error('The price of this item has changed. Please review the new price and try again.');
+    }
     let itemPrice = basePrice;
     if (offerPrice) {
       const lastPrice = Number(product.last_price || 0);
@@ -166,10 +178,13 @@ Deno.serve(async (req) => {
     if (!customerEmail) throw new Error('Your account has no email address. Add one, then try again.');
 
     // 7. Unique payment reference. Monnify rejects a reference it has seen
-    // before, so this is generated fresh on every attempt. The SDK
-    // initializes the payment with this reference.
+    // before, so this is generated fresh on every attempt with a full UUID
+    // (122 bits of entropy) — never Date-based, so two initializes in the
+    // same millisecond cannot collide. The MON- prefix is kept so existing
+    // prefix lookups still work. The SDK initializes the payment with
+    // this reference.
     const paymentReference =
-      `MON-${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+      `MON-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`;
 
     // 8. Pending checkout row — the reconcile anchor. Status 'pending' is the
     // gate: it moves to 'successful' (escrow created) or 'failed' (refunded /

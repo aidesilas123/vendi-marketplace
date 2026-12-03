@@ -1,26 +1,29 @@
 // supabase/functions/confirm-return/index.ts
 //
-// NEW — the seller confirms the returned item is back in their hands
+// NEW — the buyer confirms the returned item is back with the seller
 // (or an admin forces the release), and the refund finally moves.
 //
 // Flow: the admin decided 'refund' (resolve-dispute marked the dispute
-// 'awaiting_return' and the money stayed held). The seller collects the
-// item and taps "I received the item back" in the app — this function
-// executes the refund: item_price + buyer_fee_paid back to the buyer's
-// wallet IN FULL (Vendi takes nothing on a refund), the listing returns
-// to ACTIVE, the dispute is resolved and the transaction is cancelled.
-// If the seller never shows up, the money stays held and nothing moves
-// automatically — the admin keeps following up, and only the admin can
-// force the release through this same function (with an admin_note, so
-// the reason is on the record).
+// 'awaiting_return' and the money stayed held, and minted a 6-digit
+// return code for the seller). The seller collects the item and reads
+// the code out; the buyer types it in here — the code is the proof the
+// item is back, because only the seller holding it could have given it.
+// On a match this function executes the refund: item_price +
+// buyer_fee_paid back to the buyer's wallet IN FULL (Vendi takes nothing
+// on a refund), the listing returns to ACTIVE, the dispute is resolved
+// and the transaction is cancelled. If the buyer never shows up, the
+// money stays held and nothing moves automatically — the admin keeps
+// following up, and only the admin can force the release through this
+// same function (with an admin_note, so the reason is on the record).
 //
 // This is the SECOND of the two automatic movements: money moves back to
-// the buyer ONLY on the seller's in-app confirmation (or an admin
-// forcing it). No clock ever moves a refund.
+// the buyer ONLY on the buyer's code confirmation (or an admin forcing
+// it). No clock ever moves a refund.
 //
-// POST { transaction_ref, admin_note? } with the seller's JWT (or an
-// admin's JWT). verify_jwt = false — the function does its own getUser
-// + seller-or-admin check, like resolve-dispute.
+// POST { transaction_ref, code?, admin_note? } with the buyer's JWT
+// (confirming with the seller's return code) or an admin's JWT.
+// verify_jwt = false — the function does its own getUser + buyer-or-
+// admin check, like resolve-dispute.
 //
 // Claim-first: the transaction is claimed disputed → processing BEFORE
 // any money moves, and the dispute row is marked resolved
@@ -147,22 +150,67 @@ Deno.serve(async (req) => {
     }
     disputeOriginalStatus = dispute.status;
 
-    // Caller must be the seller of this deal, or an admin (forcing the
-    // release after follow-up). Anyone else — including the buyer — is
-    // refused: only the person holding the item can say it is back.
-    const isSeller = user.id === transaction.seller_id;
+    // Caller must be the buyer of this deal (confirming with the
+    // seller's return code) or an admin (forcing the release after
+    // follow-up). Anyone else — including the seller — is refused: the
+    // code is the proof the item is back, and only the seller holding
+    // it could have given the code to the buyer.
+    const code = String(body?.code ?? '').trim();
+    const isBuyer = user.id === transaction.user_id;
     let isAdmin = false;
-    if (!isSeller) {
+    if (!isBuyer) {
       const { data: caller } = await supabase
         .from('users')
         .select('is_admin')
         .eq('id', user.id)
         .maybeSingle();
       isAdmin = !!caller?.is_admin;
-      if (!isAdmin) throw new Error('Only the seller (or an admin) can confirm the return');
+      if (!isAdmin) throw new Error('Only the buyer (with the seller\'s code) or an admin can confirm the return');
       if (!adminNote) throw new Error('An admin forcing the release must give a reason (admin_note)');
     }
-    const confirmedBy = isSeller ? 'seller' : 'admin';
+    const confirmedBy = isBuyer ? 'buyer_code' : 'admin';
+
+    // Verify the return code BEFORE the claim (buyer path only). The
+    // code row was minted by resolve-dispute when the admin decided the
+    // refund. A wrong code increments attempts and errors; 5 wrong
+    // attempts locks the code — the fallback is an admin forcing the
+    // release, so a lock never bricks the deal. On a match the code is
+    // marked used (conditionally — still unused) before any money moves.
+    if (isBuyer) {
+      if (!code) throw new Error('Return code is required — ask the seller to read it out');
+      const { data: codeRow, error: codeError } = await supabase
+        .from('handover_codes')
+        .select('id, code, attempts, used_at')
+        .eq('transaction_ref', transactionRef)
+        .eq('kind', 'return')
+        .maybeSingle();
+      if (codeError || !codeRow) throw new Error('No return code for this order yet');
+      if (codeRow.used_at) throw new Error('This return was already confirmed');
+      if (Number(codeRow.attempts ?? 0) >= 5) {
+        throw new Error('Too many wrong codes — this return code is locked. Contact the admin');
+      }
+      if (String(codeRow.code) !== code) {
+        const attempts = Number(codeRow.attempts ?? 0) + 1;
+        await supabase
+          .from('handover_codes')
+          .update({ attempts })
+          .eq('id', codeRow.id);
+        const remaining = 5 - attempts;
+        throw new Error(
+          remaining > 0
+            ? `Wrong code — ${remaining} ${remaining === 1 ? 'try' : 'tries'} left`
+            : 'Wrong code — this return code is now locked. Contact the admin',
+        );
+      }
+      const { data: used, error: useError } = await supabase
+        .from('handover_codes')
+        .update({ used_at: new Date().toISOString() })
+        .eq('id', codeRow.id)
+        .is('used_at', null)
+        .select('id');
+      if (useError) throw new Error(`Could not confirm the return: ${useError.message}`);
+      if (!used || used.length === 0) throw new Error('This return was already confirmed');
+    }
 
     const meta = transaction.metadata ?? {};
     refundAmount = Number(meta.item_price ?? 0) + Number(meta.buyer_fee_paid ?? 0);
@@ -288,7 +336,9 @@ Deno.serve(async (req) => {
         userId: transaction.user_id,
         type: 'dispute',
         title: `₦${refundAmount.toLocaleString()} refunded to your wallet`,
-        body: `The seller confirmed "${itemTitle}" is back with them. You have been refunded in full.`,
+        body: confirmedBy === 'buyer_code'
+          ? `You confirmed the return of "${itemTitle}" with the seller's code. You have been refunded in full.`
+          : `The seller confirmed "${itemTitle}" is back with them. You have been refunded in full.`,
         route: `/dispute?ref=${transactionRef}`,
         data: { transaction_ref: transactionRef, reference: transactionRef },
       });
@@ -297,7 +347,9 @@ Deno.serve(async (req) => {
           userId: transaction.seller_id,
           type: 'dispute',
           title: 'Return confirmed — dispute closed',
-          body: `Thanks for confirming "${itemTitle}" is back with you. The buyer has been refunded in full and the case is closed.`,
+          body: confirmedBy === 'buyer_code'
+            ? `The buyer confirmed the return of "${itemTitle}" with your code. The buyer has been refunded in full and the case is closed.`
+            : `Thanks for confirming "${itemTitle}" is back with you. The buyer has been refunded in full and the case is closed.`,
           route: `/dispute?ref=${transactionRef}`,
           data: { transaction_ref: transactionRef, reference: transactionRef },
         });
