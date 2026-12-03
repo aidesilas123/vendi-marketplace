@@ -49,6 +49,26 @@ const json = (body: unknown, status = 200) =>
     status,
   });
 
+// Finds a still-pending fee row for this user + kind (+ product for
+// sponsorship), ANY provider. Used by the resume guard and by the
+// unique-violation race fallback on insert, so both paths see the same row.
+async function findPendingFeeRow(userId: string, kind: string, productId: string | null) {
+  let pendingQuery = supabase
+    .from('transactions')
+    .select('reference, metadata')
+    .eq('user_id', userId)
+    .eq('type', 'debit')
+    .eq('status', 'pending')
+    .eq('metadata->>kind', kind)
+    .order('created_at', { ascending: false })
+    .limit(1);
+  if (kind === 'sponsorship' && productId) {
+    pendingQuery = pendingQuery.eq('metadata->>product_id', productId);
+  }
+  const { data } = await pendingQuery.maybeSingle();
+  return data ?? null;
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
   try {
@@ -77,7 +97,14 @@ Deno.serve(async (req) => {
         .limit(1);
       if (priorError) throw new Error(`Database Error (Verification): ${priorError.message}`);
       if (prior && prior.length > 0) {
-        if (String(prior[0].status ?? '').toLowerCase() === 'rejected') {
+        // The admin writes 'stopped' on rejection, but older code (and
+        // the terms) call it 'rejected' — accept both spellings, so the
+        // free retry can never be unreachable because of vocabulary. The
+        // DB check constraint (supabase_notes/
+        // add-verification-status-constraint.sql) pins the allowed
+        // spellings so they cannot drift again.
+        const isRejected = ['stopped', 'rejected'].includes(String(prior[0].status ?? '').toLowerCase());
+        if (isRejected) {
           return json({ success: true, already_paid: false, free_retry: true });
         }
         return json({ success: true, alreadyPaid: true });
@@ -138,28 +165,33 @@ Deno.serve(async (req) => {
       .maybeSingle();
     if (!wallet) throw new Error('Wallet not found');
 
-    // Idempotency: a still-pending fee row for this user + kind (+ product
-    // for sponsorship) is returned instead of starting a second one. Two
-    // rapid taps (or a double submit) would otherwise create two rows the
-    // buyer could pay twice — for verification the second payment would
-    // have nothing left to file. A pending row is still payable: its
-    // tx_ref is fresh and unused, so the app opens Inline with it.
-    let pendingQuery = supabase
-      .from('transactions')
-      .select('reference, metadata')
-      .eq('user_id', user.id)
-      .eq('type', 'debit')
-      .eq('status', 'pending')
-      .eq('metadata->>provider', 'flutterwave')
-      .eq('metadata->>kind', kind)
-      .order('created_at', { ascending: false })
-      .limit(1);
-    if (kind === 'sponsorship') {
-      pendingQuery = pendingQuery.eq('metadata->>product_id', productId);
-    }
-    const { data: pendingRow } = await pendingQuery.maybeSingle();
+    // Idempotency, cross-provider: a still-pending fee row for this user
+    // + kind (+ product for sponsorship) is returned instead of starting
+    // a second one — whichever provider started it. Two rapid taps (or a
+    // double submit) would otherwise create two rows the buyer could pay
+    // twice, and a Monnify row does not block a Flutterwave row (or vice
+    // versa) without this. A pending row is still payable: its tx_ref is
+    // fresh and unused, so the app opens Inline with it.
+    //
+    // A row started by ANOTHER provider is NOT returned as a Flutterwave
+    // payment: the app opens the checkout for the provider it called, so
+    // handing it a Monnify reference would strand the payment (the
+    // Flutterwave reconcile refuses Monnify rows). Instead the caller
+    // gets a 400 naming the pending provider, so they complete that
+    // payment first instead of paying twice.
+    const pendingRow = await findPendingFeeRow(user.id, kind, productId);
     if (pendingRow) {
       const pm = pendingRow.metadata ?? {};
+      const pendingProvider = String(pm.provider ?? 'flutterwave');
+      if (pendingProvider !== 'flutterwave') {
+        return json({
+          success: false,
+          error: `A ${pendingProvider} payment for this ${kind === 'verification' ? 'verification fee' : 'sponsorship'} is already pending (${pendingRow.reference}). Complete it first — starting a second payment would charge you twice.`,
+          alreadyPending: true,
+          provider: pendingProvider,
+          paymentReference: pendingRow.reference,
+        }, 400);
+      }
       return json({
         success: true,
         resumed: true,
@@ -192,7 +224,39 @@ Deno.serve(async (req) => {
         fee_paid: false,
       },
     });
-    if (insertError) throw new Error('Could not start the fee payment');
+    if (insertError) {
+      // A concurrent initialize created the row first — the partial
+      // unique index on pending fee rows (supabase_notes/
+      // add-pending-fee-unique-index.sql) rejects the second insert.
+      // Return the row that won instead of failing the buyer.
+      if ((insertError as any)?.code === '23505') {
+        const racedRow = await findPendingFeeRow(user.id, kind, productId);
+        if (racedRow) {
+          const rm = racedRow.metadata ?? {};
+          const racedProvider = String(rm.provider ?? 'flutterwave');
+          if (racedProvider === 'flutterwave') {
+            return json({
+              success: true,
+              resumed: true,
+              paymentReference: racedRow.reference,
+              gatewayTotal: Number(rm.gateway_total ?? 0),
+              gatewayFee: Number(rm.gateway_fee ?? 0),
+              gatewayVat: Number(rm.gateway_vat ?? 0),
+              customerName,
+              customerEmail,
+            });
+          }
+          return json({
+            success: false,
+            error: `A ${racedProvider} payment for this ${kind === 'verification' ? 'verification fee' : 'sponsorship'} is already pending (${racedRow.reference}). Complete it first — starting a second payment would charge you twice.`,
+            alreadyPending: true,
+            provider: racedProvider,
+            paymentReference: racedRow.reference,
+          }, 400);
+        }
+      }
+      throw new Error('Could not start the fee payment');
+    }
 
     return json({ success: true, paymentReference, gatewayTotal, gatewayFee, gatewayVat, customerName, customerEmail });
   } catch (e: any) {

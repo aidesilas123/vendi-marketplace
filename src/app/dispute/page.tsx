@@ -63,7 +63,12 @@ async function fetchDisputeDetail(ref: string): Promise<DisputeDetail | null> {
     transaction.product_id
       ? supabase.from('products').select('id,title,images').eq('id', transaction.product_id).maybeSingle()
       : Promise.resolve({ data: null, error: null }),
-    supabase.from('disputes').select('*').eq('transaction_ref', ref).maybeSingle(),
+    // Explicit column list: never select('*') on disputes — the table
+    // carries internal_notes, the admin's private scratchpad, which must
+    // never reach a party's browser (and admin_notes is the decision
+    // reason, also kept out of this fetch). See
+    // supabase_notes/revoke-internal-notes-select.sql.
+    supabase.from('disputes').select('id, transaction_ref, buyer_id, seller_id, product_id, reason, description, images, status, created_at, updated_at').eq('transaction_ref', ref).maybeSingle(),
     transaction.seller_id
       ? supabase.from('users').select('id,full_name').eq('id', transaction.seller_id).maybeSingle()
       : Promise.resolve({ data: null, error: null }),

@@ -126,6 +126,69 @@ async function queryFlutterwaveTransferStatus(secretKey: string, transferId: str
   }
 }
 
+/** Asks Flutterwave for transfers carrying this merchant reference
+ * (GET /v3/transfers?reference=...). Used to independently confirm that
+ * a rejected create-transfer call really created nothing before
+ * refunding: the reference is unique per withdrawal attempt, so an empty
+ * list is a confirmed absence and a match means the transfer exists
+ * (possibly created despite the error response). Returns the first
+ * transfer whose reference matches EXACTLY, or null when Flutterwave has
+ * no record of it. Throws on a lookup failure, so the caller never
+ * refunds on an outcome it could not verify. */
+async function queryFlutterwaveTransferByReference(secretKey: string, reference: string): Promise<any | null> {
+  const res = await fetch(
+    `${FLUTTERWAVE_BASE}/v3/transfers?reference=${encodeURIComponent(reference)}`,
+    { headers: { Authorization: `Bearer ${secretKey}` }, signal: AbortSignal.timeout(15000) },
+  );
+  const data = await res.json().catch(() => null);
+  if (!res.ok || data?.status !== 'success' || !data?.data) {
+    throw new Error('Flutterwave transfer lookup failed');
+  }
+  const list = Array.isArray(data.data?.transfers)
+    ? data.data.transfers
+    : Array.isArray(data.data)
+      ? data.data
+      : [];
+  return list.find((t: any) => String(t?.reference ?? '') === reference) ?? null;
+}
+
+/** Fetches the chosen provider's bank list (the same endpoints list-banks
+ * uses) and checks the bank code is on it. Returns true when the code is
+ * listed, false when the list was fetched and the code is absent, and null
+ * when the list could not be fetched at all. A null does NOT block the
+ * withdrawal: the account-name lookup already verified this exact
+ * (account, bank code) pair with the same provider, so a list outage
+ * falls back to that check. A fetched list that lacks the code DOES block
+ * it: the code came from the other provider's list (or was typed by hand),
+ * and paying it would send money to the wrong bank — bank codes can
+ * collide across providers. */
+async function fetchProviderBankCodes(args: {
+  provider: 'monnify' | 'flutterwave';
+  monnifyToken: string | null;
+  flutterwaveKey: string | null;
+}): Promise<Set<string> | null> {
+  try {
+    if (args.provider === 'flutterwave') {
+      const res = await fetch(`${FLUTTERWAVE_BASE}/v3/banks/NG`, {
+        headers: { Authorization: `Bearer ${args.flutterwaveKey}` },
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.status !== 'success' || !Array.isArray(data?.data)) return null;
+      return new Set((data.data as any[]).map((b) => String(b?.code ?? '')).filter(Boolean));
+    }
+    const res = await fetch(`${MONNIFY_BASE}/api/v1/banks`, {
+      headers: { Authorization: `Bearer ${args.monnifyToken}` },
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || data?.requestSuccessful !== true || !Array.isArray(data?.responseBody)) return null;
+    return new Set((data.responseBody as any[]).map((b) => String(b?.code ?? '')).filter(Boolean));
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Verifies the beneficiary name against Monnify's live account lookup.
  * Returns the real account name, or null when Monnify cannot be reached.
@@ -300,11 +363,12 @@ Deno.serve(async (req) => {
     const accountName = String(body.accountName ?? '').trim();
     const pin = String(body.pin ?? '');
     const idempotencyKey = String(body.idempotencyKey ?? '').trim();
-    // Payout provider: 'monnify' (default — every existing caller sends no
-    // provider, so behaviour is unchanged) or 'flutterwave'. Anything else
-    // is rejected: an unknown provider must never fall through to a
-    // default transfer path.
-    const provider = String(body.provider ?? 'monnify').trim().toLowerCase();
+    // Payout provider: 'flutterwave' (default — the app always sends
+    // 'flutterwave'; Monnify is no longer offered). 'monnify' is still
+    // accepted so an older pending row or direct call keeps working.
+    // Anything else is rejected: an unknown provider must never fall
+    // through to a default transfer path.
+    const provider = String(body.provider ?? 'flutterwave').trim().toLowerCase();
     if (provider !== 'monnify' && provider !== 'flutterwave') {
       throw new Error('Unknown payout provider');
     }
@@ -365,6 +429,26 @@ Deno.serve(async (req) => {
     }
     const beneficiaryName = resolvedName;
     const beneficiaryNameVerified = true;
+
+    // 6b. The bank code must come from the SAME provider's bank list. The
+    // account lookup above verified the (account, bank code) pair, but
+    // bank codes can collide across providers — a Monnify code sent to
+    // Flutterwave (or vice versa) would resolve against the wrong bank.
+    // The list check closes that: the code must be on the chosen
+    // provider's list. A list outage does not block the withdrawal (the
+    // lookup already verified the pair); a fetched list that lacks the
+    // code does.
+    const listedCodes = await fetchProviderBankCodes({
+      provider,
+      monnifyToken,
+      flutterwaveKey,
+    });
+    if (listedCodes && !listedCodes.has(bankCode)) {
+      throw new Error('Select a bank from the list and try again.');
+    }
+    if (!listedCodes) {
+      console.warn('Bank list unavailable, relying on account verification for bank code check');
+    }
 
     // 7. Lock funds + create the pending ledger record, atomically.
     //    The idempotency key is REQUIRED: without it, a retried submit would
@@ -464,6 +548,10 @@ Deno.serve(async (req) => {
     //    the operation), and providerFee (the fee the provider charged).
     let transferData: any = null;
     let transferOk = false;
+    // The HTTP status of the transfer create call. The immediate-refund
+    // exception below requires a 4xx: a 5xx error envelope looks identical
+    // but the transfer may have been created, so it must stay pending.
+    let transferHttpStatus = 0;
     let providerStatus = '';
     let requestSuccessful = false;
     let providerFee = 0;
@@ -495,6 +583,7 @@ Deno.serve(async (req) => {
           }),
           signal: AbortSignal.timeout(30000),
         });
+        transferHttpStatus = transferRes.status;
         transferOk = transferRes.ok;
         transferData = await transferRes.json().catch(() => null);
         requestSuccessful = transferData?.status === 'success';
@@ -524,6 +613,7 @@ Deno.serve(async (req) => {
           }),
           signal: AbortSignal.timeout(30000),
         });
+        transferHttpStatus = transferRes.status;
         transferOk = transferRes.ok;
         transferData = await transferRes.json().catch(() => null);
         requestSuccessful = transferData?.requestSuccessful === true;
@@ -568,37 +658,68 @@ Deno.serve(async (req) => {
     // Flutterwave exception: a create call that returns status 'error' with
     // a 4xx is a DEFINITIVE rejection — the transfer was never created
     // (bad account, insufficient balance). Refund immediately so the money
-    // is not locked with no transfer to reconcile against. The one
-    // exception is a duplicate-reference error: the transfer MAY already
-    // exist under this reference, so refunding could double-pay — that
-    // stays pending. A 5xx or a missing error body is ambiguous and also
-    // stays pending.
+    // is not locked with no transfer to reconcile against. A 5xx is NOT
+    // definitive: the error envelope looks the same, but the transfer may
+    // have been created — that stays pending. The one exception is a
+    // duplicate-reference error: the transfer MAY already exist under this
+    // reference, so refunding could double-pay — that stays pending too.
+    // Before refunding, the absence is confirmed with an independent
+    // by-reference lookup: refund only when Flutterwave has no record of
+    // the reference. A lookup failure is ambiguous and also stays pending.
     if (!requestSuccessful || (!transferOk && !terminalFailureStatuses.has(providerStatus))) {
       if (isFlutterwave && !transferOk && transferData?.status === 'error') {
         const errMsg = String(transferData?.message ?? '').toLowerCase();
-        if (!/duplicate|already exists/i.test(errMsg)) {
-          let refundedTx = null;
+        // Duplicate phrasings vary ("Reference already used" does not
+        // contain "duplicate" or "already exists") — match all of them.
+        // A duplicate-reference error means the transfer may already
+        // exist, so it is never refunded here.
+        const isDuplicate = /duplicate|already exists|already used/i.test(errMsg);
+        // The HTTP status is the definitive-rejection test: only a 4xx
+        // proves the provider rejected the call. A 5xx (or a missing
+        // status) is ambiguous — the transfer may have been created.
+        const isDefinitive4xx = transferHttpStatus >= 400 && transferHttpStatus < 500;
+        if (!isDuplicate && isDefinitive4xx) {
+          // Confirm the transfer really does not exist before refunding:
+          // the create call may have failed after the transfer was made.
+          let existingTransfer: any = null;
+          let lookupFailed = false;
           try {
-            refundedTx = await refundWithdrawal(reference);
-          } catch (refundError) {
-            console.error('REFUND FAILED – reconcile manually:', reference, refundError);
-            return json({
-              success: false,
-              status: 'pending',
-              reference,
-              message: 'The transfer was rejected, but your refund is being reviewed. Please check its status.',
-            }, 503);
+            existingTransfer = await queryFlutterwaveTransferByReference(flutterwaveKey!, reference);
+          } catch (lookupError) {
+            lookupFailed = true;
+            console.error('Flutterwave transfer lookup by reference failed:', reference, lookupError);
           }
-          if (refundedTx) {
-            debited = false;
-            return json({
-              success: false,
-              status: 'failed',
-              refunded: true,
-              reference,
-              transaction: refundedTx,
-              message: 'The transfer was rejected. Your money has been returned to your wallet.',
-            });
+          if (!lookupFailed && !existingTransfer) {
+            let refundedTx = null;
+            try {
+              refundedTx = await refundWithdrawal(reference);
+            } catch (refundError) {
+              console.error('REFUND FAILED – reconcile manually:', reference, refundError);
+              return json({
+                success: false,
+                status: 'pending',
+                reference,
+                message: 'The transfer was rejected, but your refund is being reviewed. Please check its status.',
+              }, 503);
+            }
+            if (refundedTx) {
+              debited = false;
+              return json({
+                success: false,
+                status: 'failed',
+                refunded: true,
+                reference,
+                transaction: refundedTx,
+                message: 'The transfer was rejected. Your money has been returned to your wallet.',
+              });
+            }
+          }
+          // A transfer exists under this reference, or the lookup failed:
+          // leave it pending for reconciliation — never refund on a
+          // transfer that may exist or an outcome that could not be
+          // verified.
+          if (existingTransfer) {
+            console.error('Disbursement rejected but transfer exists under reference:', reference);
           }
         }
       }

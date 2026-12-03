@@ -19,10 +19,10 @@
 //     be overwritten or re-queued through this endpoint.
 //   - Row status 'approved' → error. An approved user must never be
 //     un-verified by a re-submit.
-//   - Row status 'rejected' → re-file: new documents, status back to
-//     'pending', updated_at stamped now. The update is conditional on the
-//     row still being 'rejected', so an approval landing between the read
-//     and the write cannot be overwritten.
+//   - Row status 'stopped' (admin rejection) or 'rejected' → re-file: new
+//     documents, status back to 'pending', updated_at stamped now. The
+//     update is conditional on the row still being rejected, so an approval
+//     landing between the read and the write cannot be overwritten.
 //   - Any other status → error (unknown state; fail closed).
 //
 // No wallet touch, no fee, no PIN. Auth is the user's JWT only
@@ -89,13 +89,16 @@ Deno.serve(async (req) => {
     }
 
     const status = String(row.status ?? '').toLowerCase();
+    // The admin writes 'stopped' on rejection (admin-review-verification);
+    // the fee flows historically checked 'rejected'. Accept both spellings.
+    const isRejected = ['stopped', 'rejected'].includes(status);
     if (status === 'pending') {
       throw new UserError('Your application is still under review.');
     }
     if (status === 'approved') {
       throw new UserError('You are already verified.');
     }
-    if (status !== 'rejected') {
+    if (!isRejected) {
       throw new UserError('Your application cannot be re-submitted right now.');
     }
 
@@ -112,7 +115,7 @@ Deno.serve(async (req) => {
         updated_at: new Date().toISOString(),
       })
       .eq('id', row.id)
-      .eq('status', 'rejected')
+      .in('status', ['stopped', 'rejected'])
       .select('id');
     if (updateError) throw new Error('Could not re-file the verification');
     if (!updated || updated.length === 0) {

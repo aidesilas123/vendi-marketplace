@@ -19,11 +19,12 @@
 // exception: Flutterwave sends verif-hash in test mode too.
 //
 // Flow: verify verif-hash → parse the event → only 'charge.completed' is
-// handled → look the checkout row up by data.tx_ref (type 'debit') → if
-// there is no row, or the row is already successful/failed, answer 200
-// (nothing to do, and Flutterwave must not retry) → otherwise call the
-// reconcile for the row's kind (fee rows go to
-// flutterwave-fee-reconcile, checkout rows to
+// handled → look the checkout row up by data.tx_ref (type 'debit',
+// provider 'flutterwave') → if there is no row, or the row is already
+// successful, answer 200 (nothing to do, and Flutterwave must not retry)
+// → a failed row is routed to the reconcile (the buyer may have paid
+// after closing the checkout) → otherwise call the reconcile for the
+// row's kind (fee rows go to flutterwave-fee-reconcile, checkout rows to
 // flutterwave-checkout-reconcile) with the service role key.
 //
 // Response codes: 200 once the event has been handled (or ignored), so
@@ -144,11 +145,17 @@ Deno.serve(async (req) => {
     // checked: if it fails, the row is unknown — not absent. Falling
     // through on a lookup error would silently drop a payment. A failed
     // lookup throws so Flutterwave retries; only a successful lookup with
-    // no matching row returns 200.
+    // no matching row returns 200. The provider filter matters: a Monnify
+    // row with the same reference must never be settled through
+    // Flutterwave (a buyer could otherwise pay Flutterwave with a Monnify
+    // tx_ref and underpay the fee). A filtered-out row is simply not
+    // found and answered 200 below — a 404 would make Flutterwave retry
+    // a permanent mismatch forever.
     const { data: row, error: lookupError } = await supabase.from('transactions')
       .select('id, reference, status, metadata')
       .eq('reference', txRef)
       .eq('type', 'debit')
+      .eq('metadata->>provider', 'flutterwave')
       .maybeSingle();
     if (lookupError) {
       console.error('Checkout lookup failed:', lookupError);
@@ -162,11 +169,16 @@ Deno.serve(async (req) => {
     }
 
     // Already decided — the webhook is a duplicate. Acknowledge it; the
-    // reconcile already ran (or the row was closed), so there is nothing
-    // left to do.
-    if (row.status === 'successful' || row.status === 'failed') {
+    // reconcile already ran, so there is nothing left to do.
+    if (row.status === 'successful') {
       return ok(`Payment already ${row.status}`);
     }
+    // A 'failed' row is NOT terminal for a late payment: the buyer may
+    // have closed the checkout (user_cancelled) and then paid. Do NOT
+    // answer 200 here — route the row to the reconcile with the event's
+    // transaction id, and let it verify the payment and refund it (or
+    // create the escrow). Acknowledging a failed row would strand the
+    // money with Flutterwave: no escrow, no refund, no retry.
 
     // 3. Hand the payment to the reconcile. The reconcile verifies the
     // payment directly with Flutterwave (by transaction id) and creates

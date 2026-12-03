@@ -15,7 +15,6 @@ import { GalleryPicker } from '@/app/chats/components/GalleryPicker';
 import { Skeleton } from '@/shared/Skeleton/Skeleton';
 import { registerBackHandler } from '@/shared/HardwareBackButton';
 import { showGlobalToast } from '@/shared/Toast/Toast';
-import { payWithMonnify } from '@/lib/monnify';
 import { payWithFlutterwave } from '@/lib/flutterwave';
 import { PinPadModal } from '@/shared/Checkout/PinPadModal';
 import {
@@ -335,8 +334,6 @@ export default function VerificationPage() {
   const [reviewLoaded, setReviewLoaded] = useState<{ doc: boolean; selfie: boolean }>({ doc: false, selfie: false });
 
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [monnifyProcessing, setMonnifyProcessing] = useState(false);
-  const [monnifyPending, setMonnifyPending] = useState(false);
   const [flutterwaveProcessing, setFlutterwaveProcessing] = useState(false);
   const [flutterwavePending, setFlutterwavePending] = useState(false);
   // Wallet PIN (same PinPadModal pattern as the /buy checkout sheet): the
@@ -346,12 +343,10 @@ export default function VerificationPage() {
   const [pinMode, setPinMode] = useState<'create' | 'confirm' | 'verify'>('verify');
   const [pin, setPin] = useState('');
   const [tempPin, setTempPin] = useState('');
-  // Monnify fee + total for display (fee + 1.5% gateway fee). Flutterwave
+  // Flutterwave
   // fee + total for display (fee + 2% gateway fee + 7.5% VAT on the fee).
   // The server is authoritative; these are only the numbers shown before
   // the modal opens.
-  const monnifyFee = Math.ceil(VERIFICATION_FEE * 0.015);
-  const monnifyTotal = VERIFICATION_FEE + monnifyFee;
   const flutterwaveFee = Math.ceil(VERIFICATION_FEE * 0.02);
   const flutterwaveVat = Math.ceil(flutterwaveFee * 0.075);
   const flutterwaveTotal = VERIFICATION_FEE + flutterwaveFee + flutterwaveVat;
@@ -471,28 +466,9 @@ export default function VerificationPage() {
     else setSelfieUrl('');
   };
 
-  // Reconciles a Monnify fee payment (up to 3 attempts). The webhook usually
-  // settles it first; this is the safety net that also covers a missed webhook.
-  const reconcileFee = async (paymentReference: string, transactionReference: string | null, cancelled: boolean) => {
-    const { data: { session } } = await supabase.auth.getSession();
-    const token = session?.access_token;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/monnify-fee-reconcile`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paymentReference, transactionReference, cancelled }),
-      });
-      const body = await res.json().catch(() => null);
-      if (body?.paid) return body;
-      if (body?.cancelled || body?.dead || body?.not_started) return body;
-      await new Promise((r) => setTimeout(r, 3000));
-    }
-    return null;
-  };
-
-  // Reconciles a Flutterwave fee payment (up to 3 attempts). Same shape as
-  // the Monnify one: the webhook usually settles it first; this is the
-  // safety net that also covers a missed webhook.
+  // Reconciles a Flutterwave fee payment (up to 3 attempts). The webhook
+  // usually settles it first; this is the safety net that also covers a
+  // missed webhook.
   const reconcileFlutterwaveFee = async (paymentReference: string, transactionId: string | null, cancelled: boolean) => {
     const { data: { session } } = await supabase.auth.getSession();
     const token = session?.access_token;
@@ -508,78 +484,6 @@ export default function VerificationPage() {
       await new Promise((r) => setTimeout(r, 3000));
     }
     return null;
-  };
-
-  const submitWithMonnify = async () => {
-    if (!profile || !docUrl || !selfieUrl) return;
-    setMonnifyProcessing(true);
-    try {
-      const apiKey = process.env.NEXT_PUBLIC_MONNIFY_API_KEY;
-      const contractCode = process.env.NEXT_PUBLIC_MONNIFY_CONTRACT_CODE;
-      if (!apiKey || !contractCode) {
-        showError('Online payment is not set up yet', 'Please pay from your wallet instead.');
-        return;
-      }
-      const { data: { session } } = await supabase.auth.getSession();
-      const token = session?.access_token;
-      if (!token) throw new Error('Please sign in again to submit.');
-      const initRes = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/monnify-fee-initialize`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          kind: 'verification',
-          document_url: docUrl,
-          selfie_url: selfieUrl,
-          document_type: docType,
-        }),
-      });
-      const init = await initRes.json().catch(() => null);
-      if (!initRes.ok || !init?.success) throw new Error(init?.error || 'Could not start the online payment.');
-      if (init.alreadyPaid) {
-        // Fee was already paid (a previous attempt) — the application was
-        // filed server-side when it was paid. Fetch the existing row and
-        // show the pending screen; never insert a verifications row here.
-        await refetchVerification();
-        setRetrying(false);
-        setStep(1);
-        return;
-      }
-      const result = await payWithMonnify({
-        apiKey,
-        contractCode,
-        amount: init.gatewayTotal,
-        reference: init.paymentReference,
-        customerName: init.customerName,
-        customerEmail: init.customerEmail,
-        paymentDescription: 'Vendi verification fee',
-        metadata: { kind: 'verification' },
-      });
-      // Modal closed — a payment may have started, now check it.
-      setMonnifyPending(true);
-      const outcome = await reconcileFee(init.paymentReference, result.transactionReference ?? null, !result.completed);
-      if (outcome?.paid) {
-        // The reconcile filed the verification row. Refresh and show it.
-        await refetchVerification();
-        setRetrying(false);
-        setStep(1);
-        showGlobalToast('Verification submitted. We will review it shortly.');
-        return;
-      }
-      if (outcome?.cancelled) {
-        showError('Payment cancelled', 'No charge was made. You can try again when ready.');
-        return;
-      }
-      if (outcome?.not_started) {
-        showError('Payment never started', 'This payment never started. You can start a new one.');
-        return;
-      }
-      showError('Payment not confirmed yet', 'Your application will appear once Monnify confirms the payment.');
-    } catch (err: any) {
-      showError('Submission Error', err.message || 'Could not submit your verification. Please try again.');
-    } finally {
-      setMonnifyProcessing(false);
-      setMonnifyPending(false);
-    }
   };
 
   // Re-files a rejected application for free: no PIN, no wallet charge.
@@ -1275,18 +1179,14 @@ export default function VerificationPage() {
                     <span className="text-gray-500 font-bold">Verification fee</span>
                     <span className="font-black text-gray-900 dark:text-white">₦{VERIFICATION_FEE.toLocaleString()}</span>
                   </div>
-                  <div className="flex justify-between items-center text-sm mb-4">
+                  <div className="flex justify-between items-center text-sm mb-6">
                     <span className="text-gray-500 font-bold">Flutterwave fee + VAT (online only)</span>
                     <span className="font-black text-gray-900 dark:text-white">₦{(flutterwaveFee + flutterwaveVat).toLocaleString()}</span>
-                  </div>
-                  <div className="flex justify-between items-center text-sm mb-6">
-                    <span className="text-gray-500 font-bold">Monnify fee (online only)</span>
-                    <span className="font-black text-gray-900 dark:text-white">₦{monnifyFee.toLocaleString()}</span>
                   </div>
                   <button
                     type="button"
                     onClick={() => void handleWalletPayClick()}
-                    disabled={isSubmitting || monnifyProcessing || flutterwaveProcessing}
+                    disabled={isSubmitting || flutterwaveProcessing}
                     style={{ minHeight: '60px', height: '60px', borderRadius: '9999px' }}
                     className="w-full border-none outline-none flex items-center justify-center gap-2 bg-orange-500 hover:bg-orange-600 text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98] disabled:opacity-60 disabled:cursor-wait"
                   >
@@ -1303,7 +1203,7 @@ export default function VerificationPage() {
                   <button
                     type="button"
                     onClick={() => void submitWithFlutterwave()}
-                    disabled={isSubmitting || monnifyProcessing || flutterwaveProcessing}
+                    disabled={isSubmitting || flutterwaveProcessing}
                     style={{ minHeight: '60px', height: '60px', borderRadius: '9999px' }}
                     className="w-full outline-none flex items-center justify-center gap-2 border-2 border-gray-900 dark:border-white bg-transparent text-gray-900 dark:text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98] disabled:opacity-60 disabled:cursor-wait"
                   >
@@ -1314,27 +1214,13 @@ export default function VerificationPage() {
                       ? (flutterwavePending ? 'Checking payment...' : 'Opening Flutterwave...')
                       : `Pay ₦${flutterwaveTotal.toLocaleString()} with Flutterwave`}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => void submitWithMonnify()}
-                    disabled={isSubmitting || monnifyProcessing || flutterwaveProcessing}
-                    style={{ minHeight: '60px', height: '60px', borderRadius: '9999px' }}
-                    className="mt-3 w-full outline-none flex items-center justify-center gap-2 border-2 border-gray-900 dark:border-white bg-transparent text-gray-900 dark:text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98] disabled:opacity-60 disabled:cursor-wait"
-                  >
-                    {monnifyProcessing && (
-                      <span className="w-5 h-5 shrink-0 rounded-full border-2 border-current border-t-transparent animate-spin" aria-hidden="true" />
-                    )}
-                    {monnifyProcessing
-                      ? (monnifyPending ? 'Checking payment...' : 'Opening Monnify...')
-                      : `Pay ₦${monnifyTotal.toLocaleString()} with Monnify`}
-                  </button>
                   <p className="text-center text-[11px] text-gray-400 font-bold mt-3">
                     The gateway fee is charged on top — paying from your wallet has no gateway fee.
                   </p>
                   <button
                     type="button"
                     onClick={() => goToStep(3)}
-                    disabled={isSubmitting || monnifyProcessing}
+                    disabled={isSubmitting}
                     className="mt-6 text-sm font-bold text-muted-foreground hover:text-foreground active:scale-[0.98] disabled:opacity-50"
                   >
                     ← Back

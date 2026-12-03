@@ -41,12 +41,12 @@ Deno.serve(async (req) => {
     } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
     if (authError || !user) throw new Error('Unauthorized access');
 
-    // Payout provider: 'monnify' (default — every existing caller sends no
-    // provider, so behaviour is unchanged) or 'flutterwave'. Anything else
-    // is rejected: an unknown provider must never fall through to a
-    // default bank list.
+    // Payout provider: 'flutterwave' (default — the app only uses Flutterwave
+    // now; Monnify code stays in the repo but is not called) or 'monnify'.
+    // Anything else is rejected: an unknown provider must never fall through
+    // to a default bank list.
     const body = await req.json().catch(() => ({}));
-    const provider = String(body?.provider ?? 'monnify').trim().toLowerCase();
+    const provider = String(body?.provider ?? 'flutterwave').trim().toLowerCase();
     if (provider !== 'monnify' && provider !== 'flutterwave') {
       throw new Error('Unknown bank provider');
     }

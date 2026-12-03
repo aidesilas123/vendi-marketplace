@@ -384,10 +384,10 @@ export const AppShell = ({ children }: AppShellProps) => {
     setIsSidebarOpen(false);
   }, [pathname]);
 
-  // Native deep-link return (Google sign-in, Monnify payment): the OS
+  // Native deep-link return (Google sign-in, Flutterwave payment): the OS
   // reopens the app with com.vendi.app://... — forward it to the right page.
   // Auth returns go to /auth/callback (code → session); a payment return
-  // goes to /buy, which reconciles the Monnify payment. Skipped on web.
+  // goes to /buy, which reconciles the Flutterwave payment. Skipped on web.
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
     let removed = false;
@@ -426,7 +426,7 @@ export const AppShell = ({ children }: AppShellProps) => {
         const code = params.get('code');
         router.push(code ? `/reset-password?code=${encodeURIComponent(code)}` : '/reset-password');
       } else if (path === 'payment-return') {
-        // Monnify checkout return: the OS reopened the app after payment.
+        // Flutterwave checkout return: the OS reopened the app after payment.
         // Forward to the buy page, which reconciles the payment (idempotent)
         // once the product has loaded. The modal's onClose reconcile is the
         // fallback if this event is missed.

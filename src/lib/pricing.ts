@@ -12,7 +12,7 @@ export type PlatformSettings =
   | undefined;
 
 // Fees are whole naira, floored — the server (process-escrow /
-// monnify-checkout-initialize) floors too, so the display must match
+// flutterwave-checkout-initialize) floors too, so the display must match
 // the charge exactly. Never show fractional-naira fees.
 const floorNaira = (n: number) => Math.floor(n);
 

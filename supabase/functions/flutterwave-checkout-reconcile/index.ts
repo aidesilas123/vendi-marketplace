@@ -189,12 +189,16 @@ Deno.serve(async (req) => {
     if (!paymentReference) throw new Error('paymentReference is missing');
 
     // 1. The checkout row is the gate. Only the buyer who started it (or
-    // the webhook, internally) may reconcile it.
+    // the webhook, internally) may reconcile it. The provider filter
+    // matters: a Monnify row with the same reference must never be
+    // settled through Flutterwave (a buyer could otherwise pay
+    // Flutterwave with a Monnify tx_ref and underpay the fee).
     const { data: row, error: rowError } = await supabase
       .from('transactions')
       .select('*')
       .eq('reference', paymentReference)
       .eq('type', 'debit')
+      .eq('metadata->>provider', 'flutterwave')
       .maybeSingle();
     if (rowError) throw new Error(`Database Error: ${rowError.message}`);
     if (!row) return ok({ error: 'Payment not found' }, 404);
@@ -226,34 +230,83 @@ Deno.serve(async (req) => {
       // being silently dropped.
       const lateTxId = body.flutterwaveTransactionId ?? body.transactionId ?? null;
       if (meta.failure_reason === 'user_cancelled' && lateTxId) {
+        // Verification failures are NOT swallowed: a failed verify means
+        // the payment state is unknown, so 500 (the caller retries)
+        // instead of silently reporting the stored outcome while a real
+        // payment may exist.
+        let late: any;
         try {
-          const late = await verifyByTransactionId(lateTxId);
-          const lateStatus = String(late?.status ?? '').toLowerCase();
-          const lateAmount = Number(late?.amount ?? 0);
-          if (lateStatus === 'successful' && String(late?.tx_ref ?? '') === paymentReference && lateAmount >= gatewayTotal) {
-            await adjustBalance(supabase, row.wallet_id, gatewayTotal);
-            await supabase.from('transactions').insert({
-              wallet_id: row.wallet_id,
-              user_id: row.user_id,
-              product_id: row.product_id,
-              seller_id: row.seller_id,
-              amount: gatewayTotal,
-              type: 'refund',
-              status: 'successful',
-              title: `Refund: Flutterwave payment ${row.reference}`,
-              reference: `RFND-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`,
-              metadata: {
-                provider: 'flutterwave',
-                payment_reference: row.reference,
-                gateway_total: gatewayTotal,
-                reason: 'late_payment_after_cancel',
-                flutterwave_transaction_id: lateTxId,
-              },
-            });
-            return ok({ refunded: true, late_payment: true });
+          late = await verifyByTransactionId(lateTxId);
+        } catch (e: any) {
+          console.error('Late-payment verify failed for', paymentReference, e);
+          throw new Error(`Flutterwave verify failed: ${e?.message ?? 'unknown error'}`);
+        }
+        const lateStatus = String(late?.status ?? '').toLowerCase();
+        const lateAmount = Number(late?.amount ?? 0);
+        const lateCurrency = String(late?.currency ?? 'NGN').toUpperCase();
+        if (
+          lateStatus === 'successful' &&
+          String(late?.tx_ref ?? '') === paymentReference &&
+          lateAmount >= gatewayTotal &&
+          lateCurrency === 'NGN'
+        ) {
+          // Claim the refund FIRST, exactly once: a conditional update
+          // that only touches the row while late_refund_paid is unset.
+          // A repeat call (or a concurrent one) touches 0 rows and
+          // returns the stored outcome instead of crediting again — one
+          // real payment can never mint two refunds.
+          const { data: claimedRefund } = await supabase
+            .from('transactions')
+            .update({ metadata: { ...meta, late_refund_paid: true } })
+            .eq('id', row.id)
+            .eq('status', 'failed')
+            .is('metadata->>late_refund_paid', null)
+            .select('id');
+          if (!claimedRefund || claimedRefund.length === 0) {
+            return ok({ refunded: true, late_payment: true, already: true });
           }
-        } catch {
-          // Verification failed — fall through to the stored outcome.
+          // We own the refund. Credit, then record the ledger row. If
+          // either step fails, reverse what was done and release the
+          // claim, so a retry can still pay the buyer — never report
+          // refunded:true for money with no ledger row.
+          const releaseLateRefundClaim = async () => {
+            const { late_refund_paid: _claimed, ...metaWithoutClaim } = meta;
+            await supabase.from('transactions')
+              .update({ metadata: metaWithoutClaim })
+              .eq('id', row.id)
+              .eq('status', 'failed');
+          };
+          try {
+            await adjustBalance(supabase, row.wallet_id, gatewayTotal);
+          } catch (e: any) {
+            await releaseLateRefundClaim();
+            throw new Error(`Late-payment refund credit failed: ${e?.message ?? 'unknown error'}`);
+          }
+          const { error: lateRefundInsertError } = await supabase.from('transactions').insert({
+            wallet_id: row.wallet_id,
+            user_id: row.user_id,
+            product_id: row.product_id,
+            seller_id: row.seller_id,
+            amount: gatewayTotal,
+            type: 'refund',
+            status: 'successful',
+            title: `Refund: Flutterwave payment ${row.reference}`,
+            reference: `RFND-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`,
+            metadata: {
+              provider: 'flutterwave',
+              payment_reference: row.reference,
+              gateway_total: gatewayTotal,
+              reason: 'late_payment_after_cancel',
+              flutterwave_transaction_id: lateTxId,
+            },
+          });
+          if (lateRefundInsertError) {
+            console.error('Late-payment refund ledger insert failed after wallet credit:', lateRefundInsertError, 'for', row.reference);
+            try { await adjustBalance(supabase, row.wallet_id, -gatewayTotal); } catch { /* best-effort reversal; the 500 below sends it to manual review */ }
+            await releaseLateRefundClaim();
+            throw new Error(`Late-payment refund ledger failed: ${lateRefundInsertError.message}`);
+          }
+          return ok({ refunded: true, late_payment: true });
         }
       }
       if (meta.failure_reason === 'user_cancelled') {
@@ -261,7 +314,48 @@ Deno.serve(async (req) => {
       }
       return ok({ refunded: true, already: true });
     }
-    if (row.status !== 'pending') {
+    // A row stuck in 'processing' is a terminal trap: a crash between the
+    // pending → processing claim and the final mark strands a paid row
+    // forever, because this gate rejects it and no sweep reaps it. Allow
+    // re-entry for a STALE processing row (not updated in 10 minutes):
+    // the reaper below moves it back to 'pending' (only if it is still
+    // 'processing' and still stale in the database), and this run then
+    // claims it through the normal path, reusing the existingEscrow
+    // recovery. A fresh processing row is still being worked by another
+    // run, so it keeps the 400.
+    const STALE_PROCESSING_MS = 10 * 60 * 1000;
+    if (row.status === 'processing') {
+      const updatedAt = row.updated_at ? new Date(row.updated_at).getTime() : 0;
+      if (Date.now() - updatedAt > STALE_PROCESSING_MS) {
+        const staleBefore = new Date(Date.now() - STALE_PROCESSING_MS).toISOString();
+        const { data: reaped } = await supabase
+          .from('transactions')
+          .update({ status: 'pending', updated_at: new Date().toISOString() })
+          .eq('id', row.id)
+          .eq('status', 'processing')
+          .lt('updated_at', staleBefore)
+          .select('id');
+        if (!reaped || reaped.length === 0) {
+          // Another run reaped it first (or it finished) — report its
+          // current outcome instead of acting.
+          const { data: fresh } = await supabase.from('transactions').select('status, metadata').eq('id', row.id).single();
+          if (fresh?.status === 'successful') {
+            return ok({
+              success: true,
+              already: true,
+              reference: fresh.metadata?.escrow_reference ?? paymentReference,
+              total_charge: totalCharge,
+              seller_net: sellerNet,
+            });
+          }
+          if (fresh?.status === 'failed') return ok({ refunded: true, already: true });
+          return ok({ error: 'Payment is being processed by another run' }, 409);
+        }
+        // Reaped — fall through as a pending row; the claim below takes it.
+      } else {
+        return ok({ error: `Payment is ${row.status}` }, 400);
+      }
+    } else if (row.status !== 'pending') {
       return ok({ error: `Payment is ${row.status}` }, 400);
     }
 
@@ -336,12 +430,14 @@ Deno.serve(async (req) => {
     // touching the product or the escrow. If another run already claimed
     // it, this touches 0 rows and we return that run's outcome instead of
     // acting twice — so a concurrent run can never leave an orphan escrow
-    // behind a refund.
+    // behind a refund. updated_at is stamped here so the stale-processing
+    // re-entry above measures from the claim, not from row creation.
     const { data: claimedRow } = await supabase
       .from('transactions')
       .update({
         status: 'processing',
         metadata: { ...meta, flutterwave_transaction_id: flutterwaveTxId },
+        updated_at: new Date().toISOString(),
       })
       .eq('id', row.id)
       .eq('status', 'pending')

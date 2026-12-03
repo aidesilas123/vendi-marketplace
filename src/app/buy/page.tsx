@@ -25,17 +25,6 @@ import {
   bookmarkOutline, warningOutline
 } from 'ionicons/icons';
 
-// Monnify Web Checkout SDK (loaded on demand from Monnify's CDN — see
-// loadMonnifySDK). It opens Monnify's own modal over the app, the way
-// Paystack's inline checkout does: the buyer never leaves Vendi.
-declare global {
-  interface Window {
-    MonnifySDK?: {
-      initialize: (config: Record<string, unknown>) => void;
-    };
-  }
-}
-
 /* ------------------------------------------------------------------ */
 /*  SWR keys                                                          */
 /*  'current-user-id', ['product', id] and ['product-seller', id]     */
@@ -48,8 +37,8 @@ declare global {
 const USER_KEY = 'current-user-id';
 
 // Online payment provider for the checkout sheet: Flutterwave is the
-// default (the new primary), Monnify is the fallback.
-type OnlineProvider = 'flutterwave' | 'monnify';
+// only online provider.
+type OnlineProvider = 'flutterwave';
 
 /* ------------------------------------------------------------------ */
 /*  SWR fetchers. All of them THROW on failure so SWR keeps showing    */
@@ -114,8 +103,8 @@ export default function BuyPage() {
   const productId = searchParams.get('id');
   const offerQuery = searchParams.get('offer');
   // Deep-link return (com.vendi.app://payment-return): AppShell routes here
-  // with ?paymentReference= after the provider sends the buyer back into the
-  // app. The reconcile reads the provider from the reference prefix.
+  // with ?paymentReference= after Flutterwave sends the buyer back into the
+  // app. The reference always carries the FLW- prefix.
   const paymentRefParam = searchParams.get('paymentReference');
   const router = useRouter();
   const { toast, showToast, hideToast } = useToast();
@@ -140,15 +129,8 @@ export default function BuyPage() {
   // in the browser, or came back before it finished). Tapping the online
   // button again checks THIS payment instead of starting a new one, so the
   // buyer can never be charged twice for the same order. The reference
-  // carries the provider in its prefix (FLW- = Flutterwave, MON- = Monnify),
-  // so the reconcile can tell them apart without extra state.
+  // always carries the FLW- prefix (Flutterwave is the only online provider).
   const [onlinePendingRef, setOnlinePendingRef] = useState<string | null>(null);
-  // Online provider for the checkout sheet: Flutterwave is the default
-  // (the new primary), Monnify is the fallback.
-  const [onlineProvider, setOnlineProvider] = useState<OnlineProvider>('flutterwave');
-  // The Monnify SDK script, loaded once and cached (a failed load clears so
-  // a retry loads it again).
-  const monnifySdkPromiseRef = useRef<Promise<void> | null>(null);
 
   /* ------------------------------ SWR data layer ------------------------------ */
 
@@ -229,34 +211,22 @@ export default function BuyPage() {
   const totalCharge = fees.total;
   const hasEnoughFunds = wallet ? Number(wallet.balance) >= totalCharge : false;
 
-  // Gateway fee for the online path, by provider — the buyer pays it on
+  // Gateway fee for the online path — the buyer pays it on
   // top of the total, so the escrow amounts (item price, seller net) stay
   // exact. The fee is shown in the sheet before the buyer taps pay.
-  // Monnify: 1.5% of the total, rounded UP, uncapped, matching the server's
-  // math (monnify-checkout-initialize computes Math.ceil(total * 0.015) with
-  // no cap). The ₦2,000 cap was removed 2026-11-18: Vendi pays the difference
-  // if Monnify ever caps it, and no settlement has proven a cap yet.
   // Flutterwave: 2% of the
   // total, rounded UP, plus 7.5% VAT charged ON the fee, also rounded up
   // (e.g. a ₦10,000 total costs ₦200 fee + ₦15 VAT = ₦215 on top).
-  // VAT on the Monnify fee and the fee-on-gross rounding (a few naira) are
+  // The fee-on-gross rounding (a few naira) is
   // absorbed by Vendi for now. The server re-computes the fee when the
   // payment starts; the client numbers are display-only, never trusted.
-  const monnifyFee = Math.ceil(totalCharge * 0.015);
-  const monnifyTotal = totalCharge + monnifyFee;
   const flutterwaveFee = Math.ceil(totalCharge * 0.02);
   const flutterwaveVat = Math.ceil(flutterwaveFee * 0.075);
   const flutterwaveTotal = totalCharge + flutterwaveFee + flutterwaveVat;
-  // The selected provider drives the numbers the sheet shows.
-  const gatewayFee = onlineProvider === 'flutterwave' ? flutterwaveFee : monnifyFee;
-  const gatewayVat = onlineProvider === 'flutterwave' ? flutterwaveVat : 0;
-  const gatewayTotal = onlineProvider === 'flutterwave' ? flutterwaveTotal : monnifyTotal;
-  // The provider shown in the sheet: the pending payment's provider while
-  // one is running (the selector is locked then), else the selection. The
-  // reference prefix says which it is (FLW- = Flutterwave, MON- = Monnify).
-  const sheetProvider: OnlineProvider = onlinePendingRef
-    ? (onlinePendingRef.startsWith('FLW-') ? 'flutterwave' : 'monnify')
-    : onlineProvider;
+  // The numbers the sheet shows.
+  const gatewayFee = flutterwaveFee;
+  const gatewayVat = flutterwaveVat;
+  const gatewayTotal = flutterwaveTotal;
 
   // A failed first load (nothing cached) gets a retry screen instead of an endless skeleton
   const loadError =
@@ -292,28 +262,24 @@ export default function BuyPage() {
     setActiveModal('pin');
   };
 
-  // Loads Monnify's Web Checkout SDK (the Paystack-inline equivalent: it
-  // opens Monnify's own modal over the app, so the buyer never leaves
-  // Vendi). The script URL follows the API key: test keys (MK_TEST_) load
-  // the sandbox SDK, live keys load the live SDK. Loaded once, then cached.
-  const loadMonnifySDK = (apiKey: string): Promise<void> => {
-    if (typeof window !== 'undefined' && window.MonnifySDK) return Promise.resolve();
-    if (monnifySdkPromiseRef.current) return monnifySdkPromiseRef.current;
-    const src = apiKey.startsWith('MK_TEST_')
-      ? 'https://sandbox.sdk.monnify.com/plugin/monnify.js'
-      : 'https://sdk.monnify.com/plugin/monnify.js';
-    monnifySdkPromiseRef.current = new Promise<void>((resolve, reject) => {
-      const script = document.createElement('script');
-      script.src = src;
-      script.async = true;
-      script.onload = () => resolve();
-      script.onerror = () => {
-        monnifySdkPromiseRef.current = null;
-        reject(new Error('Could not load the Monnify checkout. Check your connection and try again.'));
-      };
-      document.head.appendChild(script);
-    });
-    return monnifySdkPromiseRef.current;
+  // Online payment (direct escrow), in-app modal: the server quotes the
+  // payment and records it, then Flutterwave's modal opens over the app.
+  // On completion (or on close) the payment is reconciled with Flutterwave
+  // on the server — the webhook usually creates the escrow first; the
+  // reconcile is the safety net that also covers a missed webhook. No system
+  // browser, no redirect: the buyer never leaves Vendi. Flutterwave is the
+  // only online provider.
+  const handlePayOnline = async () => {
+    if (!product || isProcessingTx) return;
+
+    // A payment is already running for this order — check it instead of
+    // starting (and charging) a second one.
+    if (onlinePendingRef) {
+      await reconcileOnlinePayment(onlinePendingRef);
+      return;
+    }
+
+    await handlePayOnlineFlutterwave();
   };
 
   // Online payment with Flutterwave (direct escrow), Inline modal: the
@@ -377,124 +343,23 @@ export default function BuyPage() {
     }
   };
 
-  // Online payment (direct escrow), in-app modal: the server quotes the
-  // payment and records it, then the provider's modal opens over the app.
-  // On completion (or on close) the payment is reconciled with the provider
-  // on the server — the webhook usually creates the escrow first; the
-  // reconcile is the safety net that also covers a missed webhook. No system
-  // browser, no redirect: the buyer never leaves Vendi. Flutterwave is the
-  // default provider; Monnify is the fallback.
-  const handlePayOnline = async () => {
-    if (!product || isProcessingTx) return;
-
-    // A payment is already running for this order — check it instead of
-    // starting (and charging) a second one.
-    if (onlinePendingRef) {
-      await reconcileOnlinePayment(onlinePendingRef);
-      return;
-    }
-
-    if (onlineProvider === 'flutterwave') {
-      await handlePayOnlineFlutterwave();
-      return;
-    }
-
-    // The SDK's apiKey + contractCode are public SDK credentials (like
-    // Paystack's public key) — they ship in the app bundle. The SECRET key
-    // stays only in Supabase secrets and is never used here.
-    const apiKey = process.env.NEXT_PUBLIC_MONNIFY_API_KEY ?? '';
-    const contractCode = process.env.NEXT_PUBLIC_MONNIFY_CONTRACT_CODE ?? '';
-    if (!apiKey || !contractCode) {
-      showToast('Online payment is not set up yet. Try the wallet instead.', 'error');
-      return;
-    }
-
-    setIsProcessingTx(true);
-    try {
-      // Load the SDK first: if it can't load, no checkout row is created
-      // and the buyer can simply retry.
-      await loadMonnifySDK(apiKey);
-
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) {
-        showToast('You must be logged in to checkout.', 'error');
-        return;
-      }
-      const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/monnify-checkout-initialize`, {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ productId: product.id, offerPrice: negotiatedOffer }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Could not start the online payment');
-      const paymentReference: string = data.paymentReference;
-      const gatewayTotal: number = Number(data.gatewayTotal);
-      const customerName: string = data.customerName ?? 'Vendi Buyer';
-      const customerEmail: string = data.customerEmail ?? '';
-      if (!paymentReference || !gatewayTotal) throw new Error('Could not start the online payment');
-
-      setOnlinePendingRef(paymentReference);
-      setIsProcessingTx(false);
-      // Slide the sheet down: the Monnify modal opens over the buy page.
-      // Reopening the sheet shows "Check my Monnify payment" for this
-      // same payment.
-      setActiveModal('none');
-
-      // The SDK opens its own modal and initializes the payment with our
-      // reference. `completed` guards onClose: after a successful payment
-      // onClose may also fire, and it must not reconcile a second time.
-      let completed = false;
-      window.MonnifySDK!.initialize({
-        amount: gatewayTotal,
-        currency: 'NGN',
-        reference: paymentReference,
-        // Monnify's sample uses customerFullName; their field table lists
-        // customerName. Both are passed so a doc mismatch can't break it.
-        customerFullName: customerName,
-        customerName,
-        customerEmail,
-        apiKey,
-        contractCode,
-        paymentDescription: `Vendi escrow: ${String(product.title).slice(0, 40)}`,
-        metadata: { product_id: product.id },
-        onComplete: (response: any) => {
-          completed = true;
-          void reconcileOnlinePayment(paymentReference, 'monnify', response?.transactionReference ?? null);
-        },
-        onClose: () => {
-          if (completed) return;
-          // Closed without completing (or completed but onComplete didn't
-          // fire) — reconcile to find out which. A paid payment still
-          // creates the escrow; an unpaid one is closed as cancelled.
-          void reconcileOnlinePayment(paymentReference, 'monnify', null, true);
-        },
-      });
-    } catch (error: any) {
-      showToast(error.message || 'Could not start the online payment', 'error');
-      setIsProcessingTx(false);
-    }
-  };
-
   // Asks the server to verify the online payment and finish the escrow
   // (or refund). Retries a few times: the webhook usually lands first, but
   // on a slow network the payment can still be confirming when the modal
   // closes. `cancelled` means the buyer closed the modal without paying —
   // the server then closes the row (no money moved, nothing to refund).
-  // `provider` is the gateway that took the payment; when it is not given
-  // (the deep-link return, or a re-check of a pending payment) it is read
-  // from the reference prefix — FLW- is Flutterwave, MON- is Monnify.
+  // Flutterwave is the only online provider; the `provider` parameter is
+  // kept so existing callers don't change, and it is always 'flutterwave'.
   const reconcileOnlinePayment = async (
     paymentReference: string,
     provider?: OnlineProvider,
     transactionReference?: string | null,
     cancelled?: boolean,
   ) => {
-    const resolvedProvider: OnlineProvider =
-      provider ?? (paymentReference.startsWith('FLW-') ? 'flutterwave' : 'monnify');
-    const providerName = resolvedProvider === 'flutterwave' ? 'Flutterwave' : 'Monnify';
-    const endpoint = resolvedProvider === 'flutterwave'
-      ? 'flutterwave-checkout-reconcile'
-      : 'monnify-checkout-reconcile';
+    const resolvedProvider: OnlineProvider = provider ?? 'flutterwave';
+    if (resolvedProvider !== 'flutterwave') throw new Error('Unknown payment provider');
+    const providerName = 'Flutterwave';
+    const endpoint = 'flutterwave-checkout-reconcile';
     setIsProcessingTx(true);
     try {
       const { data: { session } } = await supabase.auth.getSession();
@@ -504,12 +369,7 @@ export default function BuyPage() {
           headers: { 'Authorization': `Bearer ${session?.access_token}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
             paymentReference,
-            // The transaction id field differs per provider: Flutterwave
-            // takes flutterwaveTransactionId, Monnify takes
-            // monnifyTransactionReference.
-            ...(resolvedProvider === 'flutterwave'
-              ? { flutterwaveTransactionId: transactionReference ?? null }
-              : { monnifyTransactionReference: transactionReference ?? null }),
+            flutterwaveTransactionId: transactionReference ?? null,
             cancelled: cancelled ?? false,
           }),
         });
@@ -1049,8 +909,6 @@ export default function BuyPage() {
             gatewayFee={gatewayFee}
             gatewayVat={gatewayVat}
             gatewayTotal={gatewayTotal}
-            provider={sheetProvider}
-            onProviderChange={setOnlineProvider}
             onlinePending={onlinePendingRef !== null}
             onlineProcessing={isProcessingTx}
             onPayOnline={handlePayOnline}

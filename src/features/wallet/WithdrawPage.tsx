@@ -4,7 +4,7 @@
 // src/features/wallet/WithdrawPage.tsx
 //
 // Full-screen withdraw flow:
-//   form  → pick a bank (live list from Monnify) → account name is verified automatically
+//   form  → pick a bank (live Flutterwave bank list) → account name is verified automatically
 //   pin   → create / confirm / verify the 4-digit transaction PIN
 //   success → receipt with "Share as image"
 //
@@ -237,7 +237,7 @@ export default function WithdrawPage({
   } = useSWR(
     canResolve ? ['resolve-account', bank!.code, accountNumber] : null,
     (key: string[]) =>
-      callEdge<{ accountName: string }>('resolve-account', { accountNumber: key[2], bankCode: key[1] }),
+      callEdge<{ accountName: string }>('resolve-account', { accountNumber: key[2], bankCode: key[1], provider: 'flutterwave' }),
     { shouldRetryOnError: false, revalidateOnFocus: false, dedupingInterval: 60_000 }
   );
   const resolvedName = resolved?.accountName ?? '';
@@ -306,6 +306,7 @@ export default function WithdrawPage({
         bankName: bank.name,
         accountName: resolvedName,
         pin: code,
+        provider: 'flutterwave',
         idempotencyKey: getIdempotencyKey(),
       });
       // A failed (or cancelled) attempt is OVER — the money was refunded, and

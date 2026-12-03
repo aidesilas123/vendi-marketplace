@@ -80,11 +80,11 @@ Deno.serve(async (req) => {
     const bankCode = String(body?.bankCode ?? '').trim();
     if (!/^\d{10}$/.test(accountNumber)) throw new HttpError('Enter a valid 10-digit account number');
     if (!bankCode) throw new HttpError('Select a bank first');
-    // Payout provider: 'monnify' (default — every existing caller sends no
-    // provider, so behaviour is unchanged) or 'flutterwave'. Anything else
-    // is rejected: an unknown provider must never fall through to a
-    // default lookup path.
-    const provider = String(body?.provider ?? 'monnify').trim().toLowerCase();
+    // Payout provider: 'flutterwave' (default — the app only uses Flutterwave
+    // now; Monnify code stays in the repo but is not called) or 'monnify'.
+    // Anything else is rejected: an unknown provider must never fall through
+    // to a default lookup path.
+    const provider = String(body?.provider ?? 'flutterwave').trim().toLowerCase();
     if (provider !== 'monnify' && provider !== 'flutterwave') {
       throw new HttpError('Unknown account provider');
     }

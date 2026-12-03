@@ -12,7 +12,6 @@ import useSWR from 'swr';
 import { supabase } from '@/lib/supabase';
 import { naira } from '@/lib/pricing';
 import { showGlobalToast } from '@/shared/Toast/Toast';
-import { payWithMonnify } from '@/lib/monnify';
 import { payWithFlutterwave } from '@/lib/flutterwave';
 import { PullSpinner } from '@/shared/Loaders/PullSpinner';
 import { Modal } from '@/shared/Modal/Modal';
@@ -82,7 +81,7 @@ const boostProgress = (p: MyListing, history: BoostRecord[]) => {
 export default function SponsorshipsPage() {
   const router = useRouter();
   const [sponsoringId, setSponsoringId] = useState<string | null>(null);
-  const [payMethod, setPayMethod] = useState<'wallet' | 'monnify' | 'flutterwave'>('wallet');
+  const [payMethod, setPayMethod] = useState<'wallet' | 'flutterwave'>('wallet');
   // Wallet confirmation: the listing awaiting a "you will be charged" modal.
   const [confirmListing, setConfirmListing] = useState<MyListing | null>(null);
   // Wallet PIN: the listing awaiting PIN entry, and the PIN modal state.
@@ -93,17 +92,14 @@ export default function SponsorshipsPage() {
   const [pinMode, setPinMode] = useState<'create' | 'confirm' | 'verify'>('verify');
   const [pin, setPin] = useState('');
   const [tempPin, setTempPin] = useState('');
-  // Monnify fee + total for display (price + 1.5% gateway fee, uncapped like
-  // the server). Flutterwave fee + total for display (price +
+  // Flutterwave fee + total for display (price +
   // 2% gateway fee + 7.5% VAT on the fee). The server is authoritative;
   // these are only the numbers shown before the modal opens.
-  const monnifyFee = Math.ceil(SPONSOR_PRICE * 0.015);
-  const monnifyTotal = SPONSOR_PRICE + monnifyFee;
   const flutterwaveFee = Math.ceil(SPONSOR_PRICE * 0.02);
   const flutterwaveVat = Math.ceil(flutterwaveFee * 0.075);
   const flutterwaveTotal = SPONSOR_PRICE + flutterwaveFee + flutterwaveVat;
   // What the per-listing Sponsor button charges with the method chosen here.
-  const selectedOnlineTotal = payMethod === 'flutterwave' ? flutterwaveTotal : monnifyTotal;
+  const selectedOnlineTotal = flutterwaveTotal;
 
   // Who is logged in (shared 'current-user-id' key, same as the buy page).
   // The SWR keys below are scoped with it so one account never sees
@@ -147,7 +143,7 @@ export default function SponsorshipsPage() {
   // Still resolving who is logged in: the list is not "empty", it is unknown.
   const listingsLoading = userId === undefined || isLoading;
 
-  // Boost history: past sponsorship payments (wallet + Monnify both record
+  // Boost history: past sponsorship payments (wallet + Flutterwave both record
   // a 'Sponsored: <title>' debit). Joined to the listing for its thumbnail
   // and current views, so the seller sees what each boost got them.
   const fetchBoostHistory = useCallback(async (): Promise<BoostRecord[]> => {
@@ -201,26 +197,9 @@ export default function SponsorshipsPage() {
   );
   const history = boostHistory ?? [];
 
-  const reconcileFee = async (paymentReference: string, transactionReference: string | null, cancelled: boolean) => {
-    const { data: { session } } = await supabase.auth.getSession();
-    const token = session?.access_token;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/monnify-fee-reconcile`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paymentReference, transactionReference, cancelled }),
-      });
-      const body = await res.json().catch(() => null);
-      if (body?.paid) return body;
-      if (body?.cancelled || body?.dead || body?.not_started) return body;
-      await new Promise((r) => setTimeout(r, 3000));
-    }
-    return null;
-  };
-
-  // Reconciles a Flutterwave fee payment (up to 3 attempts). Same shape as
-  // the Monnify one: the webhook usually settles it first; this is the
-  // safety net that also covers a missed webhook.
+  // Reconciles a Flutterwave fee payment (up to 3 attempts). The webhook
+  // usually settles it first; this is the safety net that also covers a
+  // missed webhook.
   const reconcileFlutterwaveFee = async (paymentReference: string, transactionId: string | null, cancelled: boolean) => {
     const { data: { session } } = await supabase.auth.getSession();
     const token = session?.access_token;
@@ -236,54 +215,6 @@ export default function SponsorshipsPage() {
       await new Promise((r) => setTimeout(r, 3000));
     }
     return null;
-  };
-
-  const sponsorWithMonnify = async (listing: MyListing) => {
-    const apiKey = process.env.NEXT_PUBLIC_MONNIFY_API_KEY;
-    const contractCode = process.env.NEXT_PUBLIC_MONNIFY_CONTRACT_CODE;
-    if (!apiKey || !contractCode) {
-      showGlobalToast('Online payment is not set up yet. Please pay from your wallet instead.', 'error');
-      return;
-    }
-    const { data: { session } } = await supabase.auth.getSession();
-    const token = session?.access_token;
-    if (!token) {
-      showGlobalToast('Please sign in again to sponsor.', 'error');
-      return;
-    }
-    const initRes = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/monnify-fee-initialize`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind: 'sponsorship', product_id: listing.id }),
-    });
-    const init = await initRes.json().catch(() => null);
-    if (!initRes.ok || !init?.success) throw new Error(init?.error || 'Could not start the online payment.');
-    const result = await payWithMonnify({
-      apiKey,
-      contractCode,
-      amount: init.gatewayTotal,
-      reference: init.paymentReference,
-      customerName: init.customerName,
-      customerEmail: init.customerEmail,
-      paymentDescription: `Vendi sponsorship: ${listing.title.slice(0, 40)}`,
-      metadata: { kind: 'sponsorship', product_id: listing.id },
-    });
-    const outcome = await reconcileFee(init.paymentReference, result.transactionReference ?? null, !result.completed);
-    if (outcome?.paid) {
-      await mutate();
-      await mutateHistory();
-      showGlobalToast(`"${listing.title}" is now sponsored for ${SPONSOR_DAYS} days.`);
-      return;
-    }
-    if (outcome?.cancelled) {
-      showGlobalToast('Payment cancelled. No charge was made.', 'error');
-      return;
-    }
-    if (outcome?.not_started) {
-      showGlobalToast('This payment never started. You can start a new one.', 'error');
-      return;
-    }
-    showGlobalToast('Payment not confirmed yet. Your listing will be sponsored once Monnify confirms it.', 'error');
   };
 
   const sponsorWithFlutterwave = async (listing: MyListing) => {
@@ -340,8 +271,7 @@ export default function SponsorshipsPage() {
     }
     setSponsoringId(listing.id);
     try {
-      if (payMethod === 'flutterwave') await sponsorWithFlutterwave(listing);
-      else await sponsorWithMonnify(listing);
+      await sponsorWithFlutterwave(listing);
     } catch (err: any) {
       showGlobalToast(err?.message || 'Could not sponsor this listing.', 'error');
     } finally {
@@ -479,13 +409,9 @@ export default function SponsorshipsPage() {
           <span className="text-gray-500 font-bold">Sponsorship fee</span>
           <span className="font-black text-gray-900 dark:text-white">₦{SPONSOR_PRICE.toLocaleString()}</span>
         </div>
-        <div className="flex justify-between items-center text-sm mb-4">
+        <div className="flex justify-between items-center text-sm mb-6">
           <span className="text-gray-500 font-bold">Flutterwave fee + VAT (online only)</span>
           <span className="font-black text-gray-900 dark:text-white">₦{(flutterwaveFee + flutterwaveVat).toLocaleString()}</span>
-        </div>
-        <div className="flex justify-between items-center text-sm mb-6">
-          <span className="text-gray-500 font-bold">Monnify fee (online only)</span>
-          <span className="font-black text-gray-900 dark:text-white">₦{monnifyFee.toLocaleString()}</span>
         </div>
         <button
           type="button"
@@ -507,14 +433,6 @@ export default function SponsorshipsPage() {
           className={`w-full outline-none flex items-center justify-center gap-2 border-2 border-gray-900 dark:border-white bg-transparent text-gray-900 dark:text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98] ${payMethod !== 'flutterwave' ? 'opacity-50' : ''}`}
         >
           Pay ₦{flutterwaveTotal.toLocaleString()} with Flutterwave
-        </button>
-        <button
-          type="button"
-          onClick={() => setPayMethod('monnify')}
-          style={{ minHeight: '60px', height: '60px', borderRadius: '9999px' }}
-          className={`mt-3 w-full outline-none flex items-center justify-center gap-2 border-2 border-gray-900 dark:border-white bg-transparent text-gray-900 dark:text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98] ${payMethod !== 'monnify' ? 'opacity-50' : ''}`}
-        >
-          Pay ₦{monnifyTotal.toLocaleString()} with Monnify
         </button>
         <p className="text-center text-[11px] text-gray-400 font-bold mt-3 mb-6">
           The gateway fee is charged on top — paying from your wallet has no gateway fee. Tap Sponsor on a listing below to pay with the method chosen here.

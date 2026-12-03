@@ -1,0 +1,18 @@
+-- supabase_notes/revoke-internal-notes-select.sql
+--
+-- internal_notes is the admin's private scratchpad on a dispute: it is NEVER
+-- sent to the buyer or seller (see add-dispute-internal-notes.sql). But the
+-- party SELECT policy (rls-policies.sql, disputes_select_party) and the
+-- table-level SELECT grant (revoke-sensitive-grants.sql) expose every column,
+-- so either party could read it with the anon/authenticated key. This
+-- column-level revoke closes that read path. The table-level SELECT grant
+-- stays for the other columns, and the admin-dispute-note edge function
+-- writes via service role, which is not affected by this revoke.
+--
+-- NOTE: the admin dashboard (vendi-admin) reads internal_notes with the
+-- anon key, so after running this it can no longer read the column either.
+-- Before running it, move the admin's internal-notes read to a service-role
+-- path (e.g. an edge function), or the admin disputes page loses its notes.
+--
+-- Run once in the Supabase SQL editor.
+revoke select (internal_notes) on public.disputes from anon, authenticated;

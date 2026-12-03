@@ -235,7 +235,41 @@ Deno.serve(async (req) => {
     if (row.status === 'failed' && meta.failure_reason === 'user_cancelled') {
       return json({ success: true, paid: false, kind, cancelled: true, already: true });
     }
-    if (row.status !== 'pending') {
+    // A row stuck in 'processing' is a terminal trap: a crash between the
+    // pending → processing claim and the final mark strands a paid row
+    // forever, because this gate rejects it and no sweep reaps it. Allow
+    // re-entry for a STALE processing row (not updated in 10 minutes):
+    // the reaper below moves it back to 'pending' (only if it is still
+    // 'processing' and still stale in the database), and this run then
+    // claims it through the normal path. A fresh processing row is still
+    // being worked by another run, so it keeps the stored outcome.
+    const STALE_PROCESSING_MS = 10 * 60 * 1000;
+    if (row.status === 'processing') {
+      const updatedAt = row.updated_at ? new Date(row.updated_at).getTime() : 0;
+      if (Date.now() - updatedAt > STALE_PROCESSING_MS) {
+        const staleBefore = new Date(Date.now() - STALE_PROCESSING_MS).toISOString();
+        const { data: reaped } = await supabase
+          .from('transactions')
+          .update({ status: 'pending', updated_at: new Date().toISOString() })
+          .eq('id', row.id)
+          .eq('status', 'processing')
+          .lt('updated_at', staleBefore)
+          .select('id');
+        if (!reaped || reaped.length === 0) {
+          // Another run reaped it first (or it finished) — report its
+          // current outcome instead of acting.
+          const { data: fresh } = await supabase.from('transactions').select('status').eq('id', row.id).single();
+          if (fresh?.status === 'successful') {
+            return json({ success: true, paid: true, kind, already: true });
+          }
+          if (fresh?.status === 'failed') return json({ success: true, paid: false, kind, already: true });
+          return json({ success: false, error: 'Payment is being processed by another run' }, 409);
+        }
+        // Reaped — fall through as a pending row; the claim below takes it.
+      } else {
+        return json({ success: true, paid: false, kind, already: true });
+      }
+    } else if (row.status !== 'pending') {
       return json({ success: true, paid: false, kind, already: true });
     }
 
@@ -256,7 +290,13 @@ Deno.serve(async (req) => {
         : await verifyByTxRef(paymentReference);
       if (verified?.id) flutterwaveTxId = String(verified.id);
     } catch (e: any) {
-      return json({ success: true, paid: false, kind, error: e?.message || 'Flutterwave lookup failed' });
+      // Verification itself failed (network, 5xx, bad key) — 500 so the
+      // webhook retries. 200 paid:false is reserved for "verified, not
+      // paid yet", which is decided below, not here. Returning 200 here
+      // used to make the webhook log "Fee processed" and stop retrying a
+      // payment that was never settled.
+      console.error('Flutterwave fee verify failed for', paymentReference, e);
+      return json({ success: false, paid: false, kind, error: e?.message || 'Flutterwave lookup failed' }, 500);
     }
 
     if (!verified) {
@@ -311,12 +351,15 @@ Deno.serve(async (req) => {
     // the fee effect. If another run already claimed it, this touches 0
     // rows and we return that run's outcome instead of acting twice — so
     // a concurrent reconcile can never give 14 days for one sponsorship
-    // payment or file two verifications.
+    // payment or file two verifications. updated_at is stamped here so
+    // the stale-processing re-entry above measures from the claim, not
+    // from row creation.
     const { data: claimedRow } = await supabase
       .from('transactions')
       .update({
         status: 'processing',
         metadata: { ...meta, flutterwave_transaction_id: flutterwaveTxId },
+        updated_at: new Date().toISOString(),
       })
       .eq('id', row.id)
       .eq('status', 'pending')
@@ -336,9 +379,17 @@ Deno.serve(async (req) => {
       if (kind === 'verification') {
         const { data: prior } = await supabase
           .from('verifications')
-          .select('id, status')
+          .select('id, status, fee_reference')
           .eq('user_id', row.user_id)
           .limit(1);
+        // The admin writes 'stopped' on rejection; older code calls it
+        // 'rejected'. Accept both spellings, so a rejected application
+        // paid through another path is re-filed instead of having the
+        // money kept. The DB check constraint (supabase_notes/
+        // add-verification-status-constraint.sql) pins the allowed
+        // spellings so they cannot drift again.
+        const isRejected = prior && prior.length > 0 &&
+          ['stopped', 'rejected'].includes(String(prior[0].status ?? '').toLowerCase());
         if (!prior || prior.length === 0) {
           const { error: insertError } = await supabase.from('verifications').insert({
             user_id: row.user_id,
@@ -358,7 +409,7 @@ Deno.serve(async (req) => {
               .limit(1);
             if (!recheck || recheck.length === 0) throw new Error('Could not file the verification');
           }
-        } else if (String(prior[0].status ?? '').toLowerCase() === 'rejected') {
+        } else if (isRejected) {
           // A rejected application paid through another path is re-filed
           // as pending with the new documents. An approved or pending
           // application is left alone.
@@ -371,7 +422,20 @@ Deno.serve(async (req) => {
             fee_reference: paymentReference,
           }).eq('id', prior[0].id);
           if (updateError) throw new Error('Could not re-file the verification');
+        } else if (prior[0].fee_reference !== paymentReference) {
+          // A pending/approved application already exists, filed by a
+          // DIFFERENT payment (the cross-provider double-pay: the fee was
+          // already bought through Monnify, or another Flutterwave row).
+          // This payment bought nothing — refund it in full instead of
+          // marking it successful and keeping the money. (When the prior
+          // row's fee_reference IS this payment, this is a retry finishing
+          // an interrupted fulfilment, so it falls through and the fee row
+          // is marked successful below.)
+          const r = await refundFee(row, meta, gatewayTotal, 'already_fulfilled', flutterwaveTxId);
+          return json({ success: true, paid: false, kind, refunded: r.refunded, already_fulfilled: true });
         }
+        // else: the application was already filed by THIS payment — fall
+        // through and mark the fee row successful.
       } else {
         const productId = meta.product_id;
         const { data: product } = await supabase

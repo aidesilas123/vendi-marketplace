@@ -260,10 +260,10 @@ export function useWallet() {
 
 const BANKS_CACHE_KEY = 'vendi_banks_v1';
 
-function readBanksCache(): Bank[] | undefined {
+function readBanksCache(cacheKey: string): Bank[] | undefined {
   if (typeof window === 'undefined') return undefined;
   try {
-    const raw = localStorage.getItem(BANKS_CACHE_KEY);
+    const raw = localStorage.getItem(cacheKey);
     return raw ? (JSON.parse(raw) as Bank[]) : undefined;
   } catch {
     /* storage full / unavailable */
@@ -271,20 +271,24 @@ function readBanksCache(): Bank[] | undefined {
   return undefined;
 }
 
+// Live bank list, always Flutterwave's (Monnify is no longer offered).
+// The cache (SWR key and localStorage) keeps the '_flutterwave' suffix
+// so a list cached by the earlier per-provider version still hits.
 export function useBanks() {
+  const cacheKey = `${BANKS_CACHE_KEY}_flutterwave`;
   return useSWR<Bank[]>(
-    'wallet-banks',
+    ['wallet-banks', 'flutterwave'],
     async () => {
-      const { banks } = await callEdge<{ banks: Bank[] }>('list-banks');
+      const { banks } = await callEdge<{ banks: Bank[] }>('list-banks', { provider: 'flutterwave' });
       try {
-        localStorage.setItem(BANKS_CACHE_KEY, JSON.stringify(banks));
+        localStorage.setItem(cacheKey, JSON.stringify(banks));
       } catch {
         /* storage full / unavailable */
       }
       return banks;
     },
     {
-      fallbackData: readBanksCache(),
+      fallbackData: readBanksCache(cacheKey),
       revalidateOnFocus: false,
       dedupingInterval: 6 * 60 * 60 * 1000,
       errorRetryCount: 2,

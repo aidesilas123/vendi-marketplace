@@ -1,6 +1,6 @@
 // src/app/buy/success/page.tsx — Payment success screen.
 //
-// Shown right after a purchase (wallet or Monnify) instead of flashing
+// Shown right after a purchase (wallet or Flutterwave) instead of flashing
 // the buy page and jumping straight to the order: an animated check
 // draws in, confetti in different colours falls, and the buyer chooses
 // when to view the order. The buy page replaces itself with this route,

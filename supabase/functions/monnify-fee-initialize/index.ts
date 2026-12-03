@@ -50,15 +50,19 @@ Deno.serve(async (req) => {
     if (kind === 'verification') {
       const { data: prior } = await supabase
         .from('verifications')
-        .select('id, status, attempts, document_type, document_url, selfie_url')
+        .select('id, fee_paid, status, attempts, document_type, document_url, selfie_url')
         .eq('user_id', user.id)
         .limit(1);
-      if (prior && prior.length > 0) {
+      const priorRow = prior && prior.length > 0 ? prior[0] : null;
+      // Only a row that actually paid gets the free re-file. A prior row
+      // with fee_paid === false never paid, so it falls through and starts
+      // a fresh payment below instead of becoming a pending application
+      // for free. (Same gate as charge-verification-fee.)
+      if (priorRow?.fee_paid === true) {
         // Already paid — a retry re-files with the new documents for free
         // and no payment is started. An approved user is left alone.
         // Missing fields fall back to the existing row so a partial body
         // never wipes the stored documents.
-        const priorRow = prior[0];
         if (priorRow.status !== 'approved') {
           const docType = body?.document_type === 'id_card' || body?.document_type === 'admission_letter'
             ? body.document_type
