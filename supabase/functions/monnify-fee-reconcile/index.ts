@@ -8,6 +8,19 @@
 // POST { paymentReference, transactionReference?, cancelled? }.
 // Auth: service role key (from the webhook) OR the user JWT (must own the row).
 // Returns { paid, kind, ... } / { paid: false, cancelled | dead | not_started }.
+//
+// The gate: the fee row's status moves pending → 'processing' →
+// 'successful' / 'failed' exactly once, with conditional updates (only if
+// still 'pending'). The row is CLAIMED (pending → processing) BEFORE the
+// fee effect is applied — a concurrent reconcile can never write +7 days
+// twice for one payment, and a second run sees the new status and returns
+// the stored outcome instead of acting. A row stuck in 'processing' (a
+// crash between the claim and the final mark) is reaped back to 'pending'
+// after 10 minutes without an update, so it can be retried instead of
+// stranding.
+//
+// Security: the verified paymentReference MUST equal our paymentReference —
+// otherwise one PAID Monnify payment could fulfil many fee rows.
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const corsHeaders = {
@@ -100,12 +113,12 @@ async function adjustBalance(walletId: string, delta: number) {
 
 // Refunds a PAID fee whose fulfilment is impossible (listing gone). Moves the
 // fee row pending -> failed exactly once, credits the wallet, records a refund row.
-async function refundFee(row: any, meta: any, gatewayTotal: number, reason: string) {
+async function refundFee(row: any, meta: any, gatewayTotal: number, reason: string, monnifyTxRef: string) {
   const { data: claimed } = await supabase
     .from('transactions')
-    .update({ status: 'failed', metadata: { ...meta, failure_reason: reason } })
+    .update({ status: 'failed', metadata: { ...meta, monnify_transaction_reference: monnifyTxRef, failure_reason: reason } })
     .eq('id', row.id)
-    .eq('status', 'pending')
+    .in('status', ['pending', 'processing'])
     .select('id');
   if (!claimed || claimed.length === 0) return { refunded: false, already: true };
   await adjustBalance(row.wallet_id, gatewayTotal);
@@ -161,21 +174,69 @@ Deno.serve(async (req) => {
     if (row.status === 'failed' && meta.failure_reason === 'user_cancelled') {
       return json({ success: true, paid: false, kind, cancelled: true, already: true });
     }
-    if (row.status !== 'pending') {
+    // A row stuck in 'processing' is a terminal trap: a crash between the
+    // pending → processing claim and the final mark strands a paid row
+    // forever, because this gate rejects it and no sweep reaps it. Allow
+    // re-entry for a STALE processing row (not updated in 10 minutes):
+    // the reaper below moves it back to 'pending' (only if it is still
+    // 'processing' and still stale in the database), and this run then
+    // claims it through the normal path. A fresh processing row is still
+    // being worked by another run, so it keeps the stored outcome.
+    const STALE_PROCESSING_MS = 10 * 60 * 1000;
+    if (row.status === 'processing') {
+      const updatedAt = row.updated_at ? new Date(row.updated_at).getTime() : 0;
+      if (Date.now() - updatedAt > STALE_PROCESSING_MS) {
+        const staleBefore = new Date(Date.now() - STALE_PROCESSING_MS).toISOString();
+        const { data: reaped } = await supabase
+          .from('transactions')
+          .update({ status: 'pending', updated_at: new Date().toISOString() })
+          .eq('id', row.id)
+          .eq('status', 'processing')
+          .lt('updated_at', staleBefore)
+          .select('id');
+        if (!reaped || reaped.length === 0) {
+          // Another run reaped it first (or it finished) — report its
+          // current outcome instead of acting.
+          const { data: fresh } = await supabase.from('transactions').select('status').eq('id', row.id).single();
+          if (fresh?.status === 'successful') {
+            return json({ success: true, paid: true, kind, already: true });
+          }
+          if (fresh?.status === 'failed') return json({ success: true, paid: false, kind, already: true });
+          return json({ success: false, error: 'Payment is being processed by another run' }, 409);
+        }
+        // Reaped — fall through as a pending row; the claim below takes it.
+      } else {
+        return json({ success: true, paid: false, kind, already: true });
+      }
+    } else if (row.status !== 'pending') {
       return json({ success: true, paid: false, kind, already: true });
     }
 
     const gatewayTotal = Number(meta.gateway_total ?? Math.abs(Number(row.amount)));
-    const monnifyTxRef = body?.transactionReference ?? meta.monnify_transaction_reference ?? null;
+    let monnifyTxRef = body?.transactionReference ?? meta.monnify_transaction_reference ?? null;
 
     let verified: any = null;
     try {
       verified = monnifyTxRef
         ? await verifyWithMonnify(monnifyTxRef)
         : await verifyByPaymentReference(paymentReference);
+      // C1: the verified payment must belong to THIS fee row. Without this,
+      // one PAID Monnify payment could fulfil many fee rows: pay once for
+      // a ₦1,015 sponsorship, then reconcile a ₦1,523 verification row with
+      // the same transaction reference. The response carries the
+      // paymentReference the payment was made for — it must equal our
+      // paymentReference. When the caller supplied a Monnify transaction
+      // reference, the response must also carry that same reference.
+      if (verified && String(verified.paymentReference ?? '') !== paymentReference) {
+        throw new Error('Transaction reference does not match this payment');
+      }
+      if (verified && monnifyTxRef && verified.transactionReference && String(verified.transactionReference) !== String(monnifyTxRef)) {
+        throw new Error('Transaction reference does not match this payment');
+      }
     } catch (e: any) {
       return json({ success: true, paid: false, kind, error: e?.message || 'Monnify lookup failed' });
     }
+    if (verified?.transactionReference) monnifyTxRef = String(verified.transactionReference);
 
     if (!verified) {
       if (body?.cancelled === true) {
@@ -214,7 +275,35 @@ Deno.serve(async (req) => {
       return json({ success: true, paid: false, kind, paymentStatus: 'PARTIALLY_PAID' });
     }
 
-    // PAID — fulfil exactly once.
+    // PAID — claim the row FIRST (pending → processing) before applying
+    // the fee effect. If another run already claimed it, this touches 0
+    // rows and we return that run's outcome instead of acting twice — so
+    // a concurrent reconcile can never give 14 days for one sponsorship
+    // payment or file two verifications. updated_at is stamped here so
+    // the stale-processing re-entry above measures from the claim, not
+    // from row creation.
+    const { data: claimedRow } = await supabase
+      .from('transactions')
+      .update({
+        status: 'processing',
+        metadata: { ...meta, monnify_transaction_reference: monnifyTxRef },
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', row.id)
+      .eq('status', 'pending')
+      .select('id');
+    if (!claimedRow || claimedRow.length === 0) {
+      const { data: fresh } = await supabase.from('transactions').select('status, metadata').eq('id', row.id).single();
+      if (fresh?.status === 'successful') {
+        return json({ success: true, paid: true, kind, already: true });
+      }
+      if (fresh?.status === 'failed') return json({ success: true, paid: false, kind, already: true });
+      return json({ success: false, error: 'Payment is being processed by another run' }, 409);
+    }
+
+    // Fulfil exactly once. A failure here refunds the buyer in full —
+    // the money is never kept for an unapplied fee.
+    try {
     if (kind === 'verification') {
       const { data: prior } = await supabase
         .from('verifications')
@@ -231,7 +320,15 @@ Deno.serve(async (req) => {
           fee_paid: true,
           fee_reference: paymentReference,
         });
-        if (insertError) throw new Error('Could not file the verification');
+        if (insertError) {
+          // Re-check: another path may have filed it in the meantime.
+          const { data: recheck } = await supabase
+            .from('verifications')
+            .select('id')
+            .eq('user_id', row.user_id)
+            .limit(1);
+          if (!recheck || recheck.length === 0) throw new Error('Could not file the verification');
+        }
       } else if (prior[0].status === 'stopped') {
         // A paid retry (old app / old initialize): re-file it with the new
         // documents instead of taking the money and leaving the application
@@ -264,28 +361,45 @@ Deno.serve(async (req) => {
         .eq('id', productId)
         .maybeSingle();
       if (!product || (product.status !== 'ACTIVE' && product.status !== 'APPROVED')) {
-        const r = await refundFee(row, meta, gatewayTotal, 'listing_unavailable');
+        const r = await refundFee(row, meta, gatewayTotal, 'listing_unavailable', monnifyTxRef);
         return json({ success: true, paid: true, kind, refunded: r.refunded });
       }
       const base = product.sponsored_until && new Date(product.sponsored_until).getTime() > Date.now()
         ? new Date(product.sponsored_until).getTime()
         : Date.now();
       const sponsoredUntil = new Date(base + SPONSOR_DAYS * 24 * 60 * 60 * 1000).toISOString();
-      await supabase.from('products').update({ sponsored_until: sponsoredUntil }).eq('id', productId);
+      const { data: sponsored } = await supabase
+        .from('products')
+        .update({ sponsored_until: sponsoredUntil })
+        .eq('id', productId)
+        .in('status', ['ACTIVE', 'APPROVED'])
+        .select('id');
+      if (!sponsored || sponsored.length === 0) {
+        const r = await refundFee(row, meta, gatewayTotal, 'listing_unavailable', monnifyTxRef);
+        return json({ success: true, paid: true, kind, refunded: r.refunded });
+      }
+    }
+    } catch (e: any) {
+      // Fulfilment failed after the claim — refund the buyer in full.
+      const r = await refundFee(row, meta, gatewayTotal, 'fulfilment_failed', monnifyTxRef);
+      return json({ success: true, paid: true, kind, refunded: r.refunded, error: e?.message || 'Fulfilment failed' });
     }
 
+    // Mark the fee row successful — only if it is still processing (it is
+    // ours: we claimed it above). If this touches 0 rows, another run
+    // already decided it; return that run's outcome.
     const { data: claimed } = await supabase
       .from('transactions')
       .update({
         status: 'successful',
         metadata: {
           ...meta,
+          monnify_transaction_reference: monnifyTxRef,
           fee_paid: true,
-          monnify_transaction_reference: verified.transactionReference ?? monnifyTxRef ?? null,
         },
       })
       .eq('id', row.id)
-      .eq('status', 'pending')
+      .eq('status', 'processing')
       .select('id');
     if (!claimed || claimed.length === 0) {
       return json({ success: true, paid: true, kind, already: true });

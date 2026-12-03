@@ -15,18 +15,29 @@
 //      transaction reference (the SDK started the payment in the browser),
 //      it looks the transaction up by our paymentReference instead
 //      (GET /api/v2/merchant/transactions/query?paymentReference=...).
-//   3. If PAID (or OVERPAID): create the escrow — an 'escrow_hold' row
-//      identical in shape to process-escrow's, plus mark the product SOLD.
-//      If the item was just sold to someone else, go to (4) instead.
+//   3. If PAID (or OVERPAID): claim the checkout row FIRST
+//      (pending → processing), then create the escrow — an 'escrow_hold'
+//      row identical in shape to process-escrow's, plus mark the product
+//      SOLD. If the item was just sold to someone else, go to (4) instead.
 //   4. If the escrow cannot be created: mark the checkout 'failed' and
 //      return the FULL amount the buyer paid (total + gateway fee) to their
 //      Vendi wallet, with a 'refund' row. The buyer gets the item OR the
 //      money back, never both, and never neither.
 //
-// The gate: the checkout row's status moves pending → 'successful' /
-// 'failed' exactly once, with a conditional update (only if still
-// 'pending'). A second run — webhook retry, app retry, or both at once —
-// sees the new status and returns the stored outcome instead of acting.
+// The gate: the checkout row's status moves pending → 'processing' →
+// 'successful' / 'failed' exactly once, with conditional updates (only if
+// still 'pending'). Claiming the row BEFORE the product and escrow means a
+// concurrent run can never leave an orphan escrow behind a refund. A
+// second run — webhook retry, app retry, or both at once — sees the new
+// status and returns the stored outcome instead of acting. A row stuck in
+// 'processing' (a crash between the claim and the final mark) is reaped
+// back to 'pending' after 10 minutes without an update, so it can be
+// retried instead of stranding.
+//
+// Security: when verifying by transaction reference, the returned
+// paymentReference MUST match our paymentReference — otherwise one PAID
+// Monnify payment could fund many checkout rows. The verified amount must
+// cover the gateway total.
 //
 // Notifications: the buyer ("Payment secured in escrow") and seller
 // ("Your ... has been sold!") notifications are sent HERE, once, by the
@@ -322,7 +333,48 @@ Deno.serve(async (req) => {
       }
       return ok({ refunded: true, already: true });
     }
-    if (row.status !== 'pending') {
+    // A row stuck in 'processing' is a terminal trap: a crash between the
+    // pending → processing claim and the final mark strands a paid row
+    // forever, because this gate rejects it and no sweep reaps it. Allow
+    // re-entry for a STALE processing row (not updated in 10 minutes):
+    // the reaper below moves it back to 'pending' (only if it is still
+    // 'processing' and still stale in the database), and this run then
+    // claims it through the normal path, reusing the existingEscrow
+    // recovery. A fresh processing row is still being worked by another
+    // run, so it keeps the 400.
+    const STALE_PROCESSING_MS = 10 * 60 * 1000;
+    if (row.status === 'processing') {
+      const updatedAt = row.updated_at ? new Date(row.updated_at).getTime() : 0;
+      if (Date.now() - updatedAt > STALE_PROCESSING_MS) {
+        const staleBefore = new Date(Date.now() - STALE_PROCESSING_MS).toISOString();
+        const { data: reaped } = await supabase
+          .from('transactions')
+          .update({ status: 'pending', updated_at: new Date().toISOString() })
+          .eq('id', row.id)
+          .eq('status', 'processing')
+          .lt('updated_at', staleBefore)
+          .select('id');
+        if (!reaped || reaped.length === 0) {
+          // Another run reaped it first (or it finished) — report its
+          // current outcome instead of acting.
+          const { data: fresh } = await supabase.from('transactions').select('status, metadata').eq('id', row.id).single();
+          if (fresh?.status === 'successful') {
+            return ok({
+              success: true,
+              already: true,
+              reference: fresh.metadata?.escrow_reference ?? paymentReference,
+              total_charge: totalCharge,
+              seller_net: sellerNet,
+            });
+          }
+          if (fresh?.status === 'failed') return ok({ refunded: true, already: true });
+          return ok({ error: 'Payment is being processed by another run' }, 409);
+        }
+        // Reaped — fall through as a pending row; the claim below takes it.
+      } else {
+        return ok({ error: `Payment is ${row.status}` }, 400);
+      }
+    } else if (row.status !== 'pending') {
       return ok({ error: `Payment is ${row.status}` }, 400);
     }
 
@@ -353,6 +405,21 @@ Deno.serve(async (req) => {
         return ok({ paid: false, cancelled: true });
       }
       return ok({ paid: false, not_started: true, error: 'Payment was not started with Monnify yet' });
+    }
+    // The verified payment must belong to THIS checkout row. Without this,
+    // one PAID Monnify payment could fund many checkout rows: pay once for
+    // a cheap item, then reconcile an expensive unpaid row with the same
+    // transaction reference. The response carries the paymentReference the
+    // payment was made for — it must equal our paymentReference. When the
+    // caller supplied a Monnify transaction reference, the response must
+    // also carry that same transaction reference.
+    const verifiedPaymentRef = String(verified.paymentReference ?? '');
+    if (verifiedPaymentRef !== paymentReference) {
+      throw new Error('Transaction reference does not match this payment');
+    }
+    const suppliedTxRef = String(body.monnifyTransactionReference ?? meta.monnify_transaction_reference ?? '');
+    if (suppliedTxRef && verified.transactionReference && String(verified.transactionReference) !== suppliedTxRef) {
+      throw new Error('Transaction reference does not match this payment');
     }
     const paymentStatus = String(verified.paymentStatus ?? 'PENDING').toUpperCase();
     const amountPaid = Number(verified.amountPaid ?? 0);
@@ -387,8 +454,37 @@ Deno.serve(async (req) => {
       return ok({ paid: false, paymentStatus: 'PARTIALLY_PAID' });
     }
 
-    // 3. Paid. Create the escrow — unless the item is gone, in which case
-    // the buyer gets a full refund (step 4).
+    // 3. Paid. Claim the checkout row FIRST (pending → processing) before
+    // touching the product or the escrow. If another run already claimed
+    // it, this touches 0 rows and we return that run's outcome instead of
+    // acting twice — so a concurrent run can never leave an orphan escrow
+    // behind a refund. updated_at is stamped here so the stale-processing
+    // re-entry above measures from the claim, not from row creation.
+    const { data: claimedRow } = await supabase
+      .from('transactions')
+      .update({
+        status: 'processing',
+        metadata: { ...meta, monnify_transaction_reference: monnifyTxRef },
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', row.id)
+      .eq('status', 'pending')
+      .select('id');
+    if (!claimedRow || claimedRow.length === 0) {
+      const { data: fresh } = await supabase.from('transactions').select('status, metadata').eq('id', row.id).single();
+      if (fresh?.status === 'successful') {
+        return ok({
+          success: true,
+          already: true,
+          reference: fresh.metadata?.escrow_reference ?? paymentReference,
+          total_charge: totalCharge,
+          seller_net: sellerNet,
+        });
+      }
+      if (fresh?.status === 'failed') return ok({ refunded: true, already: true });
+      return ok({ paid: false, error: 'Payment is being processed by another run' }, 409);
+    }
+
     const { data: product } = await supabase
       .from('products')
       .select('id, title, status, images')
@@ -407,13 +503,14 @@ Deno.serve(async (req) => {
     if (existingEscrow) {
       // An escrow row only exists when the product was claimed for this
       // payment (the claim runs before the insert below), so this is ours.
-      // Claim this row now — only the run that actually claims it notifies:
-      // a previous run crashed after creating the escrow but before
-      // claiming it, so no notification was sent yet.
+      // Mark this row successful now — only if it is still processing
+      // (it is ours: we claimed it above). A previous run crashed after
+      // creating the escrow but before marking it, so no notification
+      // was sent yet — notify here.
       const { data: claimedExisting } = await supabase.from('transactions').update({
         status: 'successful',
-        metadata: { ...meta, escrow_created: true, escrow_reference: existingEscrow.reference },
-      }).eq('id', row.id).eq('status', 'pending').select('id');
+        metadata: { ...meta, monnify_transaction_reference: monnifyTxRef, escrow_created: true, escrow_reference: existingEscrow.reference },
+      }).eq('id', row.id).eq('status', 'processing').select('id');
       let notifiedExisting: boolean | undefined;
       if (claimedExisting && claimedExisting.length > 0 && product) {
         notifiedExisting = await notifyEscrowParties(supabase, supabaseUrl, supabaseKey, {
@@ -426,7 +523,7 @@ Deno.serve(async (req) => {
         });
         if (notifiedExisting) {
           await supabase.from('transactions').update({
-            metadata: { ...meta, escrow_created: true, escrow_reference: existingEscrow.reference, notified: true },
+            metadata: { ...meta, monnify_transaction_reference: monnifyTxRef, escrow_created: true, escrow_reference: existingEscrow.reference, notified: true },
           }).eq('id', row.id);
         }
       }
@@ -443,7 +540,7 @@ Deno.serve(async (req) => {
     const itemGone = !product || product.status === 'SOLD';
     if (itemGone) {
       // Item is gone — full refund (total + gateway fee) to the wallet.
-      return await refundBuyer(supabase, row, meta, gatewayTotal, 'item_sold');
+      return await refundBuyer(supabase, row, meta, gatewayTotal, 'item_sold', monnifyTxRef);
     }
 
     // Claim the item FIRST (only if it is still for sale). If another buyer
@@ -455,7 +552,7 @@ Deno.serve(async (req) => {
       .neq('status', 'SOLD')
       .select('id');
     if (!sold || sold.length === 0) {
-      return await refundBuyer(supabase, row, meta, gatewayTotal, 'item_sold');
+      return await refundBuyer(supabase, row, meta, gatewayTotal, 'item_sold', monnifyTxRef);
     }
 
     // L10 (same as process-escrow): random ref, not Date-based — two
@@ -493,22 +590,24 @@ Deno.serve(async (req) => {
         monnify_transaction_reference: monnifyTxRef,
       },
     });
-    // If this insert fails after the product was marked SOLD, the error is
-    // loud (500 → the caller retries) and the retry refunds the buyer; the
-    // listing stays SOLD and the seller re-lists. The money is always safe.
-    if (escrowError) throw new Error(`Failed to record escrow: ${escrowError.message}`);
+    // If this insert fails after the product was marked SOLD, restore the
+    // product and refund the buyer — the money is always safe.
+    if (escrowError) {
+      await supabase.from('products').update({ status: 'ACTIVE' }).eq('id', product.id).eq('status', 'SOLD');
+      return await refundBuyer(supabase, row, meta, gatewayTotal, 'escrow_failed', monnifyTxRef);
+    }
 
-    // Claim the checkout row — only if it is still pending. If another run
-    // claimed it first, this update touches 0 rows and we return that run's
-    // outcome instead of acting twice.
+    // Mark the checkout row successful — only if it is still processing
+    // (it is ours: we claimed it above). If this touches 0 rows, another
+    // run already decided it; return that run's outcome.
     const { data: claimed } = await supabase
       .from('transactions')
       .update({
         status: 'successful',
-        metadata: { ...meta, escrow_created: true, escrow_reference: orderRef },
+        metadata: { ...meta, monnify_transaction_reference: monnifyTxRef, escrow_created: true, escrow_reference: orderRef },
       })
       .eq('id', row.id)
-      .eq('status', 'pending')
+      .eq('status', 'processing')
       .select('id');
     if (!claimed || claimed.length === 0) {
       const { data: fresh } = await supabase.from('transactions').select('status, metadata').eq('id', row.id).single();
@@ -541,7 +640,7 @@ Deno.serve(async (req) => {
     });
     if (notified) {
       await supabase.from('transactions').update({
-        metadata: { ...meta, escrow_created: true, escrow_reference: orderRef, notified: true },
+        metadata: { ...meta, monnify_transaction_reference: monnifyTxRef, escrow_created: true, escrow_reference: orderRef, notified: true },
       }).eq('id', row.id);
     }
 
@@ -558,12 +657,12 @@ Deno.serve(async (req) => {
 /** Marks the checkout 'failed' (exactly once) and returns the full amount
  *  the buyer paid — total + gateway fee — to their Vendi wallet, with a
  *  refund row. The buyer gets the item OR the money back, never both. */
-async function refundBuyer(supabase: any, row: any, meta: any, gatewayTotal: number, reason: string) {
+async function refundBuyer(supabase: any, row: any, meta: any, gatewayTotal: number, reason: string, monnifyTxRef: string) {
   const { data: claimed } = await supabase
     .from('transactions')
-    .update({ status: 'failed', metadata: { ...meta, failure_reason: reason } })
+    .update({ status: 'failed', metadata: { ...meta, monnify_transaction_reference: monnifyTxRef, failure_reason: reason } })
     .eq('id', row.id)
-    .eq('status', 'pending')
+    .in('status', ['pending', 'processing'])
     .select('id');
   if (!claimed || claimed.length === 0) {
     const { data: fresh } = await supabase.from('transactions').select('status, metadata').eq('id', row.id).single();
