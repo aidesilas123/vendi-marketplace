@@ -34,7 +34,7 @@ begin
       and t.relname = 'admin_threads'
       and c.contype = 'u'
       and c.conkey::int[] = (
-        select array_agg(a.attnum order by a.attnum)
+        select array_agg(a.attnum order by a.attnum)::int[]
         from pg_attribute a
         where a.attrelid = t.oid
           and a.attname in ('admin_id', 'user_id')
