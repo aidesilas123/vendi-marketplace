@@ -34,5 +34,13 @@
 -keep class com.google.firebase.** { *; }
 -keep class com.google.android.gms.** { *; }
 
+# R8 missing-class fix (release build failed 2026-12-05 in minifyReleaseWithR8):
+# firebase-installations-ktx references com.google.firebase.ktx.Firebase
+# (firebase-common-ktx), which is not on the classpath. The app uses the
+# Java Firebase APIs (FCM, Google Sign-In), never the Kotlin extensions, so
+# this class is never loaded at runtime. -dontwarn silences R8's
+# missing-class error; -keep above cannot, it only keeps classes that exist.
+-dontwarn com.google.firebase.ktx.Firebase
+
 # Keep line numbers for release stack traces (does not keep source names).
 -keepattributes SourceFile,LineNumberTable
