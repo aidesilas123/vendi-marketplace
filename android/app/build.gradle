@@ -28,14 +28,40 @@ android {
             keyAlias 'androiddebugkey'
             keyPassword 'android'
         }
+        // L11 — release signing comes ONLY from environment variables
+        // (GitHub secrets in CI: VENDI_KEYSTORE_FILE, VENDI_KEYSTORE_PASSWORD,
+        // VENDI_KEY_ALIAS, VENDI_KEY_PASSWORD). The release keystore is NEVER
+        // committed to the repo. The block is created only when
+        // VENDI_KEYSTORE_FILE is set, so a local build without the secrets
+        // still works — it produces an UNSIGNED release APK instead of
+        // failing. In CI, set the four secrets and the release build signs.
+        // The debug keystore above stays for debug builds only.
+        if (System.getenv("VENDI_KEYSTORE_FILE")) {
+            release {
+                storeFile file(System.getenv("VENDI_KEYSTORE_FILE"))
+                storePassword System.getenv("VENDI_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("VENDI_KEY_ALIAS")
+                keyPassword System.getenv("VENDI_KEY_PASSWORD")
+            }
+        }
     }
     buildTypes {
         debug {
             signingConfig signingConfigs.debug
         }
         release {
-            minifyEnabled false
+            // L11 — was minifyEnabled false; CI was effectively shipping a
+            // debug build. Release now minifies + shrinks (see
+            // proguard-rules.pro for the Capacitor / WebView keep rules).
+            // TEST the release build on a device before shipping: R8 can
+            // strip reflective code, and a broken release build is worse
+            // than an unminified one.
+            minifyEnabled true
+            shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            if (signingConfigs.findByName("release")) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 }

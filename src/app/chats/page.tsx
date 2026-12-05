@@ -76,6 +76,7 @@ import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallba
 import { useRouter, useSearchParams } from 'next/navigation';
 import useSWR, { mutate as globalMutate } from 'swr';
 import { supabase } from '@/lib/supabase';
+import { uploadMedia, uploadMediaDataUri } from '@/lib/uploadMedia';
 import { getCachedMessages, putCachedMessages, getCachedPartner, putCachedPartner, getOutbox, putOutbox, deleteOutbox, getCachedInbox, putCachedInbox } from '@/lib/localCache';
 import { notify } from '@/lib/notify';
 import { showGlobalToast } from '@/shared/Toast/Toast';
@@ -2026,15 +2027,13 @@ function DealRoomChat() {
       if (typeof msg.media_url === 'string' && msg.media_url.startsWith('https://')) {
         mediaUrl = msg.media_url; // upload already finished — just re-save
       } else if (msg._localDataUri) {
-        const { cloudName: retryCloud, uploadPreset: retryPreset } = getCloudinaryConfig();
-        const formData = new FormData();
-        formData.append('file', msg._localDataUri);
-        formData.append('upload_preset', retryPreset);
-        formData.append('resource_type', 'auto');
-        const uploaded = await uploadToCloudinaryWithProgress(formData, retryCloud, (pct) => {
-          setUploadProgress((prev) => ({ ...prev, [tempId]: pct }));
+        // Retry the upload through upload-media (never straight to
+        // Cloudinary) — same path as a fresh send.
+        mediaUrl = await uploadMediaDataUri(msg._localDataUri, {
+          onProgress: (pct) => {
+            setUploadProgress((prev) => ({ ...prev, [tempId]: pct }));
+          },
         });
-        mediaUrl = uploaded?.secure_url;
         clearUploadProgress(tempId);
       } else if (msg._localBlob) {
         const freshUrl = URL.createObjectURL(msg._localBlob);
@@ -2063,51 +2062,12 @@ function DealRoomChat() {
     }
   };
 
-  // Cloudinary config: the cloud name + unsigned preset must come from env.
-  // There is deliberately NO hardcoded fallback — a missing value fails
-  // closed with a clear error instead of silently uploading to a shared
-  // preset anyone can use.
-  const getCloudinaryConfig = (): { cloudName: string; uploadPreset: string } => {
-    const cloudName = process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME;
-    const uploadPreset = process.env.NEXT_PUBLIC_CLOUDINARY_UPLOAD_PRESET;
-    if (!cloudName || !uploadPreset) {
-      throw new Error('Photo uploads are not set up yet. Please try again later.');
-    }
-    return { cloudName, uploadPreset };
-  };
-
-  // --- Upload helper with REAL progress (fetch() cannot report upload
-  // progress for FormData bodies — XMLHttpRequest can, via xhr.upload). ---
-  const uploadToCloudinaryWithProgress = (
-    formData: FormData,
-    cloudName: string | undefined,
-    onProgress: (pct: number) => void,
-    resourceType: 'auto' | 'video' | 'image' = 'auto'
-  ): Promise<any> => {
-    return new Promise((resolve, reject) => {
-      const finalCloud = cloudName || process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME;
-      if (!finalCloud) {
-        reject(new Error('Photo uploads are not set up yet. Please try again later.'));
-        return;
-      }
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', `https://api.cloudinary.com/v1_1/${finalCloud}/${resourceType}/upload`);
-      xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
-      };
-      xhr.onload = () => {
-        try {
-          const data = JSON.parse(xhr.responseText);
-          if (xhr.status >= 200 && xhr.status < 300) resolve(data);
-          else reject(new Error(data?.error?.message || 'Cloudinary upload failed'));
-        } catch (err) {
-          reject(new Error('Could not parse Cloudinary response'));
-        }
-      };
-      xhr.onerror = () => reject(new Error('Network error during upload'));
-      xhr.send(formData);
-    });
-  };
+  // All chat uploads go through the upload-media edge function (see
+  // src/lib/uploadMedia.ts) — the server owns the Cloudinary preset and
+  // checks the file type. There is deliberately NO client-side Cloudinary
+  // config here anymore: a missing server setup fails closed with a clear
+  // error from the edge function instead of silently uploading to a
+  // shared preset anyone can use.
 
   const clearUploadProgress = (tempId: string) => {
     setUploadProgress((prev) => {
@@ -2144,13 +2104,6 @@ function DealRoomChat() {
       showError('File Too Large', `That ${msgType === 'image' ? 'photo' : 'video'} is larger than ${maxBytes / (1024 * 1024)}MB.`);
       return;
     }
-    let cloudConfig: { cloudName: string; uploadPreset: string };
-    try {
-      cloudConfig = getCloudinaryConfig();
-    } catch (err: any) {
-      showError('Upload Unavailable', err?.message || 'Photo uploads are not set up yet.');
-      return;
-    }
     const tempId = `temp_${msgType}_${Date.now()}`;
     const replyMeta = buildReplyMeta();
     const finalContent = caption ? caption : (msgType === 'video' ? "Video message" : "Photo");
@@ -2176,16 +2129,15 @@ function DealRoomChat() {
       // after it) fails on a slow network, resend re-uploads from here
       // instead of asking the user to pick the file again.
       setOptimisticMsgs((prev) => prev.map((m) => m.id === tempId ? { ...m, _localDataUri: dataUri } : m));
-      const formData = new FormData();
-      formData.append('file', dataUri);
-      formData.append('upload_preset', cloudConfig.uploadPreset);
-      formData.append('resource_type', 'auto');
-      const uploadData = await uploadToCloudinaryWithProgress(formData, cloudConfig.cloudName, (pct) => {
-        setUploadProgress((prev) => ({ ...prev, [tempId]: pct }));
+      // Upload through upload-media (never straight to Cloudinary).
+      const mediaUrl = await uploadMediaDataUri(dataUri, {
+        onProgress: (pct) => {
+          setUploadProgress((prev) => ({ ...prev, [tempId]: pct }));
+        },
       });
       const { data: savedMsg, error } = await supabase.from('messages').insert({
         ...messageRoomColumns(), sender_id: currentUser.id, receiver_id: partnerId,
-        content: finalContent, media_url: uploadData.secure_url, message_type: msgType, status: 'sent',
+        content: finalContent, media_url: mediaUrl, message_type: msgType, status: 'sent',
         ...replyMeta
       }).select().single();
       if (!error && savedMsg) {
@@ -2649,31 +2601,15 @@ function DealRoomChat() {
       if (!voiceMime.startsWith('audio/')) throw new Error('That recording is not an audio file.');
       const voiceBytes = Math.floor(((dataUri.split(',')[1]?.length ?? 0) * 3) / 4);
       if (voiceBytes > 10 * 1024 * 1024) throw new Error('That voice note is larger than 10MB.');
-      const { cloudName, uploadPreset } = getCloudinaryConfig();
-      const formData = new FormData();
-
-      // Convert base64 dataUri to Blob for robust Android APK uploads
-      try {
-        const [header, base64] = dataUri.split(',');
-        const mime = header.match(/:(.*?);/)?.[1] || 'audio/aac';
-        const byteCharacters = atob(base64);
-        const byteNumbers = new Array(byteCharacters.length);
-        for (let i = 0; i < byteCharacters.length; i++) {
-          byteNumbers[i] = byteCharacters.charCodeAt(i);
-        }
-        const byteArray = new Uint8Array(byteNumbers);
-        const blob = new Blob([byteArray], { type: mime });
-        formData.append('file', blob, 'voicenote.m4a');
-      } catch {
-        formData.append('file', dataUri);
-      }
-
-      formData.append('upload_preset', uploadPreset);
-      formData.append('resource_type', 'video');
-      const uploadData = await uploadToCloudinaryWithProgress(formData, cloudName, (pct) => {
-        setUploadProgress((prev) => ({ ...prev, [tempId]: pct }));
-      }, 'video');
-      await finalizeVoiceNote(uploadData.secure_url, tempId, duration, replyMeta);
+      // Upload through upload-media (never straight to Cloudinary). The
+      // server sniffs the audio bytes and stores it as a video resource,
+      // the same way Cloudinary handled it before.
+      const url = await uploadMediaDataUri(dataUri, {
+        onProgress: (pct) => {
+          setUploadProgress((prev) => ({ ...prev, [tempId]: pct }));
+        },
+      });
+      await finalizeVoiceNote(url, tempId, duration, replyMeta);
     } catch (error: any) {
       failVoiceNote(tempId, error);
     } finally {
@@ -2686,16 +2622,13 @@ function DealRoomChat() {
       // Validate before uploading: audio only, 10MB cap.
       if (!mimeType.startsWith('audio/')) throw new Error('That recording is not an audio file.');
       if (blob.size > 10 * 1024 * 1024) throw new Error('That voice note is larger than 10MB.');
-      const { cloudName, uploadPreset } = getCloudinaryConfig();
-      const ext = mimeType.includes('mp4') ? 'm4a' : mimeType.includes('ogg') ? 'ogg' : 'webm';
-      const formData = new FormData();
-      formData.append('file', blob, `voicenote.${ext}`);
-      formData.append('upload_preset', uploadPreset);
-      formData.append('resource_type', 'video');
-      const uploadData = await uploadToCloudinaryWithProgress(formData, cloudName, (pct) => {
-        setUploadProgress((prev) => ({ ...prev, [tempId]: pct }));
-      }, 'video');
-      await finalizeVoiceNote(uploadData.secure_url, tempId, duration, replyMeta);
+      // Upload through upload-media (never straight to Cloudinary).
+      const url = await uploadMedia(blob, {
+        onProgress: (pct) => {
+          setUploadProgress((prev) => ({ ...prev, [tempId]: pct }));
+        },
+      });
+      await finalizeVoiceNote(url, tempId, duration, replyMeta);
     } catch (error: any) {
       failVoiceNote(tempId, error);
     } finally {

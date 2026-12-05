@@ -4,11 +4,33 @@
 // confirmation email. The form calls this instead of inserting directly,
 // so the confirmation email is sent server-side in the same step.
 //
-// POST { email, institution } with the anon key (verify_jwt = true, the
-// default — the anon key is a valid JWT). The row is inserted server-side
-// with the service role, so it works even when the browser has a stale
-// admin session (the direct anon insert failed with 401 "JWT expired"
-// when a session had expired).
+// POST { email, institution }.
+//
+// JWT POSTURE — CORRECTED 2026-12-04 (audit M-26): the header used to
+// claim `verify_jwt = true`, but supabase/config.toml has
+// [functions.waitlist-join] verify_jwt = false, so this endpoint is
+// UNAUTHENTICATED — anyone on the internet can call it with no token
+// at all. That is deliberate (a logged-out landing-page form cannot
+// present a user JWT), and it is exactly why the defences below exist:
+// the per-IP rate limit and the institution allowlist are the access
+// control here, not a JWT. Do not "fix" this by flipping verify_jwt
+// to true without also giving the landing-page form a token to send —
+// the form would break. The row is inserted server-side with the
+// service role; the waitlist table has NO client policies
+// (supabase_notes/waitlist.sql), so the function is the only write path.
+//
+// Defences (audit M-26 — the function used to be an unauthenticated
+// email-sending oracle: unlimited distinct addresses each triggered a
+// Vendi-branded Brevo email, 300/day free, plus unbounded table growth):
+//   1. Per-IP rate limit, fail closed: 5 joins per IP per hour, via
+//      the check_rate_limit RPC (same helper as reconcile-withdrawals).
+//      The RPC takes a uuid, so the IP is hashed to a deterministic
+//      uuid (SHA-256, first 16 bytes) — the IP itself is never stored.
+//      A limiter error fails CLOSED (503): a broken limiter must not
+//      silently allow unlimited joins.
+//   2. Institution allowlist: 'abu' only, for now. 'buk' / 'bsu' join
+//      the list when their landing pages go live — add them here (and
+//      in the allowlist below) at that point, not before.
 //
 // Setup:
 //   1. In Brevo, Settings → SMTP & API → API Keys, generate an API key
@@ -26,6 +48,8 @@
 //   { success: true, already: true } — email already on the list for
 //     this institution; no new row, no second email.
 //   { success: false, error: 'invalid_email' } — bad email format.
+//   429 — this IP has joined 5 times in the last hour.
+//   503 — the rate-limit check itself failed (fail closed).
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const corsHeaders = {
@@ -53,6 +77,57 @@ class UserError extends Error {
 
 function isValidEmail(value: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+}
+
+// Institutions with a live landing page. 'abu' only for now — 'buk' /
+// 'bsu' join when their pages go live. Anything else is rejected, so a
+// caller cannot mint waitlist rows (and confirmation emails) for an
+// institution Vendi has not launched.
+const ALLOWED_INSTITUTIONS = ['abu'];
+
+// Per-IP rate limit (audit M-26): 5 joins per IP per hour. Fail closed
+// on a limiter error (503) — a broken limiter must not silently allow
+// unlimited joins (same pattern as reconcile-withdrawals).
+const RATE_LIMIT_PER_HOUR = 5;
+const RATE_LIMIT_FN = 'waitlist-join';
+
+/** Deterministic uuid for a string (here: the client IP). check_rate_limit
+ * takes a uuid, and the IP itself must never be stored — SHA-256 the
+ * namespaced value and format the first 16 bytes as a uuid. */
+async function uuidFromString(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+/** Client IP: first hop of X-Forwarded-For (Supabase sets it), else
+ * CF-Connecting-IP, else 'unknown' (all such callers share one bucket —
+ * still rate-limited, just together). */
+function clientIp(req: Request): string {
+  const forwarded = req.headers.get('x-forwarded-for');
+  if (forwarded) {
+    const first = forwarded.split(',')[0]?.trim();
+    if (first) return first;
+  }
+  const cf = req.headers.get('cf-connecting-ip')?.trim();
+  if (cf) return cf;
+  return 'unknown';
+}
+
+/** Atomic rate-limit check (check_rate_limit RPC): counts AND records the
+ * call in one database transaction, serialized per (user, fn) by an
+ * advisory lock. Throws on a DB error (fail closed); returns false when
+ * the IP is over the limit. */
+async function checkRateLimit(req: Request): Promise<boolean> {
+  const bucketId = await uuidFromString(`waitlist-join:${clientIp(req)}`);
+  const { data, error } = await supabase.rpc('check_rate_limit', {
+    p_user_id: bucketId,
+    p_fn: RATE_LIMIT_FN,
+    p_limit: RATE_LIMIT_PER_HOUR,
+    p_window_minutes: 60,
+  });
+  if (error) throw new Error(`Rate-limit check failed: ${error.message}`);
+  return data === true;
 }
 
 // ABU only, written straight for Abusites — short and plain.
@@ -120,6 +195,24 @@ Deno.serve(async (req) => {
     const institution = String(body.institution ?? '').trim().toLowerCase();
     if (!isValidEmail(email)) throw new UserError('invalid_email', 400);
     if (!institution) throw new UserError('institution is required', 400);
+    if (!ALLOWED_INSTITUTIONS.includes(institution)) {
+      throw new UserError('institution is not open yet', 400);
+    }
+
+    // Rate-limit AFTER validation, so malformed requests do not burn
+    // quota — but BEFORE the insert + email send, which is the cost
+    // being protected. Fail closed: a limiter error is a 503, an
+    // over-limit IP gets a 429 with no row and no email.
+    let allowed: boolean;
+    try {
+      allowed = await checkRateLimit(req);
+    } catch (e) {
+      console.error('[waitlist-join] rate-limit check failed', e);
+      return json({ success: false, error: 'Something went wrong — please try again.' }, 503);
+    }
+    if (!allowed) {
+      return json({ success: false, error: 'Too many signups — please try again later.' }, 429);
+    }
 
     const { error } = await supabase
       .from('waitlist')

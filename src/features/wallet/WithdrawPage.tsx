@@ -6,6 +6,7 @@
 // Full-screen withdraw flow:
 //   form  → pick a bank (live Flutterwave bank list) → account name is verified automatically
 //   pin   → create / confirm / verify the 4-digit transaction PIN
+//   otp   → first-time PIN set only: a code sent to the user's email, verified by manage-pin
 //   success → receipt with "Share as image"
 //
 // Alerts use the shared toast (showGlobalToast), so <GlobalToastHost /> must be in app/layout.tsx.
@@ -28,10 +29,13 @@ import { useBanks, type Bank, type Wallet } from './useWallet';
 import { callEdge, friendlyError } from './walletApi';
 import { formatNaira, type WalletTx } from './txUtils';
 import { showGlobalToast } from '@/shared/Toast/Toast';
+import { supabase } from '@/lib/supabase';
 
 const MIN_WITHDRAWAL = 100;
 const MAX_WITHDRAWAL = 500000; // Aide's number (2026-11-12); keep in sync with process-withdrawal and initiate-withdrawal.sql
 const QUICK_AMOUNTS = [1000, 5000, 10000];
+const OTP_RESEND_SECONDS = 60; // Supabase enforces a 60s resend cooldown; the button mirrors it
+const OTP_MIN_DIGITS = 6; // Supabase email codes are 6 digits, but accept up to 8
 
 type Step = 'form' | 'pin' | 'success';
 type PinMode = 'create' | 'confirm' | 'verify';
@@ -212,6 +216,22 @@ export default function WithdrawPage({
   const [processing, setProcessing] = useState(false);
   const [receipt, setReceipt] = useState<WalletTx | null>(null);
 
+  // First-time PIN set only: the server (manage-pin 'set' with no existing
+  // PIN) also needs an email OTP on top of the JWT. The confirmed new PIN
+  // waits in tempPin while the code is entered; PIN change and PIN verify
+  // never touch this state.
+  const [awaitingOtp, setAwaitingOtp] = useState(false);
+  const [otpCode, setOtpCode] = useState('');
+  const [otpEmail, setOtpEmail] = useState('');
+  const [resendIn, setResendIn] = useState(0);
+
+  // Resend countdown: ticks down once a second until it reaches 0.
+  useEffect(() => {
+    if (resendIn <= 0) return;
+    const t = setTimeout(() => setResendIn((s) => s - 1), 1000);
+    return () => clearTimeout(t);
+  }, [resendIn]);
+
   // Idempotency key for the current withdrawal attempt. One key per attempt
   // (amount + account + bank): a retried submit sends the same key, so the
   // server returns the original row instead of taking the money twice.
@@ -283,20 +303,49 @@ export default function WithdrawPage({
 
     setPin('');
     setTempPin('');
+    setAwaitingOtp(false);
+    setOtpCode('');
     setPinMode(wallet.pin_set || pinMode === 'verify' ? 'verify' : 'create');
     setStep('pin');
   };
 
   /* ------------------------------ PIN handlers ---------------------------- */
 
-  const submitWithdrawal = async (code: string, isNewPin: boolean) => {
+  // Sends the first-time PIN email OTP to the signed-in user's own email.
+  // Returns true when the code was sent. Shows the error and returns false
+  // when there is no email on the account or the send fails, so the caller
+  // never reaches manage-pin without a code to check.
+  const sendPinOtp = async (): Promise<boolean> => {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    const email = session?.user?.email;
+    if (!email) {
+      showGlobalToast('We could not find the email on your account. Sign out and sign in again, then try again.', 'error');
+      return false;
+    }
+    const { error } = await supabase.auth.signInWithOtp({ email, options: { shouldCreateUser: false } });
+    if (error) {
+      showGlobalToast(error.message || 'Could not send the verification code. Try again.', 'error');
+      return false;
+    }
+    setOtpEmail(email);
+    setResendIn(OTP_RESEND_SECONDS);
+    return true;
+  };
+
+  const submitWithdrawal = async (code: string, isNewPin: boolean, otp?: string) => {
     if (!bank) return;
     setProcessing(true);
     try {
       if (isNewPin) {
-        await callEdge('manage-pin', { action: 'set', pin: code });
+        // First-time PIN set: the server also checks the email OTP. `otp`
+        // is undefined for a PIN change, and JSON.stringify drops it, so
+        // the call stays exactly as before in that case.
+        await callEdge('manage-pin', { action: 'set', pin: code, otp });
         setPinMode('verify'); // PIN now exists; any retry should verify instead of create
         setTempPin('');
+        setAwaitingOtp(false);
       }
       // The PIN is verified on the server inside process-withdrawal
       const res = await callEdge<{ transaction: WalletTx; status?: string }>('process-withdrawal', {
@@ -328,8 +377,13 @@ export default function WithdrawPage({
       setStep('success');
       onCompleted();
     } catch (e) {
+      // callEdge throws the server's own error message (manage-pin 400/429
+      // included), so the user sees the real reason, e.g. a wrong code.
       showGlobalToast(friendlyError(e, 'Withdrawal failed. Please try again.'), 'error');
       setPin('');
+      // A failed OTP stays on the code screen so the user can try again
+      // (or resend); a failed PIN verify goes back to the keypad as before.
+      if (isNewPin) setOtpCode('');
     } finally {
       setProcessing(false);
     }
@@ -350,10 +404,35 @@ export default function WithdrawPage({
         setPinMode('create');
         return;
       }
-      await submitWithdrawal(code, true);
+      // First-time PIN: the server needs an email OTP before it will set
+      // the PIN. Send the code first; the confirmed PIN waits in tempPin
+      // until the user types the code in.
+      setProcessing(true);
+      const sent = await sendPinOtp();
+      setProcessing(false);
+      if (!sent) return; // error already shown; stay on the confirm screen
+      setOtpCode('');
+      setAwaitingOtp(true);
       return;
     }
     await submitWithdrawal(code, false);
+  };
+
+  // Verifies the email code for a first-time PIN set, then submits the
+  // withdrawal with the confirmed PIN from tempPin.
+  const handleOtpVerify = async () => {
+    const code = otpCode.trim();
+    if (code.length < OTP_MIN_DIGITS) {
+      showGlobalToast('Enter the code sent to your email', 'error');
+      return;
+    }
+    if (processing || !tempPin) return;
+    await submitWithdrawal(tempPin, true, code);
+  };
+
+  const handleOtpResend = async () => {
+    if (resendIn > 0 || processing) return;
+    await sendPinOtp();
   };
 
   const pressDigit = (d: string) => {
@@ -388,6 +467,14 @@ export default function WithdrawPage({
         onBack={(close) => {
           if (processing) return;
           if (step === 'pin') {
+            if (awaitingOtp) {
+              // Back to the PIN confirm screen; the confirmed PIN is still in tempPin.
+              setAwaitingOtp(false);
+              setOtpCode('');
+              setPin('');
+              setPinMode('confirm');
+              return;
+            }
             setPin('');
             setStep('form');
           } else {
@@ -532,10 +619,54 @@ export default function WithdrawPage({
               {bank?.name} · {accountNumber}
             </p>
 
-            <h3 className="mt-12 text-lg font-black">{pinTitle}</h3>
-            <p className="mt-2 text-sm text-gray-500 dark:text-gray-400">{pinHint}</p>
+            {awaitingOtp ? (
+              <>
+                <h3 className="mt-12 text-lg font-black">Check your email</h3>
+                <p className="mt-2 text-sm text-gray-500 dark:text-gray-400">
+                  We sent a verification code to <span className="font-bold text-gray-900 dark:text-white">{otpEmail}</span>.
+                  Enter it to set your PIN.
+                </p>
+                <div className="mt-10 w-full">
+                  <label className="mb-3 block text-left text-xs font-semibold text-gray-500 dark:text-gray-400">
+                    Verification code
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    value={otpCode}
+                    onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                    placeholder="000000"
+                    aria-label="Verification code"
+                    autoComplete="one-time-code"
+                    className={`h-16 w-full rounded-2xl bg-gray-200/60 px-4 text-center text-lg font-semibold tracking-[0.5em] outline-none dark:bg-white/10 ${ORANGE_BORDER} ${ORANGE_FOCUS}`}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleOtpVerify()}
+                  disabled={otpCode.trim().length < OTP_MIN_DIGITS || processing}
+                  className="mt-8 h-16! min-h-16! w-full rounded-full! border-none! bg-orange-500! px-6! py-0! text-lg! font-black! text-white! shadow-[0_8px_30px_rgb(249,115,22,0.3)]! transition-all hover:bg-orange-600! disabled:bg-gray-300! disabled:shadow-none! dark:disabled:bg-gray-800!"
+                >
+                  Verify and withdraw
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleOtpResend()}
+                  disabled={resendIn > 0 || processing}
+                  className={`${FLAT_BTN} mt-5 text-sm font-bold text-orange-500 disabled:opacity-40`}
+                >
+                  {resendIn > 0 ? `Resend code in ${resendIn}s` : 'Resend code'}
+                </button>
+              </>
+            ) : (
+              <>
+                <h3 className="mt-12 text-lg font-black">{pinTitle}</h3>
+                <p className="mt-2 text-sm text-gray-500 dark:text-gray-400">{pinHint}</p>
 
-            <PinPad pin={pin} onDigit={pressDigit} onBackspace={() => { if (!processing) setPin((p) => p.slice(0, -1)); }} />
+                <PinPad pin={pin} onDigit={pressDigit} onBackspace={() => { if (!processing) setPin((p) => p.slice(0, -1)); }} />
+              </>
+            )}
           </div>
         )}
 

@@ -340,6 +340,27 @@ Deno.serve(async (req) => {
     } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
     if (authError || !user) return json({ error: 'Unauthorized access' }, 401);
 
+    // M-27: fail-closed per-user rate limit (10/hour). A limiter outage
+    // is a 503, never an open door — unlimited withdrawal attempts must
+    // not be possible while the limiter is down.
+    let rlAllowed: boolean;
+    try {
+      const { data: rlData, error: rlError } = await supabase.rpc('check_rate_limit', {
+        p_user_id: user.id,
+        p_fn: 'process-withdrawal',
+        p_limit: 10,
+        p_window_minutes: 60,
+      });
+      if (rlError) throw rlError;
+      rlAllowed = rlData === true;
+    } catch (e) {
+      console.error('[process-withdrawal] rate-limit check failed:', e);
+      return json({ error: 'Withdrawals are temporarily unavailable. Please try again shortly.' }, 503);
+    }
+    if (!rlAllowed) {
+      return json({ error: 'Too many withdrawal attempts. Please try again later.' }, 429);
+    }
+
     // 2. Validate input — amounts are never silently rounded. A request for
     //    ₦100.999 must be rejected, not quietly changed to ₦101.00.
     //    Validate the DECIMAL STRING first: Number('1e3') is 1000 and
@@ -363,7 +384,7 @@ Deno.serve(async (req) => {
     const accountName = String(body.accountName ?? '').trim();
     const pin = String(body.pin ?? '');
     const idempotencyKey = String(body.idempotencyKey ?? '').trim();
-    // Payout provider: 'flutterwave' (default — the app always sends
+    // H-14: payout provider: 'flutterwave' (default — the app always sends
     // 'flutterwave'; Monnify is no longer offered). 'monnify' is still
     // accepted so an older pending row or direct call keeps working.
     // Anything else is rejected: an unknown provider must never fall
@@ -548,9 +569,10 @@ Deno.serve(async (req) => {
     //    the operation), and providerFee (the fee the provider charged).
     let transferData: any = null;
     let transferOk = false;
-    // The HTTP status of the transfer create call. The immediate-refund
-    // exception below requires a 4xx: a 5xx error envelope looks identical
-    // but the transfer may have been created, so it must stay pending.
+    // H-13: the HTTP status of the transfer create call. The
+    // immediate-refund exception below requires a 4xx: a 5xx error
+    // envelope looks identical but the transfer may have been created,
+    // so it must stay pending.
     let transferHttpStatus = 0;
     let providerStatus = '';
     let requestSuccessful = false;

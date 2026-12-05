@@ -23,9 +23,14 @@
 // provider 'flutterwave') → if there is no row, or the row is already
 // successful, answer 200 (nothing to do, and Flutterwave must not retry)
 // → a failed row is routed to the reconcile (the buyer may have paid
-// after closing the checkout) → otherwise call the reconcile for the
-// row's kind (fee rows go to flutterwave-fee-reconcile, checkout rows to
-// flutterwave-checkout-reconcile) with the service role key.
+// after closing the checkout) → a 'processing' row is skipped (another
+// run owns it; answering 200 avoids a retry storm) → otherwise call the
+// reconcile for the row's kind (fee rows go to
+// flutterwave-fee-reconcile, checkout rows to
+// flutterwave-checkout-reconcile) with the service role key → only a
+// TERMINAL reconcile outcome is treated as processed (N-M1): a
+// paid:false / not-started / still-pending answer throws so Flutterwave
+// retries the event later instead of the payment being dropped.
 //
 // Response codes: 200 once the event has been handled (or ignored), so
 // Flutterwave stops retrying. 500 only on a genuine server error — a
@@ -51,6 +56,30 @@ function constantTimeEqual(a: string, b: string): boolean {
     diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
   return diff === 0;
+}
+
+/** Deterministic uuid for a string (here: the client IP). check_rate_limit
+ * takes a uuid, and the IP itself must never be stored — SHA-256 the
+ * namespaced value and format the first 16 bytes as a uuid. Same pattern
+ * as waitlist-join. */
+async function uuidFromString(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+/** Client IP: first hop of X-Forwarded-For (Supabase sets it), else
+ * CF-Connecting-IP, else 'unknown' (all such callers share one bucket —
+ * still rate-limited, just together). */
+function clientIp(req: Request): string {
+  const forwarded = req.headers.get('x-forwarded-for');
+  if (forwarded) {
+    const first = forwarded.split(',')[0]?.trim();
+    if (first) return first;
+  }
+  const cf = req.headers.get('cf-connecting-ip')?.trim();
+  if (cf) return cf;
+  return 'unknown';
 }
 
 /** Reads the request body as text, enforcing a 1 MB size limit. */
@@ -99,6 +128,30 @@ Deno.serve(async (req) => {
     // the body.
     if (req.method !== 'POST') {
       return new Response('Method not allowed', { status: 405 });
+    }
+
+    // M-21: fail-closed per-IP rate limit (60/hour). A webhook flood —
+    // each accepted event can trigger a Flutterwave verify call and an
+    // internal reconcile — is rejected 503 (Flutterwave retries later)
+    // when the limiter is down, and 429 when the IP is over the limit.
+    // Checked before the HMAC so floods are rejected cheaply; the bucket
+    // is per source IP, so Flutterwave's own retries are not affected by
+    // an attacker's floods from elsewhere.
+    try {
+      const bucketId = await uuidFromString(`flutterwave-webhook:${clientIp(req)}`);
+      const { data: rlData, error: rlError } = await supabase.rpc('check_rate_limit', {
+        p_user_id: bucketId,
+        p_fn: 'flutterwave-webhook',
+        p_limit: 60,
+        p_window_minutes: 60,
+      });
+      if (rlError) throw rlError;
+      if (rlData !== true) {
+        return new Response('Too many webhook attempts', { status: 429 });
+      }
+    } catch (e) {
+      console.error('[flutterwave-webhook] rate-limit check failed:', e);
+      return new Response('Webhook temporarily unavailable', { status: 503 });
     }
 
     // 1. Verify the request came from Flutterwave. The verif-hash header
@@ -179,6 +232,12 @@ Deno.serve(async (req) => {
     // transaction id, and let it verify the payment and refund it (or
     // create the escrow). Acknowledging a failed row would strand the
     // money with Flutterwave: no escrow, no refund, no retry.
+    // N-M1: a 'processing' row is owned by a run already in flight —
+    // skip it (acknowledge, no reconcile call) so a duplicate webhook
+    // cannot turn into a reconcile 409 → webhook 500 → retry storm.
+    if (row.status === 'processing') {
+      return ok('Payment is being processed — ignored');
+    }
 
     // 3. Hand the payment to the reconcile. The reconcile verifies the
     // payment directly with Flutterwave (by transaction id) and creates
@@ -206,6 +265,24 @@ Deno.serve(async (req) => {
     if (!reconcileRes.ok) {
       const text = await reconcileRes.text().catch(() => '');
       throw new Error(`${feeFn} failed (${reconcileRes.status}): ${text.slice(0, 200)}`);
+    }
+    // N-M1: only a TERMINAL reconcile outcome counts as processed. The
+    // reconciles answer 200 for non-terminal states too (paid:false
+    // with paymentStatus pending / not_started) — treating any 2xx as
+    // done used to make this webhook log "processed" and stop retrying
+    // a payment that was never settled. A non-terminal outcome throws
+    // so Flutterwave retries the event later.
+    const reconcileBody = await reconcileRes.json().catch(() => ({}));
+    const terminal =
+      reconcileBody?.refunded === true ||
+      reconcileBody?.cancelled === true ||
+      reconcileBody?.dead === true ||
+      reconcileBody?.success === true ||
+      reconcileBody?.already === true ||
+      reconcileBody?.paid === true;
+    if (!terminal) {
+      console.error('Reconcile outcome not terminal for', row.reference, ':', JSON.stringify(reconcileBody).slice(0, 300));
+      throw new Error(`${feeFn} outcome not terminal for ${row.reference}: ${JSON.stringify(reconcileBody).slice(0, 200)}`);
     }
     console.log(`${feeFn} processed for`, row.reference);
     return ok(feeKind === 'verification' || feeKind === 'sponsorship' ? 'Fee processed' : 'Checkout processed');

@@ -38,6 +38,22 @@ const json = (body: unknown, status = 200) =>
     status,
   });
 
+// Constant-time string comparison (same helper as broadcast and
+// monnify-fee-reconcile). No early return on a length mismatch and no
+// trimming: the loop runs over the longer length and the length
+// difference is folded into the result, so the time taken does not
+// reveal where (or whether) the strings differ.
+function constantTimeEqual(a: string, b: string): boolean {
+  const len = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < len; i++) {
+    const ac = i < a.length ? a.charCodeAt(i) : 0;
+    const bc = i < b.length ? b.charCodeAt(i) : 0;
+    diff |= ac ^ bc;
+  }
+  return diff === 0;
+}
+
 /** Best-effort push to one user (service-role call into send-push). */
 async function sendPush(
   args: { userId: string; type: string; title: string; body: string; route: string; data?: Record<string, string> },
@@ -64,14 +80,19 @@ async function sendPush(
   }
 }
 
-/** Get the thread id for (adminId, userId), creating it if missing. */
+/** Get the thread id for (adminId, userId), creating it if missing.
+ * N-L9: upsert on the unique (admin_id, user_id) pair instead of
+ * insert-then-select — two concurrent nudges can no longer race into
+ * two threads for the same pair. The unique constraint lives in the
+ * admin_threads table definition (supabase_notes/rls-policies.sql)
+ * and is backfilled idempotently by
+ * supabase_notes/admin-threads-unique.sql for databases created from
+ * an older copy. */
 async function getOrCreateThread(adminId: string, userId: string): Promise<string> {
-  const { data: created } = await supabase
+  const { error: upsertError } = await supabase
     .from('admin_threads')
-    .insert({ admin_id: adminId, user_id: userId })
-    .select('id')
-    .maybeSingle();
-  if (created?.id) return created.id;
+    .upsert({ admin_id: adminId, user_id: userId }, { onConflict: 'admin_id,user_id', ignoreDuplicates: true });
+  if (upsertError) throw new Error('Could not open the admin thread');
   const { data: existing, error } = await supabase
     .from('admin_threads')
     .select('id')
@@ -90,7 +111,7 @@ Deno.serve(async (req) => {
     if (!authHeader) return json({ error: 'Missing Authorization header' }, 401);
     const token = authHeader.replace('Bearer ', '');
     const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
-    const isInternal = token !== '' && serviceRoleKey !== '' && token === serviceRoleKey;
+    const isInternal = serviceRoleKey !== '' && constantTimeEqual(token, serviceRoleKey);
 
     let adminId: string | null = null;
     if (isInternal) {
@@ -120,6 +141,14 @@ Deno.serve(async (req) => {
     const transactionRef = String(body?.transaction_ref ?? body?.transactionRef ?? '').trim();
     const party = String(body?.party ?? '').trim();
     const customMessage = String(body?.message ?? '').trim();
+    // N-L9: the admin's custom message is stored verbatim in messages
+    // and pushed — cap it at 2000 characters instead of accepting an
+    // unbounded body. Over-long input is rejected, not silently cut,
+    // so the admin knows the message did not go out as written.
+    const MAX_CUSTOM_MESSAGE_LENGTH = 2000;
+    if (customMessage.length > MAX_CUSTOM_MESSAGE_LENGTH) {
+      throw new Error(`message must be at most ${MAX_CUSTOM_MESSAGE_LENGTH} characters`);
+    }
     if (!transactionRef) throw new Error('transaction_ref is required');
     if (party !== 'seller' && party !== 'buyer') throw new Error("party must be 'seller' or 'buyer'");
 

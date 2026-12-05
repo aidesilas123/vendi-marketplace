@@ -8,9 +8,10 @@
 // return code for the seller). The seller collects the item and reads
 // the code out; the buyer types it in here — the code is the proof the
 // item is back, because only the seller holding it could have given it.
-// On a match this function executes the refund: item_price +
-// buyer_fee_paid back to the buyer's wallet IN FULL (Vendi takes nothing
-// on a refund), the listing returns to ACTIVE, the dispute is resolved
+// On a match the refund executes: item_price + buyer_fee_paid +
+// gateway fee back to the buyer's wallet IN FULL (Vendi takes nothing
+// on a refund — the terms promise the provider fee back too, Vendi
+// absorbs it), the listing returns to ACTIVE, the dispute is resolved
 // and the transaction is cancelled. If the buyer never shows up, the
 // money stays held and nothing moves automatically — the admin keeps
 // following up, and only the admin can force the release through this
@@ -20,17 +21,29 @@
 // the buyer ONLY on the buyer's code confirmation (or an admin forcing
 // it). No clock ever moves a refund.
 //
+// The money move is ATOMIC (audit M-05): one Postgres function,
+// confirm_return_refund (supabase_notes/confirm-return-refund.sql),
+// locks the hold + dispute + code rows, verifies the refund against
+// the escrow snapshot, and does dispute-resolve + escrow-cancel +
+// wallet credit + refund row + listing restore in ONE database
+// transaction. The old multi-call flow with manual revert flags
+// (txClaimed / disputeResolved / creditedBalance / ledgerWritten) is
+// gone — a failure rolls everything back, so a retry runs cleanly and
+// there is no "money moved but no ledger row" state to reconcile by
+// hand.
+//
+// A wrong code increments attempts through the atomic
+// increment_handover_attempts RPC (audit H-01) and returns the tries
+// left; 5 wrong attempts locks the code — the fallback is an admin
+// forcing the release, so a lock never bricks the deal. Return codes
+// expire 30 days after mint. If the refund RPC fails after the code
+// was marked used, the code is un-burned (audit H-03) so a retry can
+// run clean.
+//
 // POST { transaction_ref, code?, admin_note? } with the buyer's JWT
 // (confirming with the seller's return code) or an admin's JWT.
 // verify_jwt = false — the function does its own getUser + buyer-or-
 // admin check, like resolve-dispute.
-//
-// Claim-first: the transaction is claimed disputed → processing BEFORE
-// any money moves, and the dispute row is marked resolved
-// (conditionally, only from 'awaiting_return') before the payout. A
-// failure before the money moves reverts both claims so a retry can run
-// clean; a failure after the money moves is logged loudly for manual
-// reconciliation and never silently retried (a retry could double-pay).
 //
 // SCAFFOLDING: run `npx supabase functions new confirm-return` first,
 // then replace the generated index.ts with this file. Then set
@@ -46,31 +59,67 @@ const corsHeaders = {
 const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
 const supabase = createClient(supabaseUrl, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
 
+const MAX_CODE_ATTEMPTS = 5;
+
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
     headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     status,
   });
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-/** Optimistic-lock balance change (same helper as process-withdrawal). */
-async function adjustBalance(walletId: string, delta: number) {
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const { data: w, error } = await supabase.from('wallets').select('balance').eq('id', walletId).single();
-    if (error || !w) throw new Error('Wallet not found');
-    const { data: updated, error: updateError } = await supabase
-      .from('wallets')
-      .update({ balance: round2(Number(w.balance) + delta), updated_at: new Date().toISOString() })
-      .eq('id', walletId)
-      .eq('balance', w.balance)
-      .select('id');
-    if (updateError) throw new Error('Failed to update balance');
-    if (updated && updated.length > 0) return;
-    await sleep(40 * (attempt + 1));
+/** Constant-time code compare (audit A-L2, optional hardening): no early
+    exit on length or on the first differing digit. The "N tries left"
+    message stays — it is deliberate UX, and the 5-attempt atomic lockout
+    is the real defence. */
+function constantTimeEqual(a: string, b: string): boolean {
+  const len = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
   }
-  throw new Error('Wallet busy');
+  return diff === 0;
+}
+
+/** Defence in depth for the 5-guess lockout (audit H-01): per-user,
+    per-order and per-IP rate limits via the check_rate_limit RPC
+    (supabase_notes/rate-limit.sql). Fail-open on RPC error, same pattern
+    as resolve-account — the atomic increment is the real guard; a
+    limiter outage must not brick a real return. The IP is SHA-256
+    hashed before it lands in edge_rate_limits; the raw address is never
+    stored. */
+async function enforceCodeRateLimit(
+  req: Request,
+  userId: string,
+  transactionRef: string,
+) {
+  const ip = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? '';
+  const checks: { fn: string; limit: number }[] = [
+    { fn: 'confirm-return', limit: 10 }, // per user, per hour
+    { fn: `confirm-return:ref:${transactionRef}`, limit: 10 }, // per order, per hour
+  ];
+  if (ip) {
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ip));
+    const hex = [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
+    checks.push({ fn: `confirm-return:ip:${hex}`, limit: 20 }); // per IP, per hour
+  }
+  for (const { fn, limit } of checks) {
+    try {
+      const { data: allowed, error } = await supabase.rpc('check_rate_limit', {
+        p_user_id: userId,
+        p_fn: fn,
+        p_limit: limit,
+        p_window_minutes: 60,
+      });
+      if (error) {
+        console.warn(`[confirm-return] rate-limit RPC error for ${fn} — failing open:`, error.message);
+      } else if (allowed === false) {
+        throw new Error('Too many attempts. Please try again later.');
+      }
+    } catch (e: any) {
+      if (e?.message === 'Too many attempts. Please try again later.') throw e;
+      console.warn(`[confirm-return] rate-limit check failed for ${fn} — failing open:`, e?.message ?? e);
+    }
+  }
 }
 
 /** Best-effort push to one user (service-role call into send-push). */
@@ -102,17 +151,12 @@ async function sendPush(
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
-  // Bookkeeping: what this call has already changed, so a failure can
-  // revert the claims (but never un-move money that already moved).
-  let txClaimed = false;
-  let disputeResolved = false;
-  let disputeOriginalStatus: string | null = null;
-  let creditedBalance = false;
-  let ledgerWritten = false;
-  let buyerWalletId: string | null = null;
-  let refundAmount = 0;
+  // codeBurned tracks whether THIS call marked the return code used: if
+  // the refund RPC then fails, the code is un-burned (H-03) so a retry
+  // can run clean instead of hitting "already confirmed".
+  let codeBurned = false;
+  let codeRowId: string | null = null;
   let transactionRef = '';
-  let transactionId: string | null = null;
 
   try {
     const authHeader = req.headers.get('Authorization');
@@ -137,18 +181,26 @@ Deno.serve(async (req) => {
     if (transaction.status !== 'disputed') {
       throw new Error(`Cannot confirm a return on a transaction that is ${transaction.status}`);
     }
-    transactionId = transaction.id;
 
-    const { data: dispute, error: disputeError } = await supabase
+    // H-02: select the dispute by status (latest non-terminal one),
+    // never maybeSingle() — a second dispute on the same order (raised
+    // after a dismiss) used to make maybeSingle error and wedge the
+    // whole refund path. The partial unique index in
+    // dispute-single-open.sql guarantees at most one live dispute per
+    // order, but the ordered select stays correct even before it runs.
+    const { data: disputeRows, error: disputeError } = await supabase
       .from('disputes')
-      .select('status, seller_id')
+      .select('status')
       .eq('transaction_ref', transactionRef)
-      .maybeSingle();
-    if (disputeError || !dispute) throw new Error('Dispute not found');
+      .in('status', ['open', 'under_review', 'awaiting_return'])
+      .order('created_at', { ascending: false })
+      .limit(1);
+    if (disputeError) throw new Error('Dispute not found');
+    const dispute = disputeRows?.[0];
+    if (!dispute) throw new Error('Dispute not found');
     if (dispute.status !== 'awaiting_return') {
       throw new Error(`This dispute is ${dispute.status} — the admin has not decided a refund yet`);
     }
-    disputeOriginalStatus = dispute.status;
 
     // Caller must be the buyer of this deal (confirming with the
     // seller's return code) or an admin (forcing the release after
@@ -170,32 +222,47 @@ Deno.serve(async (req) => {
     }
     const confirmedBy = isBuyer ? 'buyer_code' : 'admin';
 
-    // Verify the return code BEFORE the claim (buyer path only). The
-    // code row was minted by resolve-dispute when the admin decided the
-    // refund. A wrong code increments attempts and errors; 5 wrong
-    // attempts locks the code — the fallback is an admin forcing the
-    // release, so a lock never bricks the deal. On a match the code is
-    // marked used (conditionally — still unused) before any money moves.
+    // Verify the return code BEFORE any money moves (buyer path only).
+    // The code row was minted by resolve-dispute when the admin decided
+    // the refund. A wrong code increments attempts through the atomic
+    // RPC and errors; 5 wrong attempts locks the code — the fallback is
+    // an admin forcing the release, so a lock never bricks the deal. On
+    // a match the code is marked used (conditionally — still unused)
+    // before the refund RPC runs.
     if (isBuyer) {
       if (!code) throw new Error('Return code is required — ask the seller to read it out');
+
+      // Defence in depth (H-01): rate-limit verify attempts per user /
+      // per order / per IP before the code is even read.
+      await enforceCodeRateLimit(req, user.id, transactionRef);
+
       const { data: codeRow, error: codeError } = await supabase
         .from('handover_codes')
-        .select('id, code, attempts, used_at')
+        .select('id, code, attempts, used_at, expires_at')
         .eq('transaction_ref', transactionRef)
         .eq('kind', 'return')
         .maybeSingle();
       if (codeError || !codeRow) throw new Error('No return code for this order yet');
+      codeRowId = codeRow.id;
       if (codeRow.used_at) throw new Error('This return was already confirmed');
-      if (Number(codeRow.attempts ?? 0) >= 5) {
+      // M-02: return codes expire 30 days after mint. An expired code is
+      // refused — the admin force path is the fallback.
+      if (codeRow.expires_at && new Date(codeRow.expires_at).getTime() <= Date.now()) {
+        throw new Error('This return code has expired. Contact the admin — they can force the release');
+      }
+      if (Number(codeRow.attempts ?? 0) >= MAX_CODE_ATTEMPTS) {
         throw new Error('Too many wrong codes — this return code is locked. Contact the admin');
       }
-      if (String(codeRow.code) !== code) {
-        const attempts = Number(codeRow.attempts ?? 0) + 1;
-        await supabase
-          .from('handover_codes')
-          .update({ attempts })
-          .eq('id', codeRow.id);
-        const remaining = 5 - attempts;
+      if (!constantTimeEqual(String(codeRow.code), code)) {
+        // H-01: the increment is ONE atomic UPDATE inside the
+        // increment_handover_attempts RPC. The lock is checked with the
+        // RETURNED count, never with the value read above.
+        const { data: attemptsAfter, error: incError } = await supabase.rpc('increment_handover_attempts', { p_code_id: codeRow.id });
+        if (incError) throw new Error(`Could not verify the code: ${incError.message}`);
+        if (attemptsAfter === null || attemptsAfter === undefined) {
+          throw new Error('Too many wrong codes — this return code is locked. Contact the admin');
+        }
+        const remaining = MAX_CODE_ATTEMPTS - Number(attemptsAfter);
         throw new Error(
           remaining > 0
             ? `Wrong code — ${remaining} ${remaining === 1 ? 'try' : 'tries'} left`
@@ -210,169 +277,73 @@ Deno.serve(async (req) => {
         .select('id');
       if (useError) throw new Error(`Could not confirm the return: ${useError.message}`);
       if (!used || used.length === 0) throw new Error('This return was already confirmed');
+      codeBurned = true;
     }
 
+    // Refund the buyer in FULL: item price + the fee they paid on top +
+    // the gateway fee (M-16 — the terms promise the provider fee back in
+    // full, Vendi absorbs it). gateway_total comes from the escrow
+    // metadata; wallet-funded holds carry none, so it falls back to 0
+    // and the refund is item price + buyer fee. The RPC re-verifies this
+    // amount against the snapshot and rejects on mismatch.
     const meta = transaction.metadata ?? {};
-    refundAmount = Number(meta.item_price ?? 0) + Number(meta.buyer_fee_paid ?? 0);
+    const gatewayTotal = Number(meta.gateway_total ?? 0);
+    const refundAmount = Number(meta.item_price ?? 0) + Number(meta.buyer_fee_paid ?? 0) + (Number.isFinite(gatewayTotal) ? gatewayTotal : 0);
     if (!Number.isFinite(refundAmount) || refundAmount <= 0) {
       throw new Error('This escrow has an invalid amount. Contact support.');
     }
 
-    // 1) CLAIM the escrow FIRST (disputed → processing). A second caller
-    //    (or a double-tap) confirming the same return aborts here.
-    const { data: claimed, error: claimError } = await supabase
-      .from('transactions')
-      .update({ status: 'processing' })
-      .eq('id', transaction.id)
-      .eq('status', 'disputed')
-      .select('id');
-    if (claimError) throw new Error(`Failed to claim dispute: ${claimError.message}`);
-    if (!claimed || claimed.length === 0) {
-      throw new Error('This return is already being confirmed');
+    // Atomic refund (M-05): the confirm_return_refund RPC does
+    // dispute-resolve + escrow-cancel + wallet credit + refund row +
+    // listing restore in ONE database transaction. A failure means
+    // nothing moved and a retry runs cleanly — there is nothing to
+    // revert here. The refund reference is random per call (L5), never
+    // the deterministic RFND-<transactionRef>.
+    const refundRef = `RFND-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`;
+    const { data: refunded, error: rpcError } = await supabase.rpc('confirm_return_refund', {
+      p_transaction_id: transaction.id,
+      p_resolver_id: user.id,
+      p_admin_note: isAdmin ? adminNote : '',
+      p_refund_amount: refundAmount,
+      p_refund_reference: refundRef,
+      p_confirmed_by: confirmedBy,
+    });
+    if (rpcError || !refunded) {
+      // H-03: the RPC failed after the code was burned — un-burn it so
+      // a retry can run clean instead of hitting "already confirmed".
+      if (codeBurned && codeRowId) {
+        await supabase.from('handover_codes').update({ used_at: null }).eq('id', codeRowId);
+        codeBurned = false;
+      }
+      throw new Error(rpcError?.message || 'Failed to process the refund');
     }
-    txClaimed = true;
 
-    const revertClaims = async () => {
-      if (disputeResolved) {
-        const { error } = await supabase
-          .from('disputes')
-          .update({ status: disputeOriginalStatus, resolved_by: null, resolved_at: null, updated_at: new Date().toISOString() })
-          .eq('transaction_ref', transactionRef);
-        if (error) console.error('[confirm-return] could not revert dispute resolution:', error.message);
-        disputeResolved = false;
-      }
-      if (txClaimed) {
-        const { error } = await supabase
-          .from('transactions')
-          .update({ status: 'disputed' })
-          .eq('id', transaction.id);
-        if (error) console.error('[confirm-return] could not revert claim:', error.message);
-        txClaimed = false;
-      }
-    };
-
-    // 2) Mark the dispute resolved BEFORE any money moves. If the row is
-    //    already resolved, this fails and the claims revert — no money moves.
-    const nowIso = new Date().toISOString();
-    const disputeUpdate: Record<string, unknown> = {
-      status: 'resolved',
-      resolved_by: user.id,
-      resolved_at: nowIso,
-      updated_at: nowIso,
-    };
-    if (isAdmin && adminNote) disputeUpdate.admin_notes = adminNote;
-    const { data: resolved, error: resolveError } = await supabase
-      .from('disputes')
-      .update(disputeUpdate)
-      .eq('transaction_ref', transactionRef)
-      .eq('status', 'awaiting_return')
-      .select('id');
-    if (resolveError) throw new Error(`Failed to mark dispute resolved: ${resolveError.message}`);
-    if (!resolved || resolved.length === 0) {
-      await revertClaims();
-      throw new Error('This dispute has already been resolved');
-    }
-    disputeResolved = true;
-
-    try {
-      // Refund the buyer in FULL: item price + the fee they paid on top.
-      // Vendi takes nothing on a refund — the buyer is the wronged party.
-      const { data: buyerWallet, error: buyerWalletError } = await supabase
-        .from('wallets')
-        .select('id')
-        .eq('id', transaction.wallet_id)
-        .single();
-      if (buyerWalletError || !buyerWallet) throw new Error('Buyer wallet not found');
-      buyerWalletId = buyerWallet.id;
-
-      await adjustBalance(buyerWallet.id, refundAmount);
-      creditedBalance = true;
-
-      const refundRef = `RFND-${transactionRef}`;
-      const { error: refundTxError } = await supabase.from('transactions').insert({
-        wallet_id: buyerWallet.id,
-        user_id: transaction.user_id,
-        amount: refundAmount,
-        type: 'refund',
-        status: 'successful',
-        title: `Refund: ${String(transaction.title ?? '').replace('Escrow Hold: ', '')}`,
-        reference: refundRef,
-        product_id: transaction.product_id,
-        seller_id: transaction.seller_id,
-        metadata: {
-          original_ref: transactionRef,
-          dispute_resolution: 'refund',
-          resolved_by: user.id,
-          return_confirmed_by: confirmedBy,
-        },
-      });
-      if (refundTxError) throw new Error(`Failed to record refund: ${refundTxError.message}`);
-      ledgerWritten = true;
-
-      // The item returns to sale (best effort — never blocks the refund).
-      if (transaction.product_id) {
-        const { error: productError } = await supabase
-          .from('products')
-          .update({ status: 'ACTIVE' })
-          .eq('id', transaction.product_id);
-        if (productError) console.error('[confirm-return] could not restore listing:', productError.message);
-      }
-
-      const { data: done, error: doneError } = await supabase
-        .from('transactions')
-        .update({ status: 'cancelled' })
-        .eq('id', transaction.id)
-        .eq('status', 'processing')
-        .select('id');
-      if (doneError || !done || done.length === 0) {
-        console.error('[confirm-return] CRITICAL — buyer refunded but escrow could not be marked cancelled; reconcile manually:', transactionRef);
-        throw new Error('Failed to finalize the refund. The refund was recorded — reconcile manually before retrying.');
-      }
-      txClaimed = false;
-
-      // Tell both parties the case is closed.
-      const itemTitle = String(transaction.title ?? '').replace('Escrow Hold: ', '') || 'the item';
+    // Tell both parties the case is closed.
+    const itemTitle = String(transaction.title ?? '').replace('Escrow Hold: ', '') || 'the item';
+    await sendPush({
+      userId: transaction.user_id,
+      type: 'dispute',
+      title: `₦${refundAmount.toLocaleString()} refunded to your wallet`,
+      body: confirmedBy === 'buyer_code'
+        ? `You confirmed the return of "${itemTitle}" with the seller's code. You have been refunded in full.`
+        : `The seller confirmed "${itemTitle}" is back with them. You have been refunded in full.`,
+      route: `/dispute?ref=${transactionRef}`,
+      data: { transaction_ref: transactionRef, reference: transactionRef },
+    });
+    if (transaction.seller_id) {
       await sendPush({
-        userId: transaction.user_id,
+        userId: transaction.seller_id,
         type: 'dispute',
-        title: `₦${refundAmount.toLocaleString()} refunded to your wallet`,
+        title: 'Return confirmed — dispute closed',
         body: confirmedBy === 'buyer_code'
-          ? `You confirmed the return of "${itemTitle}" with the seller's code. You have been refunded in full.`
-          : `The seller confirmed "${itemTitle}" is back with them. You have been refunded in full.`,
+          ? `The buyer confirmed the return of "${itemTitle}" with your code. The buyer has been refunded in full and the case is closed.`
+          : `Thanks for confirming "${itemTitle}" is back with you. The buyer has been refunded in full and the case is closed.`,
         route: `/dispute?ref=${transactionRef}`,
         data: { transaction_ref: transactionRef, reference: transactionRef },
       });
-      if (transaction.seller_id) {
-        await sendPush({
-          userId: transaction.seller_id,
-          type: 'dispute',
-          title: 'Return confirmed — dispute closed',
-          body: confirmedBy === 'buyer_code'
-            ? `The buyer confirmed the return of "${itemTitle}" with your code. The buyer has been refunded in full and the case is closed.`
-            : `Thanks for confirming "${itemTitle}" is back with you. The buyer has been refunded in full and the case is closed.`,
-          route: `/dispute?ref=${transactionRef}`,
-          data: { transaction_ref: transactionRef, reference: transactionRef },
-        });
-      }
-
-      return json({ success: true, resolution: 'refund', refund: refundAmount, confirmed_by: confirmedBy });
-    } catch (e) {
-      // A failure after the money moved is NOT auto-reverted: reverting
-      // the claims would let a retry pay twice. Only reverse money that
-      // moved WITHOUT a ledger row behind it, then revert the claims.
-      // Once the ledger row is written, the money stays moved and the row
-      // stays 'processing' with the dispute resolved, for manual fix.
-      if (creditedBalance && !ledgerWritten && buyerWalletId) {
-        try {
-          await adjustBalance(buyerWalletId, -refundAmount);
-          creditedBalance = false;
-        } catch (reverseError) {
-          console.error('[confirm-return] CRITICAL — refund credited but could not be reversed; reconcile manually:', transactionRef, reverseError);
-        }
-      }
-      if (!creditedBalance) await revertClaims();
-      throw e;
     }
+
+    return json({ success: true, resolution: 'refund', refund: refundAmount, confirmed_by: confirmedBy });
   } catch (error: any) {
     console.error('[confirm-return] error:', error?.message ?? error);
     return json({ success: false, error: error?.message ?? 'Could not confirm the return' }, 400);

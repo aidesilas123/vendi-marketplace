@@ -52,7 +52,7 @@ const USER_KEY = 'current-user-id';
 
 const EMPTY: any[] = []; // stable reference so memo hooks don't re-run every render
 
-const SELLER_JOIN = 'seller:users(id, username, full_name, avatar_url, is_verified, is_admin, average_rating)';
+const SELLER_JOIN = 'seller:users(id, username, full_name, avatar_url, is_verified, average_rating)';
 const REVIEW_BUYER_JOIN = 'buyer:buyer_id(full_name, avatar_url)';
 const QA_USER_JOIN = 'user:user_id(full_name, avatar_url, username)';
 
@@ -112,6 +112,19 @@ const mapSeller = (p: any) => ({
     average_rating: p.seller?.average_rating
   }
 });
+
+// Attach each seller's is_admin flag from public_profiles.
+// users.is_admin is revoked for clients, so the seller join above
+// cannot select it; this merges it back from the view.
+async function withSellerAdminFlags(products: any[]): Promise<any[]> {
+  if (products.length === 0) return products;
+  const ids = [...new Set(products.map((p: any) => p.seller_id).filter(Boolean))];
+  if (ids.length === 0) return products;
+  const { data, error } = await supabase.from('public_profiles').select('id, is_admin').in('id', ids);
+  if (error) throw error;
+  const byId = new Map((data ?? []).map((r: any) => [String(r.id), r.is_admin === true]));
+  return products.map((p: any) => (p.seller ? { ...p, seller: { ...p.seller, is_admin: byId.get(String(p.seller_id)) ?? false } } : p));
+}
 
 async function fetchCurrentUserId(): Promise<string | null> {
   return getUserId();
@@ -182,7 +195,8 @@ async function fetchSellerOtherItems(sellerId: string, productId: string) {
     .neq('id', productId)
     .limit(4);
   if (error) throw error;
-  return (data ?? []).map((p: any) => ({
+  const rows = await withSellerAdminFlags(data ?? []);
+  return rows.map((p: any) => ({
     ...mapSeller(p),
     views_count: p.product_views?.[0]?.count ?? 0,
   })) as any[];
@@ -197,7 +211,8 @@ async function fetchSimilarItems(category: string, productId: string) {
     .neq('id', productId)
     .limit(4);
   if (error) throw error;
-  return (data ?? []).map((p: any) => ({
+  const rows = await withSellerAdminFlags(data ?? []);
+  return rows.map((p: any) => ({
     ...mapSeller(p),
     views_count: p.product_views?.[0]?.count ?? 0,
   })) as any[];

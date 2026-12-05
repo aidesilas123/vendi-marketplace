@@ -31,6 +31,34 @@ const json = (body: unknown, status = 200) =>
     status,
   });
 
+// H-20: finds a still-pending fee row for this user + kind (+ product
+// for sponsorship), ANY provider — a Monnify row must not be started
+// while a Flutterwave row for the same fee is still payable, or the
+// buyer could pay twice.
+async function findPendingFeeRow(userId: string, kind: string, productId: string | null) {
+  let pendingQuery = supabase
+    .from('transactions')
+    .select('reference, metadata')
+    .eq('user_id', userId)
+    .eq('type', 'debit')
+    .eq('status', 'pending')
+    .eq('metadata->>kind', kind)
+    .order('created_at', { ascending: false })
+    .limit(1);
+  if (kind === 'sponsorship' && productId) {
+    pendingQuery = pendingQuery.eq('metadata->>product_id', productId);
+  }
+  const { data } = await pendingQuery.maybeSingle();
+  return data ?? null;
+}
+
+// M-22: a verification may only be re-filed free when it was actually
+// rejected. A pending application is still under review and must never
+// be overwritten mid-review. Re-files are capped so a rejected
+// applicant cannot re-queue forever.
+const MAX_REFILING_ATTEMPTS = 5;
+const REJECTED_STATUSES = ['stopped', 'rejected'];
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
   try {
@@ -50,15 +78,34 @@ Deno.serve(async (req) => {
     if (kind === 'verification') {
       const { data: prior } = await supabase
         .from('verifications')
-        .select('id, status, attempts, document_type, document_url, selfie_url')
+        .select('id, fee_paid, status, attempts, document_type, document_url, selfie_url')
         .eq('user_id', user.id)
         .limit(1);
-      if (prior && prior.length > 0) {
+      const priorRow = prior && prior.length > 0 ? prior[0] : null;
+      // H-21: only a row that actually paid gets the free re-file. A
+      // prior row with fee_paid === false never paid, so it falls through
+      // and starts a fresh payment below instead of becoming a pending
+      // application for free. (Same gate as charge-verification-fee.)
+      if (priorRow?.fee_paid === true) {
         // Already paid — a retry re-files with the new documents for free
         // and no payment is started. An approved user is left alone.
         // Missing fields fall back to the existing row so a partial body
         // never wipes the stored documents.
-        const priorRow = prior[0];
+        // M-22: re-file only when the application was rejected
+        // ('stopped' is what the admin writes; 'rejected' is the older
+        // spelling). A pending application is still under review — error
+        // instead of overwriting the evidence the admin is reviewing.
+        // Re-files are capped at MAX_REFILING_ATTEMPTS.
+        const priorStatus = String(priorRow.status ?? '').toLowerCase();
+        if (priorStatus === 'pending') {
+          throw new Error('Your application is still under review. You can re-submit it once it has been reviewed.');
+        }
+        if (priorStatus !== 'approved' && !REJECTED_STATUSES.includes(priorStatus)) {
+          throw new Error('Your application cannot be re-submitted right now.');
+        }
+        if (priorStatus !== 'approved' && ((priorRow as any).attempts ?? 1) >= MAX_REFILING_ATTEMPTS) {
+          throw new Error('You have reached the maximum number of re-submissions. Please contact support.');
+        }
         if (priorRow.status !== 'approved') {
           const docType = body?.document_type === 'id_card' || body?.document_type === 'admission_letter'
             ? body.document_type
@@ -126,6 +173,34 @@ Deno.serve(async (req) => {
       .eq('user_id', user.id)
       .maybeSingle();
     if (!wallet) throw new Error('Wallet not found');
+
+    // H-20: a still-pending fee row for the same kind (+ product),
+    // whichever provider started it, blocks a second one. A Monnify row
+    // is resumed; a row from another provider is named in a 400 so the
+    // caller completes that payment first instead of paying twice.
+    const pendingRow = await findPendingFeeRow(user.id, kind, productId);
+    if (pendingRow) {
+      const pm = pendingRow.metadata ?? {};
+      const pendingProvider = String(pm.provider ?? 'monnify');
+      if (pendingProvider !== 'monnify') {
+        return json({
+          success: false,
+          error: `A ${pendingProvider} payment for this ${kind === 'verification' ? 'verification fee' : 'sponsorship'} is already pending (${pendingRow.reference}). Complete it first — starting a second payment would charge you twice.`,
+          alreadyPending: true,
+          provider: pendingProvider,
+          paymentReference: pendingRow.reference,
+        }, 400);
+      }
+      return json({
+        success: true,
+        resumed: true,
+        paymentReference: pendingRow.reference,
+        gatewayTotal: Number(pm.gateway_total ?? 0),
+        gatewayFee: Number(pm.gateway_fee ?? 0),
+        customerName,
+        customerEmail,
+      });
+    }
 
     const { error: insertError } = await supabase.from('transactions').insert({
       user_id: user.id,

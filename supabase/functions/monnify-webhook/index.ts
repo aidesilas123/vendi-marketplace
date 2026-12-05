@@ -118,11 +118,16 @@ function constantTimeEqual(a: string, b: string): boolean {
  * The refund_failed_withdrawal RPC flips the status AND credits the wallet
  * in one database transaction, so a crash can never leave the money
  * unrefunded. Returns the refunded transaction, or null when there was
- * nothing to refund (already settled, or an unknown reference). */
-async function failAndRefund(reference: string, fromStatuses: string[]) {
+ * nothing to refund (already settled, or an unknown reference).
+ * providerStatus is the provider's status as verified by the caller
+ * BEFORE calling (queryDisbursementStatus): it is REQUIRED by the RPC
+ * whenever 'successful' is among fromStatuses (a completed transfer is
+ * only refundable on a confirmed REVERSED/FAILED). */
+async function failAndRefund(reference: string, fromStatuses: string[], providerStatus?: string | null) {
   const { data, error } = await supabase.rpc('refund_failed_withdrawal', {
     p_reference: reference,
     p_from_statuses: fromStatuses,
+    p_provider_status: providerStatus ?? null,
   });
   if (error) throw error;
   if (!data) {
@@ -341,8 +346,16 @@ Deno.serve(async (req) => {
         return ok(feeKind === 'verification' || feeKind === 'sponsorship' ? 'Fee processed' : 'Checkout processed');
       }
 
-      // Same amount the original code credited (after Monnify's fee). Change to ev.amountPaid
-      // if you want users credited the full amount and Vendi to absorb the fee.
+      // M-10: the credited amount stays the settlement (net-after-fee)
+      // amount the original code credited — but the VERIFICATION
+      // compares amountPaid as the primary amount (matching the
+      // checkout reconcile, which uses amountPaid only). settlementAmount
+      // is only a cross-check, used when both sides carry it: the old
+      // code compared settlementAmount ?? amountPaid on both sides, so a
+      // payment shape that omits settlementAmount made verified (gross)
+      // != event (net) and every retry 500'd on a real funding.
+      const eventAmountPaid = Number(ev.amountPaid);
+      const eventSettlementAmount = Number(ev.settlementAmount);
       const amountPaid = Number(ev.settlementAmount ?? ev.amountPaid);
       const accountNumber = ev.destinationAccountInformation?.accountNumber;
       const transactionReference = ev.transactionReference;
@@ -381,12 +394,41 @@ Deno.serve(async (req) => {
       if (verifiedFundingStatus !== 'PAID' && verifiedFundingStatus !== 'OVERPAID') {
         throw new Error(`Webhook: funding transaction is ${verifiedFundingStatus || 'UNKNOWN'}, not PAID`);
       }
-      const verifiedFundingAmount = Number(verifiedFunding.settlementAmount ?? verifiedFunding.amountPaid);
-      if (!Number.isFinite(verifiedFundingAmount) || verifiedFundingAmount !== amountPaid) {
-        throw new Error('Webhook: verified funding amount does not match the event amount');
+      // M-10: primary amount comparison on amountPaid, when both sides
+      // carry it. If the verify response carries no amountPaid at all,
+      // fall back to the settlement cross-check below (which throws
+      // when neither amount is present).
+      const verifiedFundingAmountPaid = Number(verifiedFunding.amountPaid);
+      const verifiedFundingSettlement = Number(verifiedFunding.settlementAmount);
+      if (
+        Number.isFinite(eventAmountPaid) &&
+        Number.isFinite(verifiedFundingAmountPaid) &&
+        verifiedFundingAmountPaid !== eventAmountPaid
+      ) {
+        throw new Error('Webhook: verified funding amountPaid does not match the event amountPaid');
       }
+      // settlementAmount is only a cross-check, when both sides carry it.
+      if (
+        Number.isFinite(eventSettlementAmount) &&
+        Number.isFinite(verifiedFundingSettlement) &&
+        verifiedFundingSettlement !== eventSettlementAmount
+      ) {
+        throw new Error('Webhook: verified funding settlementAmount does not match the event settlementAmount');
+      }
+      if (!Number.isFinite(verifiedFundingAmountPaid) && !Number.isFinite(verifiedFundingSettlement)) {
+        throw new Error('Webhook: verified funding carries no usable amount');
+      }
+      // M-10: the destination account is REQUIRED, not optional. The old
+      // `if (verifiedFundingAccount && ...)` silently skipped the
+      // account binding whenever the verify response omitted
+      // destinationAccountInformation — one of the three bindings the
+      // funding verification relies on disappearing for some payment
+      // shapes. Absent field = throw (500, Monnify retries).
       const verifiedFundingAccount = verifiedFunding.destinationAccountInformation?.accountNumber;
-      if (verifiedFundingAccount && String(verifiedFundingAccount) !== String(accountNumber)) {
+      if (!verifiedFundingAccount) {
+        throw new Error('Webhook: verified funding destination account is missing');
+      }
+      if (String(verifiedFundingAccount) !== String(accountNumber)) {
         throw new Error('Webhook: verified funding account does not match the event account');
       }
 
@@ -451,6 +493,30 @@ Deno.serve(async (req) => {
         console.error('SUCCESSFUL_DISBURSEMENT with unexpected eventData.status:', eventStatus || '(missing)', 'for', ev.reference, '— ignored');
         return ok('Disbursement status does not match event — ignored');
       }
+      // CR-3: the event + HMAC alone must never mark a withdrawal
+      // successful — the HMAC secret is public (committed in
+      // simulate.js), so a forged SUCCESSFUL_DISBURSEMENT for a
+      // withdrawal that really failed would mark it successful and the
+      // victim would never get the refund. Confirm with Monnify first
+      // and act only on a matching provider status. UNKNOWN throws
+      // (500, Monnify retries); NOT_FOUND is terminal (the reference
+      // never existed) and is answered 200.
+      const successToken = await monnifyLogin();
+      const successProviderStatus = await queryDisbursementStatus(successToken, String(ev.reference));
+      if (successProviderStatus === 'NOT_FOUND') {
+        console.warn('SUCCESSFUL_DISBURSEMENT for unknown reference (provider has no record):', ev.reference);
+        return ok('Disbursement reference not found — ignored');
+      }
+      if (successProviderStatus === 'UNKNOWN') {
+        throw new Error(`Disbursement status unknown for ${ev.reference} — retry`);
+      }
+      if (!['SUCCESS', 'COMPLETED'].includes(successProviderStatus)) {
+        // Provider says the transfer did NOT succeed — do not mark it
+        // successful. Log loudly; the reconcile sweep settles the row
+        // when the outcome is terminal.
+        console.error('SUCCESSFUL_DISBURSEMENT conflicts with provider status:', ev.reference, successProviderStatus);
+        return ok('Disbursement success not confirmed — ignored');
+      }
       // Only a Vendi withdrawal (type 'debit', VENDI-% reference, AND
       // metadata transaction_kind = 'withdrawal') may be marked successful
       // by a disbursement event — never a checkout, fee, or any other kind
@@ -509,7 +575,38 @@ Deno.serve(async (req) => {
         console.warn('FAILED_DISBURSEMENT for non-withdrawal reference, ignored:', ev.reference);
         return ok('Not a withdrawal — ignored');
       }
-      const tx = await failAndRefund(String(ev.reference), ['pending']);
+      // CR-3: the event + HMAC alone must never refund a withdrawal —
+      // the HMAC secret is public, so a forged FAILED_DISBURSEMENT for
+      // your own VENDI- reference would refund the wallet while the real
+      // bank transfer still lands (money created from nothing). Confirm
+      // with Monnify first and refund only on a matching provider
+      // FAILED. UNKNOWN throws (500, Monnify retries); NOT_FOUND is
+      // terminal (nothing to refund) and is answered 200.
+      const failToken = await monnifyLogin();
+      const failProviderStatus = await queryDisbursementStatus(failToken, String(ev.reference));
+      if (failProviderStatus === 'NOT_FOUND') {
+        console.warn('FAILED_DISBURSEMENT for unknown reference (provider has no record):', ev.reference);
+        return ok('Disbursement reference not found — ignored');
+      }
+      if (failProviderStatus === 'UNKNOWN') {
+        throw new Error(`Disbursement status unknown for ${ev.reference} — retry`);
+      }
+      if (['SUCCESS', 'COMPLETED'].includes(failProviderStatus)) {
+        // Provider says the transfer SUCCEEDED — it was not a failure.
+        // Do not refund; log it loudly so it can be investigated.
+        console.error('FAILED_DISBURSEMENT conflicts with successful provider status:', ev.reference, failProviderStatus);
+        return ok('Disbursement failure not confirmed — not refunded');
+      }
+      if (failProviderStatus !== 'FAILED') {
+        // Not a confirmed failure (e.g. still pending). Throw so
+        // Monnify retries; reconciliation settles it when terminal.
+        // Never refund on an uncertain status — a stuck refund is
+        // recoverable, a double payment is not.
+        throw new Error(
+          `Disbursement failure not confirmed. Provider status: ${failProviderStatus} for ${ev.reference}`,
+        );
+      }
+      const tx = await failAndRefund(String(ev.reference), ['pending'], 'FAILED');
       if (tx) {
         const { data: w } = await supabase.from('wallets').select('user_id').eq('id', tx.wallet_id).maybeSingle();
         if (w?.user_id) {
@@ -568,7 +665,7 @@ Deno.serve(async (req) => {
           `Reversal not confirmed. Provider status: ${providerStatus} for ${ev.reference}`,
         );
       }
-      const tx = await failAndRefund(String(ev.reference), ['pending', 'successful']);
+      const tx = await failAndRefund(String(ev.reference), ['pending', 'successful'], 'REVERSED');
       if (tx) {
         const { data: w } = await supabase.from('wallets').select('user_id').eq('id', tx.wallet_id).maybeSingle();
         if (w?.user_id) {

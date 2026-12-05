@@ -50,11 +50,8 @@
 // checkout row's metadata.notified records whether the server push
 // landed, so the app can cover a failed server push (see the buy page).
 //
-// GET (no body): the landing page Monnify redirects the buyer's browser to
-// after payment (the initialize function sets this URL as redirectUrl).
-// It bounces the browser back into the app via the
-// com.vendi.app://payment-return deep link, and tells the buyer to return
-// manually if the bounce doesn't fire.
+// GET: no landing page here (N-L6 — the old deep-link rendering page was
+// dead code, and the app reconciles on return). GET returns 405.
 //
 // Auth: EITHER the user's JWT (the app — the caller must own the checkout
 // row) OR the Supabase service role key (the monnify-webhook, server to
@@ -158,6 +155,20 @@ async function adjustBalance(supabase: any, walletId: string, delta: number) {
 // 40 minutes), so a PENDING payment stays pending.
 const DEAD_STATUSES = ['FAILED', 'EXPIRED', 'ABANDONED', 'CANCELLED', 'REVERSED'];
 
+// M-17: never report refunded:true without a refund row. A 'failed'
+// checkout row may have been closed with no money moved (cancelled,
+// dead payment) or with a real refund (item sold / escrow failed) —
+// only a refund row proves which.
+async function refundRowExists(supabase: any, paymentReference: string): Promise<boolean> {
+  const { data } = await supabase.from('transactions')
+    .select('id')
+    .eq('type', 'refund')
+    .eq('metadata->>payment_reference', paymentReference)
+    .limit(1)
+    .maybeSingle();
+  return !!data;
+}
+
 const ok = (body: Record<string, unknown>, status = 200) =>
   new Response(JSON.stringify(body), {
     headers: { ...corsHeaders, 'Content-Type': 'application/json' },
@@ -239,36 +250,10 @@ Deno.serve(async (req) => {
   const supabaseKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
   const supabase = createClient(supabaseUrl, supabaseKey);
 
-  // Landing page for the browser Monnify redirects to after payment.
-  // Monnify only accepts http(s) redirect URLs, so this page is the bridge
-  // back into the app: it bounces the browser to the
-  // com.vendi.app://payment-return deep link (the same scheme the Google
-  // sign-in return uses). If the bounce doesn't fire, the page tells the
-  // buyer to return to the app manually — the app reconciles on return.
-  // The reference in the query is attacker-controlled, so it is escaped
-  // before it is rendered and encoded before it goes into the deep link.
+  // N-L6: the GET deep-link landing page was dead code and claimed
+  // "Payment complete" unconditionally. GET is not a reconcile — reject it.
   if (req.method === 'GET') {
-    const url = new URL(req.url);
-    const ref = url.searchParams.get('paymentReference') ?? '';
-    const esc = (s: string) =>
-      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    let productId = '';
-    if (ref) {
-      try {
-        const { data } = await supabase.from('transactions')
-          .select('product_id')
-          .eq('reference', ref).eq('type', 'debit').maybeSingle();
-        productId = data?.product_id ?? '';
-      } catch { /* no product — show the manual page below */ }
-    }
-    const deepLink = productId && ref
-      ? `com.vendi.app://payment-return?productId=${encodeURIComponent(productId)}&paymentReference=${encodeURIComponent(ref)}`
-      : '';
-    const openLine = deepLink
-      ? `<p>If the app didn't open, <a href="${deepLink}">tap here to return to Vendi</a>, or switch back to the app — your order appears there once the payment is confirmed.</p>`
-      : `<p>Switch back to the Vendi app — your order appears there once the payment is confirmed.</p>`;
-    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Payment complete — Vendi</title><style>body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#fff;color:#111;display:flex;min-height:100vh;align-items:center;justify-content:center;text-align:center;padding:24px}h1{font-size:22px;margin:0 0 8px}p{color:#666;font-size:15px;line-height:1.5;margin:0 0 4px}.ref{color:#999;font-size:12px;margin-top:16px}.dot{width:56px;height:56px;border-radius:50%;background:#f97316;color:#fff;font-size:28px;line-height:56px;margin:0 auto 16px}a{color:#f97316;font-weight:700}</style></head><body><div><div class="dot">✓</div><h1>Payment complete</h1><p>Your payment was received. Opening the Vendi app…</p>${openLine}${ref ? `<p class="ref">Reference: ${esc(ref)}</p>` : ''}</div>${deepLink ? `<script>window.location.replace(${JSON.stringify(deepLink)});</script>` : ''}</body></html>`;
-    return new Response(html, { headers: { 'Content-Type': 'text/html' }, status: 200 });
+    return new Response('Method not allowed', { headers: corsHeaders, status: 405 });
   }
 
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
@@ -328,10 +313,84 @@ Deno.serve(async (req) => {
     if (row.status === 'failed') {
       // A row closed because the buyer cancelled is not a refund — no money
       // moved, so the app must not say "your payment was returned".
+      // EXCEPT: if the caller now supplies a Monnify transaction
+      // reference, the buyer may have paid AFTER closing the checkout.
+      // Verify it — a successful late payment is refunded in full below
+      // (guarded, exactly once) instead of being silently dropped.
+      const lateTxRef = String(body.monnifyTransactionReference ?? body.transactionReference ?? '');
+      if (meta.failure_reason === 'user_cancelled' && lateTxRef) {
+        let late: any;
+        try {
+          late = await verifyWithMonnify(lateTxRef);
+        } catch (e: any) {
+          console.error('Late-payment verify failed for', paymentReference, e);
+          throw new Error(`Monnify verify failed: ${e?.message ?? 'unknown error'}`);
+        }
+        const lateStatus = String(late?.paymentStatus ?? '').toUpperCase();
+        const lateAmount = Number(late?.amountPaid ?? 0);
+        if (
+          (lateStatus === 'PAID' || lateStatus === 'OVERPAID') &&
+          String(late?.paymentReference ?? '') === paymentReference &&
+          lateAmount >= gatewayTotal
+        ) {
+          const { data: claimedRefund } = await supabase
+            .from('transactions')
+            .update({ metadata: { ...meta, late_refund_paid: true } })
+            .eq('id', row.id)
+            .eq('status', 'failed')
+            .is('metadata->>late_refund_paid', null)
+            .select('id');
+          if (!claimedRefund || claimedRefund.length === 0) {
+            return ok({ refunded: true, late_payment: true, already: true });
+          }
+          const releaseLateRefundClaim = async () => {
+            const { late_refund_paid: _claimed, ...metaWithoutClaim } = meta;
+            await supabase.from('transactions')
+              .update({ metadata: metaWithoutClaim })
+              .eq('id', row.id)
+              .eq('status', 'failed');
+          };
+          try {
+            await adjustBalance(supabase, row.wallet_id, gatewayTotal);
+          } catch (e: any) {
+            await releaseLateRefundClaim();
+            throw new Error(`Late-payment refund credit failed: ${e?.message ?? 'unknown error'}`);
+          }
+          const { error: lateRefundInsertError } = await supabase.from('transactions').insert({
+            wallet_id: row.wallet_id,
+            user_id: row.user_id,
+            product_id: row.product_id,
+            seller_id: row.seller_id,
+            amount: gatewayTotal,
+            type: 'refund',
+            status: 'successful',
+            title: `Refund: Monnify payment ${row.reference}`,
+            reference: `RFND-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`,
+            metadata: {
+              provider: 'monnify',
+              payment_reference: row.reference,
+              gateway_total: gatewayTotal,
+              reason: 'late_payment_after_cancel',
+              monnify_transaction_reference: lateTxRef,
+            },
+          });
+          if (lateRefundInsertError) {
+            console.error('Late-payment refund ledger insert failed after wallet credit:', lateRefundInsertError, 'for', row.reference);
+            try { await adjustBalance(supabase, row.wallet_id, -gatewayTotal); } catch { /* best-effort reversal; the 500 below sends it to manual review */ }
+            await releaseLateRefundClaim();
+            throw new Error(`Late-payment refund ledger failed: ${lateRefundInsertError.message}`);
+          }
+          return ok({ refunded: true, late_payment: true });
+        }
+      }
       if (meta.failure_reason === 'user_cancelled') {
         return ok({ paid: false, cancelled: true, already: true });
       }
-      return ok({ refunded: true, already: true });
+      // M-17: never claim a refund that never happened.
+      if (await refundRowExists(supabase, paymentReference)) {
+        return ok({ refunded: true, already: true });
+      }
+      return ok({ paid: false, failed: true, already: true });
     }
     // A row stuck in 'processing' is a terminal trap: a crash between the
     // pending → processing claim and the final mark strands a paid row
@@ -367,7 +426,10 @@ Deno.serve(async (req) => {
               seller_net: sellerNet,
             });
           }
-          if (fresh?.status === 'failed') return ok({ refunded: true, already: true });
+          if (fresh?.status === 'failed') {
+            if (await refundRowExists(supabase, paymentReference)) return ok({ refunded: true, already: true });
+            return ok({ paid: false, failed: true, already: true });
+          }
           return ok({ error: 'Payment is being processed by another run' }, 409);
         }
         // Reaped — fall through as a pending row; the claim below takes it.
@@ -434,7 +496,23 @@ Deno.serve(async (req) => {
         }).eq('id', row.id).eq('status', 'pending');
         return ok({ paid: false, paymentStatus, dead: true });
       }
-      if (paymentStatus === 'PARTIALLY_PAID' || amountPaid < gatewayTotal) {
+      // N-L3: a partial payment used to leave the row pending forever
+      // with no refund path. PARTIALLY_PAID is terminal (the payment
+      // session ended short), so close it as failed and refund what was
+      // actually paid (amountPaid, not the full gateway total). Any
+      // other non-paid status (e.g. PENDING mid-payment) may still
+      // complete, so it stays pending below.
+      if (paymentStatus === 'PARTIALLY_PAID') {
+        if (amountPaid > 0) {
+          return await refundBuyer(supabase, row, meta, gatewayTotal, 'partial_payment', monnifyTxRef, amountPaid);
+        }
+        await supabase.from('transactions').update({
+          status: 'failed',
+          metadata: { ...meta, failure_reason: 'PARTIALLY_PAID' },
+        }).eq('id', row.id).eq('status', 'pending');
+        return ok({ paid: false, paymentStatus: 'PARTIALLY_PAID', dead: true });
+      }
+      if (amountPaid > 0 && amountPaid < gatewayTotal) {
         return ok({ paid: false, paymentStatus: 'PARTIALLY_PAID' });
       }
       // The buyer closed the checkout without paying. Close the row so it
@@ -451,7 +529,17 @@ Deno.serve(async (req) => {
       return ok({ paid: false, paymentStatus });
     }
     if (amountPaid < gatewayTotal) {
+      if (amountPaid > 0) {
+        return await refundBuyer(supabase, row, meta, gatewayTotal, 'partial_payment', monnifyTxRef, amountPaid);
+      }
       return ok({ paid: false, paymentStatus: 'PARTIALLY_PAID' });
+    }
+    // Overpayment: the escrow below is built from the initialize-time
+    // snapshot (gatewayTotal), never from what was paid — the excess is
+    // capped out of the escrow. Log it loudly so it can be reconciled
+    // by hand.
+    if (amountPaid > gatewayTotal) {
+      console.error('Monnify overpayment for', paymentReference, ': paid', amountPaid, 'expected', gatewayTotal, 'excess', round2(amountPaid - gatewayTotal));
     }
 
     // 3. Paid. Claim the checkout row FIRST (pending → processing) before
@@ -481,7 +569,10 @@ Deno.serve(async (req) => {
           seller_net: sellerNet,
         });
       }
-      if (fresh?.status === 'failed') return ok({ refunded: true, already: true });
+      if (fresh?.status === 'failed') {
+        if (await refundRowExists(supabase, paymentReference)) return ok({ refunded: true, already: true });
+        return ok({ paid: false, failed: true, already: true });
+      }
       return ok({ paid: false, error: 'Payment is being processed by another run' }, 409);
     }
 
@@ -537,7 +628,10 @@ Deno.serve(async (req) => {
       });
     }
 
-    const itemGone = !product || product.status === 'SOLD';
+    // M-18: treat the item as gone unless it is still for sale. A listing
+    // rejected, drafted, or still in review after the buyer paid is
+    // refunded instead of being sold and flipped SOLD.
+    const itemGone = !product || (product.status !== 'ACTIVE' && product.status !== 'APPROVED');
     if (itemGone) {
       // Item is gone — full refund (total + gateway fee) to the wallet.
       return await refundBuyer(supabase, row, meta, gatewayTotal, 'item_sold', monnifyTxRef);
@@ -583,7 +677,13 @@ Deno.serve(async (req) => {
         // escrow falls through to the card branch and the seller waits a
         // day longer. The webhook stamps the same field from its event;
         // the verify response carries it too.
-        payment_method: verified.paymentMethod ?? null,
+        // N-L5: the `paymentMethod` field name comes from the Monnify
+        // verify response shape as implemented here — it has NOT been
+        // confirmed against a real live Monnify response (no live call
+        // was made). If the field is absent the value is null and the
+        // sweep safely falls back to the card (T+1) schedule, which is
+        // the conservative side: the seller waits longer, never shorter.
+        payment_method: typeof verified.paymentMethod === 'string' ? verified.paymentMethod : null,
         payment_reference: paymentReference,
         gateway_fee: meta.gateway_fee,
         gateway_total: gatewayTotal,
@@ -592,8 +692,13 @@ Deno.serve(async (req) => {
     });
     // If this insert fails after the product was marked SOLD, restore the
     // product and refund the buyer — the money is always safe.
+    // N-L4: restore only the pre-sale status (ACTIVE or APPROVED — the
+    // M-18 gate above guarantees one of those), never blindly ACTIVE:
+    // an APPROVED listing must not be downgraded to ACTIVE by a failed
+    // escrow, and a listing an admin pulled meanwhile must not be
+    // resurrected.
     if (escrowError) {
-      await supabase.from('products').update({ status: 'ACTIVE' }).eq('id', product.id).eq('status', 'SOLD');
+      await supabase.from('products').update({ status: product.status }).eq('id', product.id).eq('status', 'SOLD');
       return await refundBuyer(supabase, row, meta, gatewayTotal, 'escrow_failed', monnifyTxRef);
     }
 
@@ -621,7 +726,8 @@ Deno.serve(async (req) => {
           notified: fresh.metadata?.notified,
         });
       }
-      return ok({ refunded: true, already: true });
+      if (await refundRowExists(supabase, paymentReference)) return ok({ refunded: true, already: true });
+      return ok({ paid: false, failed: true, already: true });
     }
 
     // This run claimed the escrow — notify both parties exactly once, here.
@@ -657,7 +763,10 @@ Deno.serve(async (req) => {
 /** Marks the checkout 'failed' (exactly once) and returns the full amount
  *  the buyer paid — total + gateway fee — to their Vendi wallet, with a
  *  refund row. The buyer gets the item OR the money back, never both. */
-async function refundBuyer(supabase: any, row: any, meta: any, gatewayTotal: number, reason: string, monnifyTxRef: string) {
+async function refundBuyer(supabase: any, row: any, meta: any, gatewayTotal: number, reason: string, monnifyTxRef: string, refundAmount: number | null = null) {
+  // refundAmount defaults to the full gateway total; a partial payment
+  // (N-L3) refunds only what was actually paid.
+  const amount = refundAmount ?? gatewayTotal;
   const { data: claimed } = await supabase
     .from('transactions')
     .update({ status: 'failed', metadata: { ...meta, monnify_transaction_reference: monnifyTxRef, failure_reason: reason } })
@@ -675,20 +784,31 @@ async function refundBuyer(supabase: any, row: any, meta: any, gatewayTotal: num
         seller_net: Number(meta.item_price ?? 0) - Number(meta.seller_fee_owed ?? 0),
       });
     }
-    return ok({ refunded: true, already: true });
+    // M-17: no refund row, no refunded:true.
+    if (await refundRowExists(supabase, row.reference)) return ok({ refunded: true, already: true });
+    return ok({ paid: false, failed: true, already: true });
   }
 
-  await adjustBalance(supabase, row.wallet_id, gatewayTotal);
-  await supabase.from('transactions').insert({
+  // M-15: the refund reference is a fresh random UUID — the old
+  // deterministic `RFND-<reference>` collided on a retry (unique index)
+  // and the insert error was never even captured. If the ledger insert
+  // fails after the credit, reverse the credit before throwing — never
+  // leave an unaccounted wallet credit with no ledger row.
+  try {
+    await adjustBalance(supabase, row.wallet_id, amount);
+  } catch (e: any) {
+    throw new Error(`Refund credit failed: ${e?.message ?? 'unknown error'}`);
+  }
+  const { error: refundInsertError } = await supabase.from('transactions').insert({
     wallet_id: row.wallet_id,
     user_id: row.user_id,
     product_id: row.product_id,
     seller_id: row.seller_id,
-    amount: gatewayTotal,
+    amount,
     type: 'refund',
     status: 'successful',
     title: `Refund: Monnify payment ${row.reference}`,
-    reference: `RFND-${row.reference}`,
+    reference: `RFND-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`,
     metadata: {
       provider: 'monnify',
       payment_reference: row.reference,
@@ -696,6 +816,11 @@ async function refundBuyer(supabase: any, row: any, meta: any, gatewayTotal: num
       reason,
     },
   });
-  console.log('Refunded', gatewayTotal, 'to wallet for', row.reference);
+  if (refundInsertError) {
+    console.error('Refund ledger insert failed after wallet credit:', refundInsertError, 'for', row.reference);
+    try { await adjustBalance(supabase, row.wallet_id, -amount); } catch { /* best-effort reversal; the 500 below sends it to manual review */ }
+    throw new Error(`Refund ledger failed: ${refundInsertError.message}`);
+  }
+  console.log('Refunded', amount, 'to wallet for', row.reference);
   return ok({ refunded: true });
 }

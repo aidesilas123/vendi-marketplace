@@ -18,6 +18,20 @@
 -- usually leaves the checkout row non-successful, so a refunded buyer
 -- cannot review — that is the intended side of the line.
 --
+-- But a review written DURING the window stands even if the deal is
+-- then refunded (audit M-14): the cleanup trigger below flags reviews
+-- from that buyer/seller pair for admin review when the deal's money
+-- moves back. Flagged reviews are NOT auto-deleted — an admin decides
+-- (retaliatory review of a returned item, or a glowing review of an
+-- item that went back, both deserve a human look). Until the app
+-- filters flagged rows from public display, treat flagged_for_review
+-- as the admin queue: the profile / product pages should exclude rows
+-- with flagged_for_review = true, and an admin clears the flag with
+--   update public.seller_reviews set flagged_for_review = false
+--   where id = '<review-id>';
+-- (service role / SQL editor only — there is no client UPDATE policy
+-- on seller_reviews, so the flag cannot be cleared from the app.)
+--
 -- Service role (edge functions) and direct database sessions (no JWT at
 -- all) bypass the trigger, mirroring prevent_privilege_escalation in
 -- rls-policies.sql.
@@ -62,3 +76,68 @@ drop trigger if exists seller_reviews_require_transaction on public.seller_revie
 create trigger seller_reviews_require_transaction
   before insert on public.seller_reviews
   for each row execute function public.require_review_transaction();
+
+-- Rating range (audit H-19 gap): the review UI is 1–5 stars
+-- (src/app/product/page.tsx: the star picker rejects 0 and submits
+-- 1–5), so the database enforces the same range. Without this, a raw
+-- insert could store rating 0, 6 or -100 and corrupt the seller's
+-- average_rating. Added only if the constraint does not exist yet, so
+-- the file stays re-runnable. NOTE: if live rows already carry a rating
+-- outside 1–5, this ALTER FAILS — find them first:
+--   select rating, count(*) from public.seller_reviews
+--    where rating < 1 or rating > 5 group by rating;
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'seller_reviews_rating_check'
+      and conrelid = 'public.seller_reviews'::regclass
+  ) then
+    alter table public.seller_reviews
+      add constraint seller_reviews_rating_check
+      check (rating >= 1 and rating <= 5);
+  end if;
+end $$;
+
+-- Cleanup (audit M-14): when a deal's money moves back, flag the
+-- reviews from that buyer/seller pair for admin review.
+--
+-- Which row signals "refunded" depends on the path:
+--   * online checkout: the checkout row is type 'debit'; it goes
+--     'successful' -> 'failed' / 'cancelled' / 'refunded' when the
+--     payment is reversed. ('refunded' is not written by any code
+--     today — it is included so a future status spelling is covered.)
+--   * wallet checkout: the hold row is type 'escrow_hold'; it goes
+--     'pending' / 'disputed' -> 'cancelled' in the cancel / resolve
+--     refund RPCs (cancel-escrow-refund.sql, resolve-dispute-refund.sql).
+-- Either transition flags every review by that buyer of that seller
+-- (seller_reviews has no product_id, so the flag is per pair — the
+-- admin sees the pair and decides). The flag is set, never cleared,
+-- by this trigger: only an admin clears it (see the header).
+alter table public.seller_reviews
+  add column if not exists flagged_for_review boolean not null default false;
+
+create or replace function public.flag_reviews_on_refund()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if (old.type = 'debit' and old.status = 'successful'
+        and new.status in ('failed', 'cancelled', 'refunded'))
+     or (old.type = 'escrow_hold' and old.status in ('pending', 'disputed')
+        and new.status = 'cancelled') then
+    update public.seller_reviews
+       set flagged_for_review = true
+     where buyer_id = new.user_id
+       and seller_id = new.seller_id;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists seller_reviews_flag_on_refund on public.transactions;
+create trigger seller_reviews_flag_on_refund
+  after update on public.transactions
+  for each row execute function public.flag_reviews_on_refund();

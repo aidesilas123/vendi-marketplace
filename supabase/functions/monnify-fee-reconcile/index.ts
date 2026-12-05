@@ -49,6 +49,22 @@ const json = (body: unknown, status = 200) =>
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+// L6: constant-time string comparison. No early return on a length
+// mismatch and no trimming: the loop runs over the longer length and
+// the length difference is folded into the result, so the time taken
+// does not reveal where (or whether) the strings differ. (Same shape
+// as the helper in monnify-webhook, minus that helper's early return.)
+function constantTimeEqual(a: string, b: string): boolean {
+  const len = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < len; i++) {
+    const ac = i < a.length ? a.charCodeAt(i) : 0;
+    const bc = i < b.length ? b.charCodeAt(i) : 0;
+    diff |= ac ^ bc;
+  }
+  return diff === 0;
+}
+
 async function monnifyAccessToken(): Promise<string> {
   const apiKey = Deno.env.get('MONNIFY_API_KEY')!;
   const secretKey = Deno.env.get('MONNIFY_SECRET_KEY')!;
@@ -113,7 +129,10 @@ async function adjustBalance(walletId: string, delta: number) {
 
 // Refunds a PAID fee whose fulfilment is impossible (listing gone). Moves the
 // fee row pending -> failed exactly once, credits the wallet, records a refund row.
-async function refundFee(row: any, meta: any, gatewayTotal: number, reason: string, monnifyTxRef: string) {
+async function refundFee(row: any, meta: any, gatewayTotal: number, reason: string, monnifyTxRef: string, refundAmount: number | null = null) {
+  // refundAmount defaults to the full gateway total; a partial payment
+  // (N-L3) refunds only what was actually paid.
+  const amount = refundAmount ?? gatewayTotal;
   const { data: claimed } = await supabase
     .from('transactions')
     .update({ status: 'failed', metadata: { ...meta, monnify_transaction_reference: monnifyTxRef, failure_reason: reason } })
@@ -121,24 +140,109 @@ async function refundFee(row: any, meta: any, gatewayTotal: number, reason: stri
     .in('status', ['pending', 'processing'])
     .select('id');
   if (!claimed || claimed.length === 0) return { refunded: false, already: true };
-  await adjustBalance(row.wallet_id, gatewayTotal);
-  await supabase.from('transactions').insert({
+  // M-15: the refund reference is a fresh random UUID — the old
+  // deterministic `RFND-<reference>` collided on a retry (unique index)
+  // and the insert error was never even captured. If the ledger insert
+  // fails after the credit, reverse the credit before throwing — never
+  // leave an unaccounted wallet credit with no ledger row.
+  try {
+    await adjustBalance(row.wallet_id, amount);
+  } catch (e: any) {
+    throw new Error(`Refund credit failed: ${e?.message ?? 'unknown error'}`);
+  }
+  const { error: refundInsertError } = await supabase.from('transactions').insert({
     user_id: row.user_id,
     wallet_id: row.wallet_id,
+    // N-L4: the fee-row refund carries the product (sponsorships) so the
+    // refund is traceable to the listing it was paid for.
+    product_id: row.product_id ?? meta.product_id ?? null,
+    type: 'refund',
+    status: 'successful',
+    amount,
+    title: `Refund: ${row.title}`,
+    reference: `RFND-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`,
+    metadata: { original_ref: row.reference, provider: 'monnify', reason },
+  });
+  if (refundInsertError) {
+    console.error('Refund ledger insert failed after wallet credit:', refundInsertError, 'for', row.reference);
+    try { await adjustBalance(row.wallet_id, -amount); } catch { /* best-effort reversal; the 500 below sends it to manual review */ }
+    throw new Error(`Refund ledger failed: ${refundInsertError.message}`);
+  }
+  return { refunded: true };
+}
+
+// M-17: guarded late-payment refund for a fee row closed as
+// user_cancelled. Same claim-first shape as the checkout reconciles:
+// claim late_refund_paid exactly once, credit only if the claim
+// touched a row, reverse the credit and release the claim if the
+// ledger insert fails, 500 (throw) on any failure so the caller
+// retries instead of being told the money was returned.
+async function refundLateFeePayment(row: any, meta: any, gatewayTotal: number, monnifyTxRef: string) {
+  let late: any;
+  try {
+    late = await verifyWithMonnify(monnifyTxRef);
+  } catch (e: any) {
+    console.error('Late-payment verify failed for', row.reference, e);
+    throw new Error(`Monnify verify failed: ${e?.message ?? 'unknown error'}`);
+  }
+  const lateStatus = String(late?.paymentStatus ?? '').toUpperCase();
+  const lateAmount = Number(late?.amountPaid ?? 0);
+  if (
+    (lateStatus !== 'PAID' && lateStatus !== 'OVERPAID') ||
+    String(late?.paymentReference ?? '') !== row.reference ||
+    lateAmount < gatewayTotal
+  ) {
+    return { refunded: false, late_payment: false };
+  }
+  const { data: claimedRefund } = await supabase
+    .from('transactions')
+    .update({ metadata: { ...meta, late_refund_paid: true } })
+    .eq('id', row.id)
+    .eq('status', 'failed')
+    .is('metadata->>late_refund_paid', null)
+    .select('id');
+  if (!claimedRefund || claimedRefund.length === 0) {
+    return { refunded: true, late_payment: true, already: true };
+  }
+  const releaseLateRefundClaim = async () => {
+    const { late_refund_paid: _claimed, ...metaWithoutClaim } = meta;
+    await supabase.from('transactions')
+      .update({ metadata: metaWithoutClaim })
+      .eq('id', row.id)
+      .eq('status', 'failed');
+  };
+  try {
+    await adjustBalance(row.wallet_id, gatewayTotal);
+  } catch (e: any) {
+    await releaseLateRefundClaim();
+    throw new Error(`Late-payment refund credit failed: ${e?.message ?? 'unknown error'}`);
+  }
+  const { error: lateRefundInsertError } = await supabase.from('transactions').insert({
+    wallet_id: row.wallet_id,
+    user_id: row.user_id,
+    product_id: row.product_id ?? meta.product_id ?? null,
     type: 'refund',
     status: 'successful',
     amount: gatewayTotal,
     title: `Refund: ${row.title}`,
-    reference: `RFND-${row.reference}`,
-    metadata: { original_ref: row.reference, reason },
+    reference: `RFND-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`,
+    metadata: { original_ref: row.reference, provider: 'monnify', reason: 'late_payment_after_cancel', monnify_transaction_reference: monnifyTxRef },
   });
-  return { refunded: true };
+  if (lateRefundInsertError) {
+    console.error('Late-payment refund ledger insert failed after wallet credit:', lateRefundInsertError, 'for', row.reference);
+    try { await adjustBalance(row.wallet_id, -gatewayTotal); } catch { /* best-effort reversal; the 500 below sends it to manual review */ }
+    await releaseLateRefundClaim();
+    throw new Error(`Late-payment refund ledger failed: ${lateRefundInsertError.message}`);
+  }
+  return { refunded: true, late_payment: true };
 }
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
+  // N-L6: the GET handler was dead code ("is running" probe). GET is not
+  // a reconcile — reject it.
   if (req.method === 'GET') {
-    return new Response('monnify-fee-reconcile is running', { headers: corsHeaders });
+    return new Response('Method not allowed', { headers: corsHeaders, status: 405 });
   }
   try {
     const body = await req.json().catch(() => ({}));
@@ -146,7 +250,15 @@ Deno.serve(async (req) => {
     if (!paymentReference) throw new Error('Missing paymentReference');
 
     const authHeader = req.headers.get('Authorization') ?? '';
-    const isServiceRole = authHeader.includes(Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '___none___');
+    // L6: the old `authHeader.includes(SUPABASE_SERVICE_ROLE_KEY)` was
+    // a substring test — any header containing the key anywhere
+    // matched, and the comparison itself was not constant-time.
+    // Compare the FULL header against `Bearer <key>` in constant time.
+    // Behaviour is unchanged: a service-role caller skips the user-auth
+    // path below. An unset key never matches.
+    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
+    const isServiceRole = serviceRoleKey !== '' &&
+      constantTimeEqual(authHeader, `Bearer ${serviceRoleKey}`);
     let callerId: string | null = null;
     if (!isServiceRole) {
       const { data: { user }, error: authError } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
@@ -167,12 +279,25 @@ Deno.serve(async (req) => {
       return json({ success: false, error: 'Not a fee payment' }, 400);
     }
     if (callerId && row.user_id !== callerId) return json({ success: false, error: 'Forbidden' }, 403);
+    const gatewayTotal = Number(meta.gateway_total ?? Math.abs(Number(row.amount)));
 
     if (row.status === 'successful') {
       return json({ success: true, paid: true, kind, already: true });
     }
-    if (row.status === 'failed' && meta.failure_reason === 'user_cancelled') {
-      return json({ success: true, paid: false, kind, cancelled: true, already: true });
+    if (row.status === 'failed') {
+      // M-17: a fee row closed as user_cancelled may still have been paid
+      // late — verify it and refund it (guarded, exactly once) instead
+      // of silently dropping the money.
+      const lateTxRef = String(body?.transactionReference ?? body?.monnifyTransactionReference ?? '');
+      if (meta.failure_reason === 'user_cancelled' && lateTxRef) {
+        const r = await refundLateFeePayment(row, meta, gatewayTotal, lateTxRef);
+        if (r.refunded) return json({ success: true, paid: false, kind, refunded: true, late_payment: true, already: !!r.already });
+        return json({ success: true, paid: false, kind, cancelled: true, already: true });
+      }
+      if (meta.failure_reason === 'user_cancelled') {
+        return json({ success: true, paid: false, kind, cancelled: true, already: true });
+      }
+      return json({ success: true, paid: false, kind, already: true });
     }
     // A row stuck in 'processing' is a terminal trap: a crash between the
     // pending → processing claim and the final mark strands a paid row
@@ -212,7 +337,6 @@ Deno.serve(async (req) => {
       return json({ success: true, paid: false, kind, already: true });
     }
 
-    const gatewayTotal = Number(meta.gateway_total ?? Math.abs(Number(row.amount)));
     let monnifyTxRef = body?.transactionReference ?? meta.monnify_transaction_reference ?? null;
 
     let verified: any = null;
@@ -252,6 +376,21 @@ Deno.serve(async (req) => {
 
     const status = String(verified.paymentStatus ?? '');
     const amountPaid = Number(verified.amountPaid ?? 0);
+    // N-L3: PARTIALLY_PAID is terminal (the payment session ended short)
+    // — close it as failed and refund what was actually paid instead of
+    // leaving the row pending forever.
+    if (status === 'PARTIALLY_PAID') {
+      if (amountPaid > 0) {
+        const r = await refundFee(row, meta, gatewayTotal, 'partial_payment', monnifyTxRef, amountPaid);
+        return json({ success: true, paid: false, kind, paymentStatus: 'PARTIALLY_PAID', refunded: r.refunded, partial_amount: amountPaid });
+      }
+      await supabase
+        .from('transactions')
+        .update({ status: 'failed', metadata: { ...meta, failure_reason: 'partially_paid' } })
+        .eq('id', row.id)
+        .eq('status', 'pending');
+      return json({ success: true, paid: false, kind, paymentStatus: 'PARTIALLY_PAID', dead: true });
+    }
     if (status !== 'PAID' && status !== 'OVERPAID') {
       if (DEAD_STATUSES.includes(status)) {
         await supabase
@@ -271,8 +410,23 @@ Deno.serve(async (req) => {
       }
       return json({ success: true, paid: false, kind, paymentStatus: status });
     }
+    // N-L3: a partial payment used to leave the row pending forever with
+    // no refund path. Close it as failed and refund what was actually
+    // paid (amountPaid, not the full gateway total). PAID/OVERPAID here
+    // is terminal, so refunding the shortfall is safe — unlike a
+    // still-running PENDING payment, this one is over.
     if (amountPaid < gatewayTotal) {
+      if (amountPaid > 0) {
+        const r = await refundFee(row, meta, gatewayTotal, 'partial_payment', monnifyTxRef, amountPaid);
+        return json({ success: true, paid: false, kind, paymentStatus: 'PARTIALLY_PAID', refunded: r.refunded, partial_amount: amountPaid });
+      }
       return json({ success: true, paid: false, kind, paymentStatus: 'PARTIALLY_PAID' });
+    }
+    // Overpayment: fulfilment is for the fee amount (gatewayTotal), never
+    // for what was paid — the excess is capped out of the fee. Log it
+    // loudly so it can be reconciled by hand.
+    if (amountPaid > gatewayTotal) {
+      console.error('Monnify fee overpayment for', paymentReference, ': paid', amountPaid, 'expected', gatewayTotal, 'excess', amountPaid - gatewayTotal);
     }
 
     // PAID — claim the row FIRST (pending → processing) before applying

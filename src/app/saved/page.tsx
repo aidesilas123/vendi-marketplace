@@ -60,12 +60,12 @@ async function fetchSavedItems(): Promise<SavedProduct[] | null> {
         campus,
         created_at,
         images,
+        seller_id,
 
         seller:seller_id (
           username,
           avatar_url,
           is_verified,
-          is_admin,
           average_rating
         )
       )
@@ -77,9 +77,24 @@ async function fetchSavedItems(): Promise<SavedProduct[] | null> {
 
   const rows = (data as unknown as SavedItemRow[]) || [];
   // A saved product may have since been deleted by its seller - drop those rows
-  return rows
+  const products = rows
     .filter((row) => row.product !== null)
     .map((row) => row.product as SavedProduct);
+  // users.is_admin is revoked for clients, so the seller join above
+  // cannot select it; merge it back from public_profiles.
+  const sellerIds = [...new Set(products.map((p: any) => p.seller_id).filter(Boolean))];
+  if (sellerIds.length > 0) {
+    const { data: adminRows, error: adminError } = await supabase
+      .from('public_profiles')
+      .select('id, is_admin')
+      .in('id', sellerIds);
+    if (adminError) throw adminError;
+    const byId = new Map((adminRows ?? []).map((r: any) => [String(r.id), r.is_admin === true]));
+    for (const p of products) {
+      if (p.seller) p.seller.is_admin = byId.get(String((p as any).seller_id)) ?? false;
+    }
+  }
+  return products;
 }
 
 export default function SavedItemsPage() {

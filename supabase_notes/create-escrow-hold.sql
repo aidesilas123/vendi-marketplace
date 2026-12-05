@@ -17,6 +17,20 @@
 --
 -- Run once in the Supabase SQL editor. Re-runnable (CREATE OR REPLACE
 -- FUNCTION).
+--
+-- H-07 (audit): the product lock is used for PRICE, not just status.
+-- The caller (process-escrow) computes the amounts from a product read
+-- taken before a seconds-long PIN call, so they are stale by
+-- construction. After locking the product row this RPC re-reads
+-- base_price / last_price / university_id from the LOCKED row and
+-- re-derives every amount: the item price must be the base price or a
+-- valid negotiated offer, the fee % must be the listing's institution
+-- rate (global platform_settings row as fallback), and the fee /
+-- total / revenue arithmetic must close exactly. A caller-supplied
+-- amount that disagrees with the locked row is refused, not silently
+-- recorded — the RPC is the trust boundary (service-role only), so it
+-- must never mint a hold where the wallet is debited ₦500,000 while
+-- the snapshot says item_price = ₦1,000.
 
 create or replace function public.create_escrow_hold(
   p_wallet_id uuid,
@@ -44,6 +58,13 @@ declare
   v_owner uuid;
   v_product_status text;
   v_product_seller uuid;
+  v_base_price numeric;
+  v_last_price numeric;
+  v_university_id text;
+  v_fee_pct numeric;
+  v_expected_pct numeric;
+  v_is_promo boolean;
+  v_expected_fee numeric;
   v_existing_id uuid;
   v_existing_status text;
   v_escrow_id uuid;
@@ -135,11 +156,20 @@ begin
     end if;
     return jsonb_build_object('escrow_id', v_existing_id, 'reference', p_reference, 'duplicate', true);
   end if;
+  -- B-L1: repeat the GLOBAL exists check here too, not just the narrow
+  -- same-buyer/wallet/product/amount match above. A concurrent call
+  -- with the same reference but a different wallet/user used to slip
+  -- past this re-check (only the UNIQUE constraint stopped it, as a
+  -- raw error) — now it is refused cleanly before the debit.
+  if exists (select 1 from public.transactions where reference = p_reference) then
+    raise exception 'Reference already used';
+  end if;
 
   -- Lock the product row and claim it in the same transaction as the
   -- debit: if it is already SOLD the whole transaction rolls back and
   -- the debit is undone — the listing is never sold twice.
-  select status, seller_id into v_product_status, v_product_seller
+  select status, seller_id, base_price, last_price, university_id
+    into v_product_status, v_product_seller, v_base_price, v_last_price, v_university_id
   from public.products
   where id = p_product_id
   for update;
@@ -151,6 +181,58 @@ begin
   end if;
   if v_product_status = 'SOLD' then
     raise exception 'This item has already been sold';
+  end if;
+
+  -- H-07: re-derive every amount from the LOCKED product row. The
+  -- caller computed them from an unlocked read taken before the PIN
+  -- check, so a seller repricing in between would otherwise flow
+  -- straight into the hold.
+  if v_base_price is null or v_base_price <= 0 then
+    raise exception 'This item has no valid price';
+  end if;
+  -- Valid price: the base price, or a negotiated offer between the
+  -- seller's minimum (last_price) and the base price — the same rule
+  -- process-escrow applies (offer < last_price or > base_price is
+  -- refused there; last_price 0 means no negotiation is open).
+  if p_item_price <> v_base_price
+     and not (v_last_price is not null and v_last_price > 0
+              and p_item_price >= v_last_price and p_item_price <= v_base_price) then
+    raise exception 'Item price does not match the listing';
+  end if;
+  -- Fee settings: the listing's institution row, else the global row
+  -- (platform_settings id = 1). The listing's university_id is
+  -- UPPERCASED in the DB; the slug is normalized to lowercase — the
+  -- same rule as the edge functions.
+  select platform_fee_percentage, is_launch_promo_active
+    into v_fee_pct, v_is_promo
+  from public.institution_settings
+  where university_id = lower(coalesce(v_university_id, ''));
+  if not found then
+    select platform_fee_percentage, is_launch_promo_active
+      into v_fee_pct, v_is_promo
+    from public.platform_settings
+    where id = 1;
+    if not found then
+      raise exception 'Could not load platform settings';
+    end if;
+  end if;
+  v_fee_pct := coalesce(v_fee_pct, 0);
+  -- The caller zeroes the rate and the fees when a launch promo is
+  -- active (same rule as process-escrow / pricing.ts), so the expected
+  -- rate is 0 in that case, not the institution rate.
+  v_expected_pct := case when coalesce(v_is_promo, false) then 0 else v_fee_pct end;
+  v_expected_fee := case when coalesce(v_is_promo, false) then 0 else floor(p_item_price * v_fee_pct / 100) end;
+  if p_platform_fee_percent is distinct from v_expected_pct then
+    raise exception 'Platform fee percentage does not match the listing''s institution';
+  end if;
+  if p_buyer_fee <> v_expected_fee or p_seller_fee <> v_expected_fee then
+    raise exception 'Fee amounts do not match the listing''s institution';
+  end if;
+  if p_total_charge <> p_item_price + p_buyer_fee then
+    raise exception 'Total charge does not match the item price and fee';
+  end if;
+  if p_platform_revenue <> p_buyer_fee + p_seller_fee then
+    raise exception 'Platform revenue does not match the fees';
   end if;
 
   -- Debit + hold row + SOLD claim in the same transaction: either all

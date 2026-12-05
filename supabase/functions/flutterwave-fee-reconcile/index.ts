@@ -23,10 +23,9 @@
 // verified status must be 'successful', the amount must cover the gateway
 // total, and the currency must be NGN.
 //
-// GET (no body): the landing page Flutterwave redirects the buyer's browser
-// to after payment. It bounces the browser back into the app via the
-// com.vendi.app://payment-return deep link, and tells the buyer to return
-// manually if the bounce doesn't fire.
+// GET: no landing page here (N-L6 — the old deep-link rendering page was
+// dead code: no redirect_url is ever passed, and the app reconciles on
+// return). GET returns 405.
 //
 // Env: FLUTTERWAVE_SECRET_KEY, FLUTTERWAVE_BASE_URL (defaults to
 // https://api.flutterwave.com; the key itself selects test vs live).
@@ -96,7 +95,17 @@ async function verifyByTxRef(txRef: string) {
     throw new Error(`Flutterwave lookup failed: ${data?.message ?? res.status}`);
   }
   const list = Array.isArray(data?.data) ? data.data : [];
-  return list.length > 0 ? list[0] : null;
+  // M-20: never trust list order — a failed/pending first entry could close
+  // a row dead while a later entry is successful. Prefer a successful
+  // transaction, else the latest by created_at.
+  const successful = list.filter((t: any) => String(t?.status ?? '').toLowerCase() === 'successful');
+  if (successful.length > 0) {
+    successful.sort((a: any, b: any) => new Date(b?.created_at ?? 0).getTime() - new Date(a?.created_at ?? 0).getTime());
+    return successful[0];
+  }
+  if (list.length === 0) return null;
+  const sorted = [...list].sort((a: any, b: any) => new Date(b?.created_at ?? 0).getTime() - new Date(a?.created_at ?? 0).getTime());
+  return sorted[0];
 }
 
 /** Optimistic-lock balance change (same helper as the monnify-webhook). */
@@ -122,7 +131,10 @@ async function adjustBalance(walletId: string, delta: number) {
 // -> failed exactly once, credits the wallet, records a refund row. The
 // refund reference is a fresh random UUID — never derived from the payment
 // reference, which would collide on a retry.
-async function refundFee(row: any, meta: any, gatewayTotal: number, reason: string, flutterwaveTxId: string) {
+async function refundFee(row: any, meta: any, gatewayTotal: number, reason: string, flutterwaveTxId: string, refundAmount: number | null = null) {
+  // refundAmount defaults to the full gateway total; a partial payment
+  // (N-L3) refunds only what was actually paid.
+  const amount = refundAmount ?? gatewayTotal;
   const { data: claimed } = await supabase
     .from('transactions')
     .update({ status: 'failed', metadata: { ...meta, flutterwave_transaction_id: flutterwaveTxId, failure_reason: reason } })
@@ -130,13 +142,23 @@ async function refundFee(row: any, meta: any, gatewayTotal: number, reason: stri
     .in('status', ['pending', 'processing'])
     .select('id');
   if (!claimed || claimed.length === 0) return { refunded: false, already: true };
-  await adjustBalance(row.wallet_id, gatewayTotal);
+  // M-15: if the ledger insert fails after the credit, reverse the
+  // credit before throwing — never leave an unaccounted wallet credit
+  // with no ledger row.
+  try {
+    await adjustBalance(row.wallet_id, amount);
+  } catch (e: any) {
+    throw new Error(`Refund credit failed: ${e?.message ?? 'unknown error'}`);
+  }
   const { error: refundInsertError } = await supabase.from('transactions').insert({
     user_id: row.user_id,
     wallet_id: row.wallet_id,
+    // N-L4: the fee-row refund carries the product (sponsorships) so the
+    // refund is traceable to the listing it was paid for.
+    product_id: row.product_id ?? meta.product_id ?? null,
     type: 'refund',
     status: 'successful',
-    amount: gatewayTotal,
+    amount,
     title: `Refund: ${row.title}`,
     reference: `RFND-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`,
     metadata: {
@@ -150,42 +172,93 @@ async function refundFee(row: any, meta: any, gatewayTotal: number, reason: stri
   });
   if (refundInsertError) {
     console.error('Refund ledger insert failed after wallet credit:', refundInsertError, 'for', row.reference);
+    try { await adjustBalance(row.wallet_id, -amount); } catch { /* best-effort reversal; the 500 below sends it to manual review */ }
     throw new Error(`Refund ledger failed: ${refundInsertError.message}`);
   }
   return { refunded: true };
 }
 
+// M-17: guarded late-payment refund for a fee row closed as
+// user_cancelled. Same claim-first shape as the checkout reconcile:
+// claim late_refund_paid exactly once, credit only if the claim
+// touched a row, reverse the credit and release the claim if the
+// ledger insert fails, 500 (throw) on any failure so the caller
+// retries instead of being told the money was returned.
+async function refundLateFeePayment(row: any, meta: any, gatewayTotal: number, flutterwaveTxId: string) {
+  let late: any;
+  try {
+    late = await verifyByTransactionId(flutterwaveTxId);
+  } catch (e: any) {
+    console.error('Late-payment verify failed for', row.reference, e);
+    throw new Error(`Flutterwave verify failed: ${e?.message ?? 'unknown error'}`);
+  }
+  const lateStatus = String(late?.status ?? '').toLowerCase();
+  const lateAmount = Number(late?.amount ?? 0);
+  const lateCurrency = String(late?.currency ?? 'NGN').toUpperCase();
+  if (
+    lateStatus !== 'successful' ||
+    String(late?.tx_ref ?? '') !== row.reference ||
+    lateAmount < gatewayTotal ||
+    lateCurrency !== 'NGN'
+  ) {
+    return { refunded: false, late_payment: false };
+  }
+  const { data: claimedRefund } = await supabase
+    .from('transactions')
+    .update({ metadata: { ...meta, late_refund_paid: true } })
+    .eq('id', row.id)
+    .eq('status', 'failed')
+    .is('metadata->>late_refund_paid', null)
+    .select('id');
+  if (!claimedRefund || claimedRefund.length === 0) {
+    return { refunded: true, late_payment: true, already: true };
+  }
+  const releaseLateRefundClaim = async () => {
+    const { late_refund_paid: _claimed, ...metaWithoutClaim } = meta;
+    await supabase.from('transactions')
+      .update({ metadata: metaWithoutClaim })
+      .eq('id', row.id)
+      .eq('status', 'failed');
+  };
+  try {
+    await adjustBalance(row.wallet_id, gatewayTotal);
+  } catch (e: any) {
+    await releaseLateRefundClaim();
+    throw new Error(`Late-payment refund credit failed: ${e?.message ?? 'unknown error'}`);
+  }
+  const { error: lateRefundInsertError } = await supabase.from('transactions').insert({
+    wallet_id: row.wallet_id,
+    user_id: row.user_id,
+    product_id: row.product_id ?? meta.product_id ?? null,
+    type: 'refund',
+    status: 'successful',
+    amount: gatewayTotal,
+    title: `Refund: ${row.title}`,
+    reference: `RFND-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`,
+    metadata: {
+      provider: 'flutterwave',
+      original_ref: row.reference,
+      payment_reference: row.reference,
+      gateway_total: gatewayTotal,
+      reason: 'late_payment_after_cancel',
+      flutterwave_transaction_id: flutterwaveTxId,
+    },
+  });
+  if (lateRefundInsertError) {
+    console.error('Late-payment refund ledger insert failed after wallet credit:', lateRefundInsertError, 'for', row.reference);
+    try { await adjustBalance(row.wallet_id, -gatewayTotal); } catch { /* best-effort reversal; the 500 below sends it to manual review */ }
+    await releaseLateRefundClaim();
+    throw new Error(`Late-payment refund ledger failed: ${lateRefundInsertError.message}`);
+  }
+  return { refunded: true, late_payment: true };
+}
+
 Deno.serve(async (req) => {
-  // Landing page for the browser Flutterwave redirects to after payment.
-  // Flutterwave only accepts http(s) redirect URLs, so this page is the
-  // bridge back into the app: it bounces the browser to the
-  // com.vendi.app://payment-return deep link (the same scheme the Google
-  // sign-in return uses). If the bounce doesn't fire, the page tells the
-  // buyer to return to the app manually — the app reconciles on return.
-  // The reference in the query is attacker-controlled, so it is escaped
-  // before it is rendered and encoded before it goes into the deep link.
+  // N-L6: the GET deep-link landing page was dead code (no redirect_url
+  // is ever passed) and claimed "Payment complete" unconditionally. GET
+  // is not a reconcile — reject it.
   if (req.method === 'GET') {
-    const url = new URL(req.url);
-    const ref = url.searchParams.get('paymentReference') ?? '';
-    const esc = (s: string) =>
-      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    let productId = '';
-    if (ref) {
-      try {
-        const { data } = await supabase.from('transactions')
-          .select('product_id, metadata')
-          .eq('reference', ref).eq('type', 'debit').maybeSingle();
-        productId = data?.product_id ?? data?.metadata?.product_id ?? '';
-      } catch { /* no product — show the manual page below */ }
-    }
-    const deepLink = ref
-      ? `com.vendi.app://payment-return?paymentReference=${encodeURIComponent(ref)}${productId ? `&productId=${encodeURIComponent(productId)}` : ''}`
-      : '';
-    const openLine = deepLink
-      ? `<p>If the app didn't open, <a href="${deepLink}">tap here to return to Vendi</a>, or switch back to the app — your fee is applied once the payment is confirmed.</p>`
-      : `<p>Switch back to the Vendi app — your fee is applied once the payment is confirmed.</p>`;
-    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Payment complete — Vendi</title><style>body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#fff;color:#111;display:flex;min-height:100vh;align-items:center;justify-content:center;text-align:center;padding:24px}h1{font-size:22px;margin:0 0 8px}p{color:#666;font-size:15px;line-height:1.5;margin:0 0 4px}.ref{color:#999;font-size:12px;margin-top:16px}.dot{width:56px;height:56px;border-radius:50%;background:#f97316;color:#fff;font-size:28px;line-height:56px;margin:0 auto 16px}a{color:#f97316;font-weight:700}</style></head><body><div><div class="dot">✓</div><h1>Payment complete</h1><p>Your payment was received. Opening the Vendi app…</p>${openLine}${ref ? `<p class="ref">Reference: ${esc(ref)}</p>` : ''}</div>${deepLink ? `<script>window.location.replace(${JSON.stringify(deepLink)});</script>` : ''}</body></html>`;
-    return new Response(html, { headers: { 'Content-Type': 'text/html' }, status: 200 });
+    return new Response('Method not allowed', { headers: corsHeaders, status: 405 });
   }
 
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
@@ -209,6 +282,29 @@ Deno.serve(async (req) => {
       callerId = user.id;
     }
 
+    // M-21: fail-closed per-user rate limit (20/hour) on the caller path.
+    // The internal webhook path is exempt (the webhook itself is rate
+    // limited). A limiter outage is a 503, never an open door.
+    if (!isServiceRole && callerId) {
+      let rlAllowed: boolean;
+      try {
+        const { data: rlData, error: rlError } = await supabase.rpc('check_rate_limit', {
+          p_user_id: callerId,
+          p_fn: 'flutterwave-fee-reconcile',
+          p_limit: 20,
+          p_window_minutes: 60,
+        });
+        if (rlError) throw rlError;
+        rlAllowed = rlData === true;
+      } catch (e) {
+        console.error('[flutterwave-fee-reconcile] rate-limit check failed:', e);
+        return json({ success: false, error: 'Reconcile is temporarily unavailable. Please try again shortly.' }, 503);
+      }
+      if (!rlAllowed) {
+        return json({ success: false, error: 'Too many reconcile attempts. Please try again later.' }, 429);
+      }
+    }
+
     // The fee row is the gate. Only the payer who started it (or the
     // webhook, internally) may reconcile it. The provider filter matters:
     // a Monnify fee row with the same reference must never be settled by
@@ -227,22 +323,36 @@ Deno.serve(async (req) => {
       return json({ success: false, error: 'Not a fee payment' }, 400);
     }
     if (callerId && row.user_id !== callerId) return json({ success: false, error: 'Forbidden' }, 403);
+    const gatewayTotal = Number(meta.gateway_total ?? Math.abs(Number(row.amount)));
 
     // Already decided — return the stored outcome (safe to call twice).
     if (row.status === 'successful') {
       return json({ success: true, paid: true, kind, already: true });
     }
-    if (row.status === 'failed' && meta.failure_reason === 'user_cancelled') {
-      return json({ success: true, paid: false, kind, cancelled: true, already: true });
+    if (row.status === 'failed') {
+      // M-17: a fee row closed as user_cancelled may still have been paid
+      // late — verify it and refund it (guarded, exactly once) instead
+      // of silently dropping the money.
+      const lateTxId = String(body?.flutterwaveTransactionId ?? body?.transactionId ?? '');
+      if (meta.failure_reason === 'user_cancelled' && lateTxId) {
+        const r = await refundLateFeePayment(row, meta, gatewayTotal, lateTxId);
+        if (r.refunded) return json({ success: true, paid: false, kind, refunded: true, late_payment: true, already: !!r.already });
+        return json({ success: true, paid: false, kind, cancelled: true, already: true });
+      }
+      if (meta.failure_reason === 'user_cancelled') {
+        return json({ success: true, paid: false, kind, cancelled: true, already: true });
+      }
+      return json({ success: true, paid: false, kind, already: true });
     }
-    // A row stuck in 'processing' is a terminal trap: a crash between the
-    // pending → processing claim and the final mark strands a paid row
-    // forever, because this gate rejects it and no sweep reaps it. Allow
-    // re-entry for a STALE processing row (not updated in 10 minutes):
-    // the reaper below moves it back to 'pending' (only if it is still
-    // 'processing' and still stale in the database), and this run then
-    // claims it through the normal path. A fresh processing row is still
-    // being worked by another run, so it keeps the stored outcome.
+    // H-16: a row stuck in 'processing' is a terminal trap — a crash
+    // between the pending → processing claim and the final mark strands
+    // a paid row forever, because this gate rejects it and no sweep
+    // reaps it. Allow re-entry for a STALE processing row (not updated
+    // in 10 minutes): the reaper below moves it back to 'pending'
+    // (only if it is still 'processing' and still stale in the
+    // database), and this run then claims it through the normal path. A
+    // fresh processing row is still being worked by another run, so it
+    // keeps the stored outcome.
     const STALE_PROCESSING_MS = 10 * 60 * 1000;
     if (row.status === 'processing') {
       const updatedAt = row.updated_at ? new Date(row.updated_at).getTime() : 0;
@@ -273,7 +383,6 @@ Deno.serve(async (req) => {
       return json({ success: true, paid: false, kind, already: true });
     }
 
-    const gatewayTotal = Number(meta.gateway_total ?? Math.abs(Number(row.amount)));
     let flutterwaveTxId = String(body?.flutterwaveTransactionId ?? body?.transactionId ?? meta.flutterwave_transaction_id ?? '');
 
     // Verify the payment directly with Flutterwave. The webhook event
@@ -343,17 +452,28 @@ Deno.serve(async (req) => {
       }
       return json({ success: true, paid: false, kind, paymentStatus: status });
     }
+    // N-L3: a partial payment used to leave the row pending forever with
+    // no refund path. Close it as failed and refund what was actually
+    // paid (amountPaid, not the full gateway total).
     if (amountPaid < gatewayTotal) {
+      if (amountPaid > 0) {
+        const r = await refundFee(row, meta, gatewayTotal, 'partial_payment', flutterwaveTxId, amountPaid);
+        return json({ success: true, paid: false, kind, paymentStatus: 'partial', refunded: r.refunded, partial_amount: amountPaid });
+      }
       return json({ success: true, paid: false, kind, paymentStatus: 'partial' });
+    }
+    // Overpayment: fulfilment is for the fee amount (gatewayTotal), never
+    // for what was paid — the excess is capped out of the fee. Log it
+    // loudly so it can be reconciled by hand.
+    if (amountPaid > gatewayTotal) {
+      console.error('Flutterwave fee overpayment for', paymentReference, ': paid', amountPaid, 'expected', gatewayTotal, 'excess', amountPaid - gatewayTotal);
     }
 
     // PAID — claim the row FIRST (pending → processing) before applying
     // the fee effect. If another run already claimed it, this touches 0
     // rows and we return that run's outcome instead of acting twice — so
     // a concurrent reconcile can never give 14 days for one sponsorship
-    // payment or file two verifications. updated_at is stamped here so
-    // the stale-processing re-entry above measures from the claim, not
-    // from row creation.
+    // payment or file two verifications.
     const { data: claimedRow } = await supabase
       .from('transactions')
       .update({
@@ -385,9 +505,7 @@ Deno.serve(async (req) => {
         // The admin writes 'stopped' on rejection; older code calls it
         // 'rejected'. Accept both spellings, so a rejected application
         // paid through another path is re-filed instead of having the
-        // money kept. The DB check constraint (supabase_notes/
-        // add-verification-status-constraint.sql) pins the allowed
-        // spellings so they cannot drift again.
+        // money kept.
         const isRejected = prior && prior.length > 0 &&
           ['stopped', 'rejected'].includes(String(prior[0].status ?? '').toLowerCase());
         if (!prior || prior.length === 0) {

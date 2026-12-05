@@ -20,11 +20,10 @@ import {
   closeCircleOutline
 } from 'ionicons/icons';
 import { PhotoSourceSheet } from '@/shared/PhotoSourceSheet';
+import { uploadMedia } from '@/lib/uploadMedia';
 
-// --- Cloudinary config — pull from env, unsigned upload preset only.
-const CLOUDINARY_CLOUD_NAME = process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME;
-const CLOUDINARY_UPLOAD_PRESET = process.env.NEXT_PUBLIC_CLOUDINARY_UPLOAD_PRESET;
-
+// (Avatar uploads go through the upload-media edge function — see
+// uploadToCloudinary below. No Cloudinary credentials live in this file.)
 const BIO_MAX = 160;
 
 type UsernameStatus = 'idle' | 'checking' | 'available' | 'taken';
@@ -160,39 +159,13 @@ export default function EditProfilePage() {
     checkUsername(clean, formData.id);
   };
 
-  // --- Cloudinary upload with progress via XHR ---
-  const uploadToCloudinary = (file: File) => {
-    return new Promise<string>((resolve, reject) => {
-      if (!CLOUDINARY_CLOUD_NAME || !CLOUDINARY_UPLOAD_PRESET) {
-        reject(new Error('Cloudinary env vars are missing.'));
-        return;
-      }
-
-      const xhr = new XMLHttpRequest();
-      const form = new FormData();
-      form.append('file', file);
-      form.append('upload_preset', CLOUDINARY_UPLOAD_PRESET);
-      form.append('folder', 'avatars');
-
-      xhr.open('POST', `https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}/image/upload`);
-
-      xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) {
-          setUploadProgress(Math.round((event.loaded / event.total) * 100));
-        }
-      };
-
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          const res = JSON.parse(xhr.responseText);
-          resolve(res.secure_url as string);
-        } else {
-          reject(new Error('Upload failed. Please try again.'));
-        }
-      };
-
-      xhr.onerror = () => reject(new Error('Network error during upload.'));
-      xhr.send(form);
+  // --- Avatar upload with progress, via the upload-media edge function
+  // (never straight to Cloudinary) — the server owns the preset, checks
+  // the file type, and files the photo under 'avatars/'. ---
+  const uploadToCloudinary = async (file: File): Promise<string> => {
+    return uploadMedia(file, {
+      folder: 'avatars',
+      onProgress: (pct) => setUploadProgress(pct),
     });
   };
 

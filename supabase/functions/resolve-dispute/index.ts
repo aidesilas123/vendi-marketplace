@@ -25,9 +25,10 @@
 //     DECIDES the refund — the dispute goes to 'awaiting_return' and a
 //     6-digit return code is minted for the seller; the money moves
 //     only when the buyer confirms the return with that code
-//     (confirm-return executes it: item price + buyer fee back to the
-//     buyer's wallet in full, listing back to ACTIVE). 'dismiss'
-//     rejects the dispute and the inspection window continues.
+//     (confirm-return executes it: item price + buyer fee + gateway
+//     fee back to the buyer's wallet in full, listing back to ACTIVE).
+//     'dismiss' rejects the dispute and the inspection window continues
+//     — via the resolve_dispute_dismiss RPC (one transaction).
 // Nothing moves automatically on a dispute — a human decides, and the
 // refund moves only when the buyer confirms the return with the
 // seller's code (or an admin forcing it through confirm-return),
@@ -41,12 +42,12 @@
 // resolved, moves the money and writes the ledger row in ONE database
 // transaction — either all of it happens or none does. A failure throws
 // before any money moves, so an admin retry runs cleanly. The
-// in-inspection 'refund' path claims nothing — it mints the return
-// code and only records the decision ('awaiting_return'); the money
-// moves in confirm-return.
-// 'dismiss' claims nothing either — its dispute update is conditional
-// on the row still being 'open' / 'under_review', and that condition is
-// its exactly-once guard.
+// in-inspection 'refund' path claims the dispute to 'awaiting_return'
+// first (the conditional update is the exactly-once guard) and only
+// then mints the return code, idempotently; the money moves in
+// confirm-return. 'dismiss' goes through the resolve_dispute_dismiss
+// RPC — dispute-resolve + tx-resume in one transaction, no manual
+// rollback.
 //
 // SCAFFOLDING: run `npx supabase functions new resolve-dispute` first,
 // then replace the generated index.ts with this file (no deno.json is
@@ -181,9 +182,12 @@ async function sendPush(
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
-  // disputeOriginalStatus is kept for the 'dismiss' rollback below; the
-  // money-moving paths no longer need bookkeeping — the RPCs are atomic,
-  // so a failure means nothing moved and an admin retry runs cleanly.
+  // disputeOriginalStatus is kept for the in-inspection 'refund' path:
+  // if the return-code mint fails after the dispute was claimed to
+  // 'awaiting_return', the dispute is rolled back to it (guarded) so an
+  // admin retry can run clean. The money-moving paths no longer need
+  // bookkeeping — the RPCs are atomic, so a failure means nothing moved
+  // and an admin retry runs cleanly.
   let disputeOriginalStatus: string | null = null;
   let payoutAmount = 0;
   let refundAmount = 0;
@@ -229,12 +233,22 @@ Deno.serve(async (req) => {
       throw new Error(`Cannot resolve a transaction that is ${transaction.status}`);
     }
 
-    const { data: dispute, error: disputeError } = await supabase
+    // H-02: select the dispute by status (latest non-terminal one),
+    // never maybeSingle() — a second dispute on the same order (raised
+    // after a dismiss) used to make maybeSingle error and wedge every
+    // resolution path. The partial unique index in
+    // dispute-single-open.sql guarantees at most one live dispute per
+    // order, but the ordered select stays correct even before it runs.
+    const { data: disputeRows, error: disputeError } = await supabase
       .from('disputes')
       .select('status')
       .eq('transaction_ref', transactionRef)
-      .maybeSingle();
-    if (disputeError || !dispute) throw new Error('Dispute not found');
+      .in('status', ['open', 'under_review', 'awaiting_return'])
+      .order('created_at', { ascending: false })
+      .limit(1);
+    if (disputeError) throw new Error('Dispute not found');
+    const dispute = disputeRows?.[0];
+    if (!dispute) throw new Error('Dispute not found');
     disputeOriginalStatus = dispute.status;
 
     const meta = transaction.metadata ?? {};
@@ -249,7 +263,13 @@ Deno.serve(async (req) => {
       throw new Error('Cannot release payment — the buyer has not confirmed receipt yet. Refund the buyer or dismiss the dispute instead.');
     }
     payoutAmount = Number(meta.item_price ?? 0) - Number(meta.seller_fee_owed ?? 0);
-    refundAmount = Number(meta.item_price ?? 0) + Number(meta.buyer_fee_paid ?? 0);
+    // M-16: FULL REFUND — item price + buyer fee + gateway fee. The
+    // terms promise the provider fee back in full (Vendi absorbs it).
+    // gateway_total comes from the escrow metadata; wallet-funded holds
+    // carry none, so it falls back to 0. The refund RPCs re-verify this
+    // amount against the snapshot and reject on mismatch.
+    const gatewayTotal = Number(meta.gateway_total ?? 0);
+    refundAmount = Number(meta.item_price ?? 0) + Number(meta.buyer_fee_paid ?? 0) + (Number.isFinite(gatewayTotal) ? gatewayTotal : 0);
     // 'dismiss' moves no money, so it needs no valid amount; release and
     // refund do.
     const amount = resolution === 'release' ? payoutAmount : refundAmount;
@@ -270,25 +290,14 @@ Deno.serve(async (req) => {
     // deciding the same dispute aborts here. Notifications are best
     // effort — a failed push never fails the decision.
     if (resolution === 'refund' && !isPreConfirm) {
-      // Mint the return code FIRST, before the decision is recorded:
-      // the seller shows it to the buyer when the item is handed back,
-      // and the buyer confirming with it (confirm-return) is what moves
-      // the refund. A failed insert aborts before the dispute is
-      // marked — an orphan code row is harmless if the dispute update
-      // then fails.
-      const returnCode = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
-      const { error: codeError } = await supabase
-        .from('handover_codes')
-        .insert({
-          transaction_id: transaction.id,
-          transaction_ref: transactionRef,
-          kind: 'return',
-          buyer_id: transaction.user_id,
-          seller_id: transaction.seller_id,
-          code: returnCode,
-        });
-      if (codeError) throw new Error(`Failed to create the return code: ${codeError.message}`);
-
+      // H-04: CLAIM FIRST, mint second. The conditional awaiting_return
+      // update runs before any code row exists: only if it returned a
+      // row do we mint. Minting first left an orphan code row whenever
+      // the claim then failed — and the unique (transaction_ref, kind)
+      // key made that orphan block every later refund mint for the
+      // order. The mint itself is idempotent: INSERT ... ON CONFLICT
+      // (transaction_ref, kind) DO NOTHING, then re-read the row, so a
+      // code left over from an earlier failed attempt is reused.
       const nowIso = new Date().toISOString();
       const awaitingUpdate: Record<string, unknown> = {
         status: 'awaiting_return',
@@ -304,6 +313,43 @@ Deno.serve(async (req) => {
       if (awaitingError) throw new Error(`Failed to record the refund decision: ${awaitingError.message}`);
       if (!awaiting || awaiting.length === 0) {
         throw new Error('This dispute has already been decided');
+      }
+
+      // Mint the return code for the seller: they show it to the buyer
+      // when the item is handed back, and the buyer confirming with it
+      // (confirm-return) is what moves the refund. The code expires 30
+      // days after mint (M-02) — the admin force path is the fallback
+      // after that.
+      const returnCode = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
+      const returnExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+      const { error: codeError } = await supabase
+        .from('handover_codes')
+        .upsert({
+          transaction_id: transaction.id,
+          transaction_ref: transactionRef,
+          kind: 'return',
+          buyer_id: transaction.user_id,
+          seller_id: transaction.seller_id,
+          code: returnCode,
+          expires_at: returnExpiresAt,
+        }, { onConflict: 'transaction_ref,kind', ignoreDuplicates: true });
+      const { data: codeRow, error: codeReadError } = await supabase
+        .from('handover_codes')
+        .select('id')
+        .eq('transaction_ref', transactionRef)
+        .eq('kind', 'return')
+        .maybeSingle();
+      if (codeError || codeReadError || !codeRow) {
+        // The mint failed after the decision was recorded — roll the
+        // dispute back to its original status (guarded: only from
+        // 'awaiting_return', never blind) so an admin retry can run
+        // clean instead of wedging the case with no code to confirm.
+        await supabase
+          .from('disputes')
+          .update({ status: disputeOriginalStatus, updated_at: new Date().toISOString() })
+          .eq('transaction_ref', transactionRef)
+          .eq('status', 'awaiting_return');
+        throw new Error(`Failed to create the return code: ${codeError?.message ?? codeReadError?.message ?? 'unknown error'}`);
       }
 
       const itemTitle = String(transaction.title ?? '').replace('Escrow Hold: ', '') || 'the item';
@@ -330,42 +376,23 @@ Deno.serve(async (req) => {
     }
 
     // 'dismiss' — the dispute was baseless: the deal resumes as if it
-    // never happened, and no money moves. The dispute update is the
-    // exactly-once guard; if the transaction cannot be resumed after it,
-    // the dispute is rolled back so the case is never left half-decided.
+    // never happened, and no money moves. H-08 / M-08: this is the
+    // resolve_dispute_dismiss RPC now — it locks the hold row, then the
+    // dispute row (same order as the release/refund RPCs), and does
+    // dispute-resolve + tx-resume in ONE transaction. The old two-step
+    // dismiss with its unguarded manual rollback could reopen a dispute
+    // on an already-released escrow, and locked in the opposite order
+    // (dispute first), so a concurrent dismiss + release could deadlock.
     // Before receipt the deal waits for confirmation again; in inspection
     // the window simply continues.
     if (resolution === 'dismiss') {
-      const nowIso = new Date().toISOString();
-      const dismissUpdate: Record<string, unknown> = {
-        status: 'resolved',
-        resolved_by: user.id,
-        resolved_at: nowIso,
-        updated_at: nowIso,
-      };
-      if (adminNote) dismissUpdate.admin_notes = adminNote;
-      const { data: dismissed, error: dismissError } = await supabase
-        .from('disputes')
-        .update(dismissUpdate)
-        .eq('transaction_ref', transactionRef)
-        .in('status', ['open', 'under_review'])
-        .select('id');
-      if (dismissError) throw new Error(`Failed to dismiss dispute: ${dismissError.message}`);
-      if (!dismissed || dismissed.length === 0) {
-        throw new Error('This dispute has already been decided');
-      }
-      const { data: resumed, error: resumeError } = await supabase
-        .from('transactions')
-        .update({ status: 'pending', updated_at: nowIso })
-        .eq('id', transaction.id)
-        .eq('status', 'disputed')
-        .select('id');
-      if (resumeError || !resumed || resumed.length === 0) {
-        await supabase
-          .from('disputes')
-          .update({ status: disputeOriginalStatus, resolved_by: null, resolved_at: null, updated_at: new Date().toISOString() })
-          .eq('transaction_ref', transactionRef);
-        throw new Error('Failed to resume the transaction');
+      const { data: dismissed, error: dismissError } = await supabase.rpc('resolve_dispute_dismiss', {
+        p_transaction_id: transaction.id,
+        p_admin_id: user.id,
+        p_admin_note: adminNote,
+      });
+      if (dismissError || !dismissed) {
+        throw new Error(dismissError?.message || 'Failed to dismiss dispute');
       }
 
       const itemTitle = String(transaction.title ?? '').replace('Escrow Hold: ', '') || 'the item';

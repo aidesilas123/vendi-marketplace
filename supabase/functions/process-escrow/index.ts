@@ -191,9 +191,18 @@ Deno.serve(async (req) => {
     // they tapped pay. If the seller changed the price since, refuse here —
     // before the PIN check, the debit or the escrow row. expectedPrice is
     // the item price the buy page displayed (agreed offer, or base price).
-    // Absent on old app versions, so it is only checked when sent.
-    const expectedPrice = body.expectedPrice != null ? Number(body.expectedPrice) : null;
-    if (expectedPrice !== null && Number.isFinite(expectedPrice) && expectedPrice !== itemPrice) {
+    // H-05 / B-L3: expectedPrice is REQUIRED server-side — an absent or
+    // non-finite value is rejected with 400. Old app builds that do not
+    // send it can no longer check out; the current client sends it on
+    // both the online and wallet paths.
+    if (body.expectedPrice == null) {
+      throw new UserError('The price of this item could not be confirmed. Please go back and try again.');
+    }
+    const expectedPrice = Number(body.expectedPrice);
+    if (!Number.isFinite(expectedPrice)) {
+      throw new UserError('The price of this item could not be confirmed. Please go back and try again.');
+    }
+    if (expectedPrice !== itemPrice) {
       throw new UserError('The price of this item changed. Please go back and check the new price before paying.');
     }
 
@@ -225,10 +234,59 @@ Deno.serve(async (req) => {
         platformRevenue = buyerFee + sellerFee;
     }
 
-    const totalCharge = itemPrice + buyerFee;
+    let totalCharge = itemPrice + buyerFee;
 
     // 4. PIN is verified HERE on the server, before any money moves.
     await verifyPin(authHeader, pin);
+
+    // H-07: the amounts above were computed from the product read taken
+    // BEFORE the (seconds-long) manage-pin call, so they are stale by
+    // construction — the seller could have repriced in between. Re-read
+    // the product now and recompute every amount from the fresh row, and
+    // re-check the price the buyer was shown against it. The RPC-side
+    // re-derivation under the product lock belongs to the RPC fix (another
+    // worker); this function's part is never charging from a stale read.
+    const { data: freshProduct, error: freshProductError } = await supabase.from('products').select('*').eq('id', productId).single();
+    if (freshProductError || !freshProduct) {
+      console.error('[process-escrow] fresh product lookup failed:', freshProductError?.message);
+      throw new UserError('Product not found');
+    }
+    if (freshProduct.status === 'SOLD') throw new UserError('This item has already been sold');
+    if (freshProduct.seller_id === user.id) throw new UserError('You cannot purchase your own item');
+    const freshBasePrice = Number(freshProduct.base_price || 0);
+    if (!Number.isFinite(freshBasePrice) || freshBasePrice <= 0) {
+      throw new UserError('This item cannot be bought through escrow');
+    }
+    itemPrice = freshBasePrice;
+    if (offerPrice !== null) {
+      const freshLastPrice = Number(freshProduct.last_price || 0);
+      if (freshLastPrice === 0) throw new UserError('This item is not open to negotiation');
+      if (offerPrice < freshLastPrice) throw new UserError(`Offer is below the seller's minimum price of ₦${freshLastPrice}`);
+      if (offerPrice > freshBasePrice) throw new UserError('Offer cannot exceed the base price');
+      itemPrice = offerPrice;
+    }
+    if (expectedPrice !== itemPrice) {
+      throw new UserError('The price of this item changed. Please go back and check the new price before paying.');
+    }
+    try {
+      const freshSettings = await resolveInstitutionSettings(freshProduct.university_id);
+      if (!freshSettings) throw new Error('Global platform settings row (id = 1) not found');
+      settings = freshSettings;
+    } catch (settingsError: any) {
+      console.error('[process-escrow] settings lookup failed:', settingsError?.message);
+      throw new UserError('Could not load platform settings. Please try again.');
+    }
+    buyerFee = 0;
+    sellerFee = 0;
+    platformRevenue = 0;
+    platformFeePercent = 0;
+    if (!settings.is_launch_promo_active) {
+      platformFeePercent = Number(settings.platform_fee_percentage) || 0;
+      buyerFee = Math.floor(itemPrice * (platformFeePercent / 100));
+      sellerFee = Math.floor(itemPrice * (platformFeePercent / 100));
+      platformRevenue = buyerFee + sellerFee;
+    }
+    totalCharge = itemPrice + buyerFee;
 
     // 5. Fetch Wallet & Verify Total Balance (pre-check only — the RPC
     //    re-checks the balance under the wallet row lock, which is the
@@ -256,25 +314,75 @@ Deno.serve(async (req) => {
     // enumerate references. The suffix is now 32 random hex chars
     // (crypto.randomUUID, 122 bits); the ESC- prefix stays.
     const orderRef = `ESC-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`;
-    await createEscrowHold({
-      walletId: wallet.id,
-      userId: user.id,
-      productId: product.id,
-      sellerId: product.seller_id,
-      totalCharge,
-      itemPrice,
-      buyerFee,
-      sellerFee,
-      platformRevenue,
-      platformFeePercent,
-      isPromo: settings.is_launch_promo_active ?? null,
-      wasNegotiated: offerPrice !== null,
-      title: `Escrow Hold: ${product.title}`,
-      reference: orderRef,
-    });
+    try {
+      await createEscrowHold({
+        walletId: wallet.id,
+        userId: user.id,
+        productId: product.id,
+        sellerId: product.seller_id,
+        totalCharge,
+        itemPrice,
+        buyerFee,
+        sellerFee,
+        platformRevenue,
+        platformFeePercent,
+        isPromo: settings.is_launch_promo_active ?? null,
+        wasNegotiated: offerPrice !== null,
+        title: `Escrow Hold: ${freshProduct.title}`,
+        reference: orderRef,
+      });
+    } catch (holdError: any) {
+      // M-06: a retried call after a lost first response mints a fresh
+      // reference, so the RPC sees the product already SOLD and reports
+      // failure — even though THIS buyer bought it. When the hold fails
+      // with "already sold", look up whether a pending hold for this
+      // buyer + product already exists and return THAT reference instead
+      // of an error, so the buyer learns their original order.
+      const holdMsg = String(holdError?.message ?? '');
+      if (holdMsg.includes('already been sold') || holdMsg.includes('already sold')) {
+        const { data: existingHold } = await supabase
+          .from('transactions')
+          .select('reference, metadata')
+          .eq('user_id', user.id)
+          .eq('product_id', product.id)
+          .eq('type', 'escrow_hold')
+          .eq('status', 'pending')
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (existingHold?.reference) {
+          const em = existingHold.metadata ?? {};
+          const existingItemPrice = Number(em.item_price ?? itemPrice);
+          const existingBuyerFee = Number(em.buyer_fee_paid ?? buyerFee);
+          const existingSellerFee = Number(em.seller_fee_owed ?? sellerFee);
+          return new Response(JSON.stringify({
+            success: true,
+            reference: existingHold.reference,
+            duplicate: true,
+            total_charge: existingItemPrice + existingBuyerFee,
+            item_price: existingItemPrice,
+            buyer_fee: existingBuyerFee,
+            seller_net: existingItemPrice - existingSellerFee,
+          }), {
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' }, status: 200
+          });
+        }
+      }
+      throw holdError;
+    }
 
-    // Return reference key exactly as the frontend expects it
-    return new Response(JSON.stringify({ success: true, reference: orderRef }), {
+    // H-06: return the server-computed amounts so the success screen
+    // renders what was actually charged — never a local fallback from a
+    // possibly stale product the client loaded.
+    const sellerNet = itemPrice - sellerFee;
+    return new Response(JSON.stringify({
+      success: true,
+      reference: orderRef,
+      total_charge: totalCharge,
+      item_price: itemPrice,
+      buyer_fee: buyerFee,
+      seller_net: sellerNet,
+    }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' }, status: 200
     });
 

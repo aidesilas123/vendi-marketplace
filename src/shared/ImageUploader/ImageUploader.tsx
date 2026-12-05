@@ -4,6 +4,7 @@ import React, { useState, useRef, DragEvent as ReactDragEvent } from 'react';
 import { IonIcon } from '@ionic/react';
 import { cloudUploadOutline, closeCircle, star } from 'ionicons/icons';
 import { Skeleton } from '@/shared/Skeleton/Skeleton';
+import { uploadMedia } from '@/lib/uploadMedia';
 
 interface ImageUploaderProps {
   images: string[];
@@ -76,14 +77,8 @@ export const ImageUploader = ({ images, onChange, onError, maxImages = 5, onUplo
       return;
     }
 
-    const cloudName = process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME;
-    const uploadPreset = process.env.NEXT_PUBLIC_CLOUDINARY_UPLOAD_PRESET;
-
-    if (!cloudName || !uploadPreset) {
-      onError("Cloudinary credentials are missing in .env.local.");
-      return;
-    }
-
+    // Uploads go through the upload-media edge function (never straight to
+    // Cloudinary) — the server owns the preset and checks the file type.
     onUploadingStateChange?.(true);
 
     const trackingData = validFiles.map(rawFile => ({
@@ -97,37 +92,13 @@ export const ImageUploader = ({ images, onChange, onError, maxImages = 5, onUplo
     const uploadPromises = trackingData.map(async (fileData) => {
       try {
         const compressedFile = await compressImage(fileData.rawFile);
-        return new Promise<string>((resolve) => {
-          const xhr = new XMLHttpRequest();
-          xhr.open('POST', `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`);
-          
-          xhr.upload.onprogress = (e) => {
-            if (e.lengthComputable) {
-              const progress = Math.round((e.loaded / e.total) * 100);
-              setUploadingFiles(prev => prev.map(f => f.id === fileData.id ? { ...f, progress } : f));
-            }
-          };
-
-          xhr.onload = () => {
-            setUploadingFiles(prev => prev.filter(f => f.id !== fileData.id));
-            if (xhr.status === 200) {
-              const response = JSON.parse(xhr.responseText);
-              resolve(response.secure_url);
-            } else {
-              resolve(''); 
-            }
-          };
-
-          xhr.onerror = () => {
-            setUploadingFiles(prev => prev.filter(f => f.id !== fileData.id));
-            resolve('');
-          };
-
-          const formData = new FormData();
-          formData.append('file', compressedFile);
-          formData.append('upload_preset', uploadPreset);
-          xhr.send(formData);
+        const url = await uploadMedia(compressedFile, {
+          onProgress: (pct) => {
+            setUploadingFiles(prev => prev.map(f => f.id === fileData.id ? { ...f, progress: pct } : f));
+          },
         });
+        setUploadingFiles(prev => prev.filter(f => f.id !== fileData.id));
+        return url;
       } catch (error) {
         setUploadingFiles(prev => prev.filter(f => f.id !== fileData.id));
         onError('Could not process one of the photos. Please try a different image.');

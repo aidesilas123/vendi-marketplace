@@ -5,12 +5,16 @@
 -- still holds EXECUTE on the function. process_monnify_funding is only
 -- safe because of its internal role check.
 --
--- Verified against every function revoke/grant line in supabase_notes/:
--- process_monnify_funding is the ONLY function with a revoke line that
--- misses PUBLIC. Its current line (process-monnify-funding.sql:83)
--- revokes from anon, authenticated only, so PUBLIC — and therefore anon
--- — still holds EXECUTE. The webhook is the only legitimate caller and
--- runs as the service role, so the grant goes to service_role only.
+-- Verified 2026-12-04 against the clone (HEAD c3279a2):
+-- process-monnify-funding.sql:83 still revokes only from anon,
+-- authenticated, so PUBLIC — and therefore anon — still holds EXECUTE.
+-- Every other function revoke line in supabase_notes/ already revokes
+-- from public (spot-checked: cancel_escrow_refund, create_escrow_hold,
+-- initiate_withdrawal, record_pin_attempt, the PIN lock functions,
+-- check_rate_limit, refund_failed_withdrawal, settle_wallet).
+-- One known remainder lives OUTSIDE this file and is not fixed here:
+-- handover-codes.sql:135 revokes get_or_create_handover_code only from
+-- anon (audit C-L1) — that file belongs to the handover track.
 --
 -- Deliberately NOT touched:
 --   * the read RPCs (feed_products, search_products, search_suggestions,

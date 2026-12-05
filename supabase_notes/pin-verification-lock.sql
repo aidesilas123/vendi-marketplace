@@ -12,7 +12,7 @@
 // Fix: a short-lived per-user lock, held across the whole verification
 // (lockout check + PIN check + attempt recording). Only one request per
 // user can verify a PIN at a time; a second concurrent request gets a 429
-// and retries. The lock expires after 2 minutes on its own, so a crashed
+// and retries. The lock expires after 5 minutes on its own, so a crashed
 // edge function can never leave a user locked out forever.
 //
 // Run once in the SQL editor. Re-runnable.

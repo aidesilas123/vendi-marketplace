@@ -65,6 +65,7 @@ async function cancelEscrowRefund(supabase: any, args: {
     const msg = error?.message || 'Failed to process refund';
     const BUSINESS_ERRORS = [
       'Receipt was already confirmed',
+      'The seller has confirmed handing this item over',
       'You must wait 24 hours',
       'This transaction has already been processed or cancelled',
       'Wallet not found',
@@ -133,6 +134,17 @@ Deno.serve(async (req) => {
     // inside the inspection window instead.
     if (meta.inspection_ends_at) {
       throw new UserError('Receipt was already confirmed for this order, so it can no longer be cancelled. If there is a problem with the item, raise a dispute instead.');
+    }
+
+    // H-09: the seller confirmed handing the item over (claim-handover
+    // stamped seller_handover_claimed_at) — the buyer can no longer
+    // self-serve cancel and keep the item. The cancel_escrow_refund RPC
+    // enforces this too; this check gives the buyer the clear error up
+    // front. If there is a problem with the item, the buyer must raise
+    // a dispute instead (the dispute path stays open) or contact an
+    // admin.
+    if (meta.seller_handover_claimed_at) {
+      throw new UserError('The seller has confirmed handing this item over, so it can no longer be cancelled. If there is a problem with the item, raise a dispute instead or contact an admin.');
     }
 
     const { data: buyerWallet, error: buyerWalletError } = await supabase

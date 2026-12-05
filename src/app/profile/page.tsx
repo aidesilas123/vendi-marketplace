@@ -69,24 +69,22 @@ export default function ProfilePage() {
   const { data: viewerIsAdmin } = useSWR(
     sessionUser && !isOwner ? ['viewer-is-admin', sessionUser.id] : null,
     async ([, id]: [string, string]) => {
-      const { data } = await supabase.from('users').select('is_admin').eq('id', id).single();
+      const { data } = await supabase.from('public_profiles').select('is_admin').eq('id', id).single();
       return data?.is_admin === true;
     }
   );
 
   /* Profile + listings (ACTIVE, APPROVED and SOLD).
-     Your own row comes from `users` (explicit columns); anyone else's
-     comes from the `public_profiles` view, which carries the same public
-     columns (bio / university_id / campus / created_at included — they
-     are public, non-sensitive). Neither path reads whatsapp. */
+     The row comes from the `public_profiles` view, which carries the
+     same public columns (bio / university_id / campus / created_at
+     included — they are public, non-sensitive). It used to read the
+     viewer's own row from `users`, but users.is_admin is revoked for
+     clients now, so both paths read the view. Neither path reads
+     whatsapp. */
   const { data: profileData, error: profileError } = useSWR(
     profileId ? ['profile', profileId] : null,
     async ([, id]: [string, string]) => {
-      const { data: { session } } = await supabase.auth.getSession();
-      const ownRow = session?.user?.id === id;
-      const userQuery = ownRow
-        ? supabase.from('users').select('id, username, full_name, avatar_url, is_verified, is_admin, average_rating, total_reviews, bio, university_id, campus, created_at').eq('id', id).single()
-        : supabase.from('public_profiles').select('id, username, full_name, avatar_url, is_verified, is_admin, average_rating, total_reviews, bio, university_id, campus, created_at').eq('id', id).single();
+      const userQuery = supabase.from('public_profiles').select('id, username, full_name, avatar_url, is_verified, is_admin, average_rating, total_reviews, bio, university_id, campus, created_at').eq('id', id).single();
       const [{ data: userData, error: userError }, { data: productsData }] = await Promise.all([
         userQuery,
         supabase

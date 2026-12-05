@@ -76,7 +76,7 @@ export const NIGERIAN_UNIVERSITIES: University[] = [
     id: 'buk',
     name: 'Bayero University Kano',
     shortName: 'BUK',
-    isActive: false,
+    isActive: true,
     campuses: [
       'New Campus (Main)', 
       'Old Campus', 

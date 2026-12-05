@@ -19,6 +19,15 @@ const PRIMARY_MODEL = Deno.env.get('GEMINI_MODEL') ?? 'gemini-3.1-flash-lite';
 const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 const GEMINI_TIMEOUT_MS = 15000;
 
+// H-11: listing photos are fetched server-side and sent to Gemini as
+// vision parts. Caps: listings hold at most 5 images (MAX_IMAGES in
+// the seller form), so 6 covers every legitimate listing — more than
+// that, or any image that cannot be fetched, fails closed to
+// PENDING_REVIEW (manual review) rather than approving blind.
+const MAX_GATEKEEPER_IMAGES = 6;
+const MAX_GATEKEEPER_IMAGE_BYTES = 1024 * 1024;
+const IMAGE_FETCH_TIMEOUT_MS = 8000;
+
 // Service-role client at module scope (the catch block also needs it, to
 // stamp the moderation reason when the AI is down).
 const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
@@ -145,14 +154,17 @@ function buildPrompt(type: string, payload: any): string {
 /*  visible in the logs (404 = bad model name, 403 = bad key, 429 = quota)    */
 /* -------------------------------------------------------------------------- */
 
-async function callGemini(model: string, apiKey: string, prompt: string): Promise<Decision> {
+async function callGemini(model: string, apiKey: string, prompt: string, imageParts: { mimeType: string; data: string }[] = []): Promise<Decision> {
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        // H-11: the listing photos ride along as vision parts
+        // (inlineData, base64) so the model sees the pixels, not just
+        // their URLs as text. Text-only moderation approved any photo.
+        contents: [{ role: 'user', parts: [{ text: prompt }, ...imageParts.map((p) => ({ inlineData: { mimeType: p.mimeType, data: p.data } }))] }],
         generationConfig: { responseMimeType: 'application/json', temperature: 0 },
         // M20 (audit): these two categories used to be BLOCK_NONE, which
         // switched Google's own safety filters off entirely — a listing or
@@ -211,7 +223,7 @@ async function callGemini(model: string, apiKey: string, prompt: string): Promis
   };
 }
 
-async function askGemini(prompt: string): Promise<Decision> {
+async function askGemini(prompt: string, imageParts: { mimeType: string; data: string }[] = []): Promise<Decision> {
   const apiKey = Deno.env.get('GEMINI_API_KEY');
   if (!apiKey) throw new Error('GEMINI_API_KEY secret is not set for this project');
 
@@ -220,7 +232,7 @@ async function askGemini(prompt: string): Promise<Decision> {
 
   for (const model of models) {
     try {
-      return await callGemini(model, apiKey, prompt);
+      return await callGemini(model, apiKey, prompt, imageParts);
     } catch (e: any) {
       const message = e?.message ?? String(e);
       console.error(`[nexus] model ${model} failed: ${message}`);
@@ -232,6 +244,54 @@ async function askGemini(prompt: string): Promise<Decision> {
 }
 
 /* -------------------------------------------------------------------------- */
+/*  Listing photos, fetched server-side (H-11)                                */
+/* -------------------------------------------------------------------------- */
+
+/** Fetch each listing photo and return Gemini vision parts (base64).
+    Returns null when the photos cannot be verified — too many images,
+    a non-image content type, an oversize image, or any fetch failure.
+    The caller treats null as fail-closed (PENDING_REVIEW), never as a
+    reason to moderate the text alone: a listing with clean text and a
+    photo of a weapon must not be APPROVED because the photo could not
+    be downloaded. */
+async function fetchListingImageParts(urls: string[]): Promise<{ mimeType: string; data: string }[] | null> {
+  if (urls.length > MAX_GATEKEEPER_IMAGES) {
+    console.warn(`[nexus] ${urls.length} images exceeds the ${MAX_GATEKEEPER_IMAGES} cap — manual review`);
+    return null;
+  }
+  const parts: { mimeType: string; data: string }[] = [];
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS) });
+      if (!res.ok) {
+        console.warn(`[nexus] could not fetch listing image ${url}: HTTP ${res.status}`);
+        return null;
+      }
+      const mimeType = (res.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+      if (!mimeType.startsWith('image/')) {
+        console.warn(`[nexus] listing image ${url} is not an image: ${mimeType}`);
+        return null;
+      }
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (buf.length === 0 || buf.length > MAX_GATEKEEPER_IMAGE_BYTES) {
+        console.warn(`[nexus] listing image ${url} is ${buf.length} bytes (cap ${MAX_GATEKEEPER_IMAGE_BYTES})`);
+        return null;
+      }
+      // Base64 in chunks: btoa on one huge string can blow the stack.
+      let bin = '';
+      for (let i = 0; i < buf.length; i += 8192) {
+        bin += String.fromCharCode(...buf.subarray(i, i + 8192));
+      }
+      parts.push({ mimeType, data: btoa(bin) });
+    } catch (e: any) {
+      console.warn(`[nexus] could not fetch listing image ${url}:`, e?.message ?? e);
+      return null;
+    }
+  }
+  return parts;
+}
+
+/* -------------------------------------------------------------------------- */
 /*  Handler                                                                   */
 /* -------------------------------------------------------------------------- */
 
@@ -240,9 +300,11 @@ Deno.serve(async (req) => {
 
   const started = Date.now();
 
-  // The listing being published, if the caller named one. Hoisted so the
-  // catch block can stamp the moderation reason when the AI is down.
+  // The listing being published, if the caller named one, and the
+  // updated_at the verdict was made against. Hoisted so the catch block
+  // can stamp the moderation reason when the AI is down.
   let publishId: string | null = null;
+  let readUpdatedAt: string | null = null;
 
   try {
     // 1. Verify user authentication
@@ -278,37 +340,8 @@ Deno.serve(async (req) => {
     // review. A free-form message carries no id, so it still passes with
     // only the rate limit below (message moderation is a separate gap).
     const listingId = payload?.product_id ?? payload?.listing_id ?? null;
-    let serverPayload: any = payload;
-    if (type === 'listing') {
-      if (!listingId) {
-        return json({ error: 'product_id is required' }, 400);
-      }
-      const { data: product } = await supabase
-        .from('products')
-        .select('seller_id, status, title, description, category, base_price, images')
-        .eq('id', String(listingId))
-        .maybeSingle();
-      if (!product || product.seller_id !== user.id) {
-        return json({ error: 'Not your listing' }, 403);
-      }
-      if (product.status !== 'PENDING_REVIEW') {
-        return json({ error: 'Listing is not awaiting review' }, 400);
-      }
-      publishId = String(listingId);
-      // The row is the source of truth — the client-sent text is ignored
-      // entirely, so clean text cannot whitewash a dirty stored listing.
-      const images: string[] = Array.isArray(product.images)
-        ? product.images.filter((i: unknown) => typeof i === 'string')
-        : typeof product.images === 'string'
-          ? (() => { try { const parsedImages = JSON.parse(product.images); return Array.isArray(parsedImages) ? parsedImages.filter((i: unknown) => typeof i === 'string') : [product.images]; } catch { return [product.images]; } })()
-          : [];
-      serverPayload = {
-        title: product.title ?? '',
-        category: product.category ?? '',
-        description: product.description ?? '',
-        price: product.base_price ?? '',
-        images: images.length ? images.join(', ') : '(none)',
-      };
+    if (type === 'listing' && !listingId) {
+      return json({ error: 'product_id is required' }, 400);
     }
     const txRef = payload?.transaction_ref ?? payload?.reference ?? null;
     if (type === 'message' && txRef) {
@@ -332,28 +365,102 @@ Deno.serve(async (req) => {
       throw e;
     }
 
-    // 3. Ask Gemini — for listings, serverPayload is the stored row
-    // (never the client-sent text); for messages it is the payload as-is.
-    const decision = await askGemini(buildPrompt(type, serverPayload));
+    // 3. Listings: moderate the STORED row (never the client-sent text),
+    // then publish conditionally. Up to two rounds: if the row changed
+    // while Gemini was thinking, re-read and re-moderate the FRESH row
+    // instead of publishing the stale verdict (audit H-10 — a seller
+    // could submit a clean listing, edit the stored title/description
+    // to prohibited content mid-review, and the stale clean verdict
+    // would publish the dirty listing; an admin REJECTED verdict could
+    // likewise be overwritten back to ACTIVE by a late approval).
+    if (type === 'listing') {
+      for (let round = 0; round < 2; round++) {
+        const { data: product } = await supabase
+          .from('products')
+          .select('seller_id, status, title, description, category, base_price, images, updated_at')
+          .eq('id', String(listingId))
+          .maybeSingle();
+        if (!product || product.seller_id !== user.id) {
+          return json({ error: 'Not your listing' }, 403);
+        }
+        if (product.status !== 'PENDING_REVIEW') {
+          return json({ error: 'Listing is not awaiting review' }, 400);
+        }
+        publishId = String(listingId);
+        readUpdatedAt = (product as any).updated_at ?? null;
+        // The row is the source of truth — the client-sent text is ignored
+        // entirely, so clean text cannot whitewash a dirty stored listing.
+        const images: string[] = Array.isArray(product.images)
+          ? product.images.filter((i: unknown) => typeof i === 'string')
+          : typeof product.images === 'string'
+            ? (() => { try { const parsedImages = JSON.parse(product.images); return Array.isArray(parsedImages) ? parsedImages.filter((i: unknown) => typeof i === 'string') : [product.images]; } catch { return [product.images]; } })()
+            : [];
+        const serverPayload = {
+          title: product.title ?? '',
+          category: product.category ?? '',
+          description: product.description ?? '',
+          price: product.base_price ?? '',
+          // The photos themselves ride as vision parts (H-11); the
+          // prompt carries only the count, never the URLs as text.
+          images: images.length ? `${images.length} photo(s) attached for visual review` : '(none)',
+        };
 
-    // SEC-10: publish (or reject) the listing HERE, with the service role.
-    // The client saves PENDING_REVIEW and can never write ACTIVE or
-    // REJECTED itself — this transition is the only path to a public
-    // listing, so a raw insert/update can no longer skip moderation.
-    if (type === 'listing' && publishId) {
-      const newStatus = decision.status === 'APPROVED' ? 'ACTIVE' : 'REJECTED';
-      const { error: pubError } = await supabase
-        .from('products')
-        .update({ status: newStatus, ai_flag_reason: decision.reason ?? null, updated_at: new Date().toISOString() })
-        .eq('id', publishId)
-        .eq('seller_id', user.id);
-      if (pubError) {
-        console.error('[nexus] could not publish listing:', pubError.message);
-        // Fail closed: the listing stays PENDING_REVIEW (unpublished) and
-        // the client is told so honestly — manual review can publish it.
-        return json({ status: 'PENDING_REVIEW', reason: decision.reason ?? 'Sent to manual review.' });
+        // H-11: fetch the photos server-side. Null = at least one photo
+        // could not be verified — fail closed to manual review, never
+        // approve on the text alone.
+        const imageParts = await fetchListingImageParts(images);
+        if (imageParts === null) {
+          // Stamp the reason (guarded: still PENDING_REVIEW) so the
+          // admin sees why it is waiting, instead of a blank flag.
+          await supabase
+            .from('products')
+            .update({ ai_flag_reason: 'Listing photos could not be loaded for review. Sent to admin for manual review.' })
+            .eq('id', publishId)
+            .eq('status', 'PENDING_REVIEW');
+          return json({ status: 'PENDING_REVIEW', reason: 'Listing photos could not be loaded for review. Sent to manual review.' });
+        }
+
+        const decision = await askGemini(buildPrompt('listing', serverPayload), imageParts);
+
+        // SEC-10: publish (or reject) the listing HERE, with the service role.
+        // The client saves PENDING_REVIEW and can never write ACTIVE or
+        // REJECTED itself — this transition is the only path to a public
+        // listing, so a raw insert/update can no longer skip moderation.
+        // The update is conditional on the row STILL being the row that
+        // was moderated — same status AND same updated_at (H-10). A
+        // seller edit or an admin decision while Gemini was thinking
+        // makes this touch 0 rows, and the loop re-moderates the fresh
+        // row instead of publishing the stale verdict.
+        const newStatus = decision.status === 'APPROVED' ? 'ACTIVE' : 'REJECTED';
+        let pubQuery = supabase
+          .from('products')
+          .update({ status: newStatus, ai_flag_reason: decision.reason ?? null, updated_at: new Date().toISOString() })
+          .eq('id', publishId)
+          .eq('seller_id', user.id)
+          .eq('status', 'PENDING_REVIEW');
+        if (readUpdatedAt) pubQuery = pubQuery.eq('updated_at', readUpdatedAt);
+        const { data: published, error: pubError } = await pubQuery.select('id');
+        if (pubError) {
+          console.error('[nexus] could not publish listing:', pubError.message);
+          // Fail closed: the listing stays PENDING_REVIEW (unpublished) and
+          // the client is told so honestly — manual review can publish it.
+          return json({ status: 'PENDING_REVIEW', reason: decision.reason ?? 'Sent to manual review.' });
+        }
+        if (published && published.length > 0) {
+          console.log(`[nexus] done status=${decision.status} ms=${Date.now() - started}`);
+          return json(decision);
+        }
+        console.warn('[nexus] listing changed during moderation — re-reading and re-moderating the fresh row');
       }
+      // Both rounds lost the race: fail closed to manual review rather
+      // than publishing a verdict made against a row that no longer
+      // exists in that form.
+      return json({ status: 'PENDING_REVIEW', reason: 'Listing changed while it was being reviewed. Sent to manual review.' });
     }
+
+    // 3. Messages: moderate the payload as-is (message moderation is a
+    // separate gap — H-12, not this track).
+    const decision = await askGemini(buildPrompt(type, payload));
 
     console.log(`[nexus] done status=${decision.status} ms=${Date.now() - started}`);
     return json(decision);
@@ -368,12 +475,19 @@ Deno.serve(async (req) => {
     // Anything else: log the real reason, then fall back to manual review so the app keeps working
     console.error(`[nexus] FALLBACK to manual review after ${Date.now() - started}ms:`, error?.message ?? error);
     // The listing is already saved as PENDING_REVIEW — stamp the reason so
-    // the admin sees why it is waiting, instead of a blank flag.
+    // the admin sees why it is waiting, instead of a blank flag. Same
+    // guard as the publish update (H-10): only stamp the row that was
+    // actually moderated — still PENDING_REVIEW, same updated_at. An
+    // admin's REJECTED verdict (or a seller edit) must never be stamped
+    // over by a late failure.
     if (publishId) {
-      const { error: stampError } = await supabase
+      let stampQuery = supabase
         .from('products')
         .update({ ai_flag_reason: 'AI validation timeout. Sent to admin for manual review.' })
-        .eq('id', publishId);
+        .eq('id', publishId)
+        .eq('status', 'PENDING_REVIEW');
+      if (readUpdatedAt) stampQuery = stampQuery.eq('updated_at', readUpdatedAt);
+      const { error: stampError } = await stampQuery;
       if (stampError) console.error('[nexus] could not stamp moderation reason:', stampError.message);
     }
     return json({

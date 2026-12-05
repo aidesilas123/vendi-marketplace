@@ -111,17 +111,10 @@ Deno.serve(async (req) => {
     if (product.seller_id === user.id) throw new Error('You cannot purchase your own item');
 
     // 2. Final item price (base price vs negotiated offer)
+    // L22: same non-finite / non-positive basePrice guard as the
+    // Flutterwave init — a listing with no usable price is never quoted.
     const basePrice = Number(product.base_price || 0);
-    // Price bait-and-switch guard: the buyer saw a price on the product
-    // page; if the seller changed base_price since, refuse instead of
-    // charging the new price. The client sends expectedPrice (the price it
-    // displayed). Enforced only when the client sends it, so older app
-    // versions that do not send it keep working.
-    const expectedPrice = body.expectedPrice ? Number(body.expectedPrice) : null;
-    if (expectedPrice !== null) {
-      if (!Number.isFinite(expectedPrice) || expectedPrice <= 0) throw new Error('Invalid expected price');
-      if (expectedPrice !== basePrice) throw new Error('The price of this item has changed. Please review the new price and try again.');
-    }
+    if (!Number.isFinite(basePrice) || basePrice <= 0) throw new Error('Invalid item price');
     let itemPrice = basePrice;
     if (offerPrice) {
       const lastPrice = Number(product.last_price || 0);
@@ -129,6 +122,25 @@ Deno.serve(async (req) => {
       if (offerPrice < lastPrice) throw new Error(`Offer is below the seller's minimum price of ₦${lastPrice}`);
       if (offerPrice > basePrice) throw new Error('Offer cannot exceed the base price');
       itemPrice = offerPrice;
+    }
+
+    // Price bait-and-switch guard: the buyer saw a price on the product
+    // page; if the seller changed the price since, refuse instead of
+    // charging the new price. M-07: the check runs AFTER the offer is
+    // applied and compares against the final itemPrice (offer included) —
+    // comparing against basePrice falsely rejected every negotiated
+    // checkout. H-05 / B-L3: expectedPrice is REQUIRED server-side — an
+    // absent or non-finite value is rejected with 400, like the other
+    // two entry points.
+    if (body.expectedPrice == null) {
+      throw new Error('The price of this item could not be confirmed. Please go back and try again.');
+    }
+    const expectedPrice = Number(body.expectedPrice);
+    if (!Number.isFinite(expectedPrice)) {
+      throw new Error('The price of this item could not be confirmed. Please go back and try again.');
+    }
+    if (expectedPrice !== itemPrice) {
+      throw new Error('The price of this item has changed. Please review the new price and try again.');
     }
 
     // 3. Platform settings & fee math (same as process-escrow)

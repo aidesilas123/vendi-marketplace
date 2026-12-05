@@ -19,7 +19,11 @@
 -- This trigger enforces that split column by column. It works WITH the
 -- existing messages_edit_window trigger in rls-policies.sql (which keeps
 -- enforcing the 30-minute window on the sender's own edits/deletes);
--- either trigger raising blocks the update.
+-- either trigger raising blocks the update. The window trigger guards
+-- content / is_deleted / media_url after 30 minutes (audit M-11: a
+-- sender could otherwise swap the photo at any time); this trigger
+-- guards WHO may touch each column at any age — the sender alone may
+-- change content / media_url, the receiver alone may flip status.
 --
 -- Service role (edge functions) and direct database sessions (no JWT at
 -- all) bypass the trigger, mirroring prevent_privilege_escalation in
@@ -44,8 +48,15 @@ begin
   end if;
 
   -- Identity, linkage, type and reply columns are immutable once the
-  -- message exists.
-  if old.sender_id is distinct from new.sender_id
+  -- message exists. So are the row's own id and updated_at (audit C-L2):
+  -- rewriting id orphans replies / reactions that point at the message,
+  -- rewriting updated_at reorders chat evidence. updated_at is checked
+  -- through to_jsonb because the column is not evidenced in the repo —
+  -- if it does not exist, the check is a no-op instead of breaking
+  -- every update; if it does exist, changing it raises.
+  if old.id is distinct from new.id
+     or (to_jsonb(old) -> 'updated_at') is distinct from (to_jsonb(new) -> 'updated_at')
+     or old.sender_id is distinct from new.sender_id
      or old.receiver_id is distinct from new.receiver_id
      or old.transaction_ref is distinct from new.transaction_ref
      or old.admin_thread_id is distinct from new.admin_thread_id
@@ -56,7 +67,7 @@ begin
      or old.reply_to_content is distinct from new.reply_to_content
      or old.reply_to_sender_label is distinct from new.reply_to_sender_label
      or old.reply_to_media_url is distinct from new.reply_to_media_url then
-    raise exception 'messages: sender, receiver, conversation, type and reply columns cannot be changed';
+    raise exception 'messages: id, timestamps, sender, receiver, conversation, type and reply columns cannot be changed';
   end if;
 
   -- Content edits and deletes are the sender's only. (The 30-minute
@@ -84,3 +95,24 @@ drop trigger if exists messages_column_lock on public.messages;
 create trigger messages_column_lock
   before update on public.messages
   for each row execute function public.prevent_message_column_abuse();
+
+-- Status values (audit C-L2): only these three are ever written — the
+-- app inserts 'sent' and flips to 'delivered' / 'read' (chats page,
+-- messages page, AppShell delivery detector). 'sending' / 'failed' are
+-- local optimistic states in the chats page and are never written to
+-- the database. Added only if the constraint does not exist yet, so the
+-- file stays re-runnable. NOTE: if live rows already carry another
+-- status, this ALTER FAILS — find them first:
+--   select status, count(*) from public.messages group by status;
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'messages_status_check'
+      and conrelid = 'public.messages'::regclass
+  ) then
+    alter table public.messages
+      add constraint messages_status_check
+      check (status in ('sent', 'delivered', 'read'));
+  end if;
+end $$;

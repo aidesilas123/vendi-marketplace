@@ -15,7 +15,10 @@
 --   * university_id: INSERT forces it to the seller's own institution
 --     (upper-cased — products store it upper-cased, users store it
 --     lowercase, see src/lib/institutionSettings.ts); UPDATE raises on
---     any change.
+--     any change. If the seller has NO university on file, the INSERT is
+--     rejected outright (audit M-12, fail closed) instead of keeping the
+--     supplied value — a NULL-university seller could otherwise point a
+--     listing at a 0%-fee institution.
 --   * base_price / last_price / buyer_price / slashed_price: DELIBERATELY
 --     NOT blocked. The seller sets their own price at creation and the
 --     edit form rewrites all four on every save
@@ -58,13 +61,19 @@ begin
     -- sponsor flow (service role) may set it.
     new.sponsored_until := null;
     -- The listing belongs to the seller's own institution, always.
-    -- If the seller has no university on file, leave the supplied value
-    -- alone rather than failing the insert.
+    -- FAIL CLOSED (audit M-12 / B-L4): if the seller has no university
+    -- on file, the insert is rejected instead of leaving the supplied
+    -- university_id alone — the old behaviour let a seller with a NULL
+    -- university_id point a listing at a 0%-fee or promo-active
+    -- institution and dodge platform fees. A seller with no university
+    -- must complete their profile (university_id is required at
+    -- signup / complete-profile) before listing.
     select upper(u.university_id) into v_uni
       from public.users u where u.id = new.seller_id;
-    if v_uni is not null then
-      new.university_id := v_uni;
+    if v_uni is null then
+      raise exception 'products: seller has no university on file — complete your profile before listing';
     end if;
+    new.university_id := v_uni;
     return new;
   end if;
 

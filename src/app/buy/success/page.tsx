@@ -40,9 +40,12 @@ const CONFETTI = Array.from({ length: 28 }, (_, i) => ({
 }));
 
 const fetchSuccessOrder = async (ref: string) => {
+  // H-06: every number on this screen comes from the server — the
+  // transaction row (and the escrow metadata the edge function wrote),
+  // never from local math on a product the buyer loaded earlier.
   const { data: transaction, error } = await supabase
     .from("transactions")
-    .select("reference, amount, title, product_id")
+    .select("reference, amount, title, product_id, metadata")
     .eq("reference", ref)
     .maybeSingle();
   if (error) throw error;
@@ -79,6 +82,14 @@ export default function BuySuccessPage() {
     "";
   const itemImage = (product?.images as string[] | undefined)?.[0] ?? "";
   const amountPaid = Math.abs(Number(transaction?.amount ?? 0));
+  // Server-written breakdown from the escrow_hold metadata (item price,
+  // buyer fee, seller net). Shown only when the row carries it — the
+  // total above is the transaction amount itself, also server-side.
+  const escrowMeta = (transaction as any)?.metadata ?? {};
+  const metaItemPrice = Number(escrowMeta.item_price ?? NaN);
+  const metaBuyerFee = Number(escrowMeta.buyer_fee_paid ?? NaN);
+  const hasBreakdown =
+    Number.isFinite(metaItemPrice) && metaItemPrice > 0 && Number.isFinite(metaBuyerFee);
 
   return (
     <div className="relative flex min-h-dvh flex-col items-center justify-center overflow-hidden bg-white px-5 pt-10 pb-40 dark:bg-black">
@@ -172,27 +183,41 @@ export default function BuySuccessPage() {
           />
         ) : itemTitle || amountPaid > 0 ? (
           <div
-            className="mt-6 flex items-center gap-3 rounded-2xl bg-orange-50 p-4 dark:bg-orange-900/20"
+            className="mt-6 rounded-2xl bg-orange-50 p-4 dark:bg-orange-900/20"
             style={{ animation: "vendi-rise 0.4s ease-out 0.65s both" }}
           >
-            {itemImage ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={itemImage}
-                alt={itemTitle}
-                className="h-14 w-14 shrink-0 rounded-xl object-cover"
-              />
-            ) : null}
-            <div className="min-w-0">
-              <p className="truncate text-sm font-bold text-gray-900 dark:text-white">
-                {itemTitle || "Your item"}
-              </p>
-              {amountPaid > 0 ? (
-                <p className="mt-0.5 text-sm font-black text-orange-500">
-                  ₦{amountPaid.toLocaleString()} secured in escrow
-                </p>
+            <div className="flex items-center gap-3">
+              {itemImage ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={itemImage}
+                  alt={itemTitle}
+                  className="h-14 w-14 shrink-0 rounded-xl object-cover"
+                />
               ) : null}
+              <div className="min-w-0">
+                <p className="truncate text-sm font-bold text-gray-900 dark:text-white">
+                  {itemTitle || "Your item"}
+                </p>
+                {amountPaid > 0 ? (
+                  <p className="mt-0.5 text-sm font-black text-orange-500">
+                    ₦{amountPaid.toLocaleString()} secured in escrow
+                  </p>
+                ) : null}
+              </div>
             </div>
+            {hasBreakdown ? (
+              <div className="mt-3 space-y-1 border-t border-orange-500/20 pt-3 text-sm font-bold">
+                <div className="flex justify-between text-gray-500 dark:text-gray-400">
+                  <span>Item price</span>
+                  <span className="text-gray-900 dark:text-white">₦{metaItemPrice.toLocaleString()}</span>
+                </div>
+                <div className="flex justify-between text-gray-500 dark:text-gray-400">
+                  <span>Escrow fee</span>
+                  <span className="text-gray-900 dark:text-white">₦{metaBuyerFee.toLocaleString()}</span>
+                </div>
+              </div>
+            ) : null}
           </div>
         ) : null}
 

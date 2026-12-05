@@ -15,6 +15,7 @@ import { GalleryPicker } from '@/app/chats/components/GalleryPicker';
 import { Skeleton } from '@/shared/Skeleton/Skeleton';
 import { registerBackHandler } from '@/shared/HardwareBackButton';
 import { showGlobalToast } from '@/shared/Toast/Toast';
+import { uploadMedia } from '@/lib/uploadMedia';
 import { payWithFlutterwave } from '@/lib/flutterwave';
 import { PinPadModal } from '@/shared/Checkout/PinPadModal';
 import {
@@ -334,6 +335,15 @@ export default function VerificationPage() {
   const [reviewLoaded, setReviewLoaded] = useState<{ doc: boolean; selfie: boolean }>({ doc: false, selfie: false });
 
   const [isSubmitting, setIsSubmitting] = useState(false);
+  // M-27: one idempotency key per verification-fee attempt, generated
+  // once and reused across retries of the same attempt. The server
+  // returns the original charge instead of charging twice. It clears
+  // only on a successful charge, so a new attempt gets a fresh key.
+  const verificationFeeKeyRef = useRef('');
+  const getVerificationFeeKey = () => {
+    if (!verificationFeeKeyRef.current) verificationFeeKeyRef.current = crypto.randomUUID();
+    return verificationFeeKeyRef.current;
+  };
   const [flutterwaveProcessing, setFlutterwaveProcessing] = useState(false);
   const [flutterwavePending, setFlutterwavePending] = useState(false);
   // Wallet PIN (same PinPadModal pattern as the /buy checkout sheet): the
@@ -390,32 +400,19 @@ export default function VerificationPage() {
       reader.onerror = () => resolve(file);
     });
 
-  const uploadToCloudinary = (file: File, target: Exclude<UploadTarget, null>): Promise<string> =>
-    new Promise((resolve, reject) => {
-      const cloudName = process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME;
-      const uploadPreset = process.env.NEXT_PUBLIC_CLOUDINARY_UPLOAD_PRESET;
-      if (!cloudName || !uploadPreset) {
-        reject(new Error('Upload is not configured. Please try again later.'));
-        return;
-      }
-      const xhr = new XMLHttpRequest();
-      const form = new FormData();
-      form.append('file', file);
-      form.append('upload_preset', uploadPreset);
-      form.append('folder', 'verifications');
-      xhr.open('POST', `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`);
-      xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable) {
-          setUploading(prev => prev ? { ...prev, progress: Math.round((e.loaded / e.total) * 100) } : prev);
-        }
-      };
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) resolve(JSON.parse(xhr.responseText).secure_url);
-        else reject(new Error('Upload failed. Please try again.'));
-      };
-      xhr.onerror = () => reject(new Error('Network error. Please check your connection.'));
-      xhr.send(form);
+  // Uploads go through the upload-media edge function (never straight to
+  // Cloudinary) — the server owns the preset, checks the file type, and
+  // files the document under 'verifications/'. Progress still works: the
+  // helper reports it over XHR.
+  const uploadToCloudinary = async (file: File, target: Exclude<UploadTarget, null>): Promise<string> => {
+    const url = await uploadMedia(file, {
+      folder: 'verifications',
+      onProgress: (pct) => {
+        setUploading(prev => prev ? { ...prev, progress: pct } : prev);
+      },
     });
+    return url;
+  };
 
   const handleFileUpload = async (file: File, target: Exclude<UploadTarget, null>) => {
     const preview = URL.createObjectURL(file);
@@ -617,6 +614,7 @@ export default function VerificationPage() {
           document_url: docUrl,
           selfie_url: selfieUrl,
           pin: completedPin,
+          idempotencyKey: getVerificationFeeKey(),
         }),
       });
       const charge = await chargeRes.json().catch(() => null);
@@ -638,6 +636,7 @@ export default function VerificationPage() {
       }
       // The server filed the application (or re-filed the paid one on a
       // retry). Refresh and show the pending screen.
+      verificationFeeKeyRef.current = ''; // charged: the next attempt gets a fresh key
       await refetchVerification();
       setRetrying(false);
       setStep(1);

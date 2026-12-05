@@ -41,6 +41,27 @@ Deno.serve(async (req) => {
     } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
     if (authError || !user) throw new Error('Unauthorized access');
 
+    // N-L1 / M-27: fail-closed per-user rate limit (10/day). A limiter
+    // outage is a 503, never an open door — the bank list is a provider
+    // call that must not be hammered without a limit.
+    let rlAllowed: boolean;
+    try {
+      const { data: rlData, error: rlError } = await supabase.rpc('check_rate_limit', {
+        p_user_id: user.id,
+        p_fn: 'list-banks',
+        p_limit: 10,
+        p_window_minutes: 1440,
+      });
+      if (rlError) throw rlError;
+      rlAllowed = rlData === true;
+    } catch (e) {
+      console.error('[list-banks] rate-limit check failed:', e);
+      return json({ error: 'Bank list is temporarily unavailable. Please try again shortly.' }, 503);
+    }
+    if (!rlAllowed) {
+      return json({ error: 'Daily bank list limit reached (10/day). Please try again tomorrow.' }, 429);
+    }
+
     // Payout provider: 'flutterwave' (default — the app only uses Flutterwave
     // now; Monnify code stays in the repo but is not called) or 'monnify'.
     // Anything else is rejected: an unknown provider must never fall through
@@ -90,12 +111,14 @@ Deno.serve(async (req) => {
     const loginRes = await fetch(`${MONNIFY_BASE}/api/v1/auth/login`, {
       method: 'POST',
       headers: { Authorization: `Basic ${base64Auth}` },
+      signal: AbortSignal.timeout(15000),
     });
     if (!loginRes.ok) throw new Error('Failed to connect to banking provider');
     const accessToken = (await loginRes.json()).responseBody.accessToken;
 
     const banksRes = await fetch(`${MONNIFY_BASE}/api/v1/banks`, {
       headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(15000),
     });
     const banksData = await banksRes.json();
     if (!banksData.requestSuccessful) {

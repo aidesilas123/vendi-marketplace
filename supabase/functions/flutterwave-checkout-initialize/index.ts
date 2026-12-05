@@ -96,6 +96,33 @@ Deno.serve(async (req) => {
     const { data: { user }, error: authError } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
     if (authError || !user) throw new Error('Unauthorized access');
 
+    // M-21: fail-closed per-user rate limit (20/hour). A limiter outage
+    // is a 503, never an open door — each call can create a payable row
+    // and a Flutterwave verify call downstream.
+    let rlAllowed: boolean;
+    try {
+      const { data: rlData, error: rlError } = await supabase.rpc('check_rate_limit', {
+        p_user_id: user.id,
+        p_fn: 'flutterwave-checkout-initialize',
+        p_limit: 20,
+        p_window_minutes: 60,
+      });
+      if (rlError) throw rlError;
+      rlAllowed = rlData === true;
+    } catch (e) {
+      console.error('[flutterwave-checkout-initialize] rate-limit check failed:', e);
+      return new Response(JSON.stringify({ error: 'Checkout is temporarily unavailable. Please try again shortly.' }), {
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        status: 503,
+      });
+    }
+    if (!rlAllowed) {
+      return new Response(JSON.stringify({ error: 'Too many checkout attempts. Please try again later.' }), {
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        status: 429,
+      });
+    }
+
     const body = await req.json();
     const productId = body.productId;
     const offerPrice = body.offerPrice ? Number(body.offerPrice) : null;
@@ -126,9 +153,18 @@ Deno.serve(async (req) => {
     // they tapped pay. If the seller changed the price since, refuse here —
     // before any charge or checkout row is created. expectedPrice is the
     // item price the buy page displayed (agreed offer, or base price).
-    // Absent on old app versions, so it is only checked when sent.
-    const expectedPrice = body.expectedPrice != null ? Number(body.expectedPrice) : null;
-    if (expectedPrice !== null && Number.isFinite(expectedPrice) && expectedPrice !== itemPrice) {
+    // H-05 / B-L3: expectedPrice is REQUIRED server-side — an absent or
+    // non-finite value is rejected with 400. Old app builds that do not
+    // send it can no longer check out; the current client sends it on
+    // both the online and wallet paths.
+    if (body.expectedPrice == null) {
+      throw new Error('The price of this item could not be confirmed. Please go back and try again.');
+    }
+    const expectedPrice = Number(body.expectedPrice);
+    if (!Number.isFinite(expectedPrice)) {
+      throw new Error('The price of this item could not be confirmed. Please go back and try again.');
+    }
+    if (expectedPrice !== itemPrice) {
       throw new Error('The price of this item changed. Please go back and check the new price before paying.');
     }
 
@@ -173,6 +209,65 @@ Deno.serve(async (req) => {
     const customerEmail = user.email;
     if (!customerEmail) throw new Error('Your account has no email address. Add one, then try again.');
 
+    // M-21 / N-L2 — pending-row resume + expiry, mirroring fee-initialize.
+    // A still-pending checkout row for this buyer + product is returned
+    // instead of starting a second one: two rapid taps (or a retried
+    // initialize after a dropped response) must never create two payable
+    // rows for the same order. The client sends one UUID per checkout
+    // attempt (clientAttemptId) and reuses it across retries; a row
+    // carrying that key is the same attempt, so it is resumed first.
+    // A pending row older than CHECKOUT_PENDING_TTL_MS never started (the
+    // buyer never opened the modal, or closed it without paying) — it is
+    // closed as 'failed' when a new initialize for the same user+product
+    // arrives, so orphaned PENDING rows cannot pile up forever. A payment
+    // that lands late on a failed row is still refunded by the reconcile's
+    // late-payment path — closing the row never keeps the money.
+    const CHECKOUT_PENDING_TTL_MS = 30 * 60 * 1000;
+    const clientAttemptId = typeof body.clientAttemptId === 'string' && body.clientAttemptId.trim()
+      ? body.clientAttemptId.trim().slice(0, 64)
+      : null;
+    const pendingCutoff = new Date(Date.now() - CHECKOUT_PENDING_TTL_MS).toISOString();
+    // Close stale pending rows for this buyer + product first.
+    await supabase
+      .from('transactions')
+      .update({ status: 'failed' })
+      .eq('user_id', user.id)
+      .eq('product_id', product.id)
+      .eq('type', 'debit')
+      .eq('status', 'pending')
+      .eq('metadata->>provider', 'flutterwave')
+      .lt('created_at', pendingCutoff);
+    let pendingQuery = supabase
+      .from('transactions')
+      .select('reference, created_at, metadata')
+      .eq('user_id', user.id)
+      .eq('product_id', product.id)
+      .eq('type', 'debit')
+      .eq('status', 'pending')
+      .eq('metadata->>provider', 'flutterwave')
+      .order('created_at', { ascending: false })
+      .limit(1);
+    if (clientAttemptId) {
+      pendingQuery = pendingQuery.eq('metadata->>client_attempt_id', clientAttemptId);
+    }
+    const { data: pendingRow } = await pendingQuery.maybeSingle();
+    if (pendingRow) {
+      const pm = pendingRow.metadata ?? {};
+      return new Response(JSON.stringify({
+        success: true,
+        resumed: true,
+        paymentReference: pendingRow.reference,
+        gatewayTotal: Number(pm.gateway_total ?? 0),
+        gatewayFee: Number(pm.gateway_fee ?? 0),
+        gatewayVat: Number(pm.gateway_vat ?? 0),
+        customerName,
+        customerEmail,
+      }), {
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        status: 200,
+      });
+    }
+
     // 7. Unique transaction reference. Flutterwave rejects a tx_ref it has
     // seen before, so this is generated fresh on every attempt with a full
     // UUID (122 bits of entropy). The Inline modal collects the payment
@@ -208,6 +303,7 @@ Deno.serve(async (req) => {
         payment_reference: paymentReference,
         flutterwave_transaction_id: null,
         escrow_created: false,
+        ...(clientAttemptId ? { client_attempt_id: clientAttemptId } : {}),
       },
     });
     if (rowError) throw new Error(`Failed to record checkout: ${rowError.message}`);

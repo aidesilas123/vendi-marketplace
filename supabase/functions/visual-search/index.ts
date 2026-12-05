@@ -11,6 +11,9 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 // quota-burn for anyone with the public publishable key. Logged-out users
 // get a 401 — the feed camera must be gated on login client-side.
 // Per-user rate limit (30/hour) via the check_rate_limit RPC, fail-closed.
+//
+// M9: image_base64 is capped at ~5MB of base64 (413 when over) and must
+// be decodable base64 (400 when it is not) before anything is sent to Jina.
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -23,6 +26,11 @@ const DIMS = 1024;
 const DEFAULT_MATCHES = 12;
 const RATE_LIMIT_PER_HOUR = 30;
 
+// ~5MB of base64 characters (≈3.75MB decoded). The app downscales the
+// query photo to 512px JPEG before sending, so a real search is far
+// under this; anything bigger is not a photo search.
+const MAX_IMAGE_BASE64_CHARS = 5 * 1024 * 1024;
+
 const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
 const supabase = createClient(supabaseUrl, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
 
@@ -31,6 +39,44 @@ const json = (body: unknown, status = 200) =>
     headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     status,
   });
+
+/** Validates a base64 query photo and returns the cleaned string Jina
+ *  receives. Returns an error response (413 / 400) when the input is too
+ *  big or is not decodable base64, so the failure happens here instead
+ *  of inside a paid Jina call. */
+function validateImageBase64(raw: string): { ok: true; clean: string } | { ok: false; response: Response } {
+  // Tolerate a data: URI prefix from callers that send one.
+  const withoutPrefix = raw.includes(',') && raw.trimStart().startsWith('data:')
+    ? raw.slice(raw.indexOf(',') + 1)
+    : raw;
+  const clean = withoutPrefix.replace(/\s/g, '');
+  if (clean.length > MAX_IMAGE_BASE64_CHARS) {
+    return {
+      ok: false,
+      response: json({ error: 'That photo is too large. Please pick a smaller photo.' }, 413),
+    };
+  }
+  if (
+    clean.length === 0 ||
+    clean.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)
+  ) {
+    return {
+      ok: false,
+      response: json({ error: 'That photo could not be read. Please try a different photo.' }, 400),
+    };
+  }
+  try {
+    // atob throws on malformed base64 the regex alone would accept.
+    atob(clean);
+  } catch {
+    return {
+      ok: false,
+      response: json({ error: 'That photo could not be read. Please try a different photo.' }, 400),
+    };
+  }
+  return { ok: true, clean };
+}
 
 /** Embeds the query photo. The photo is the "query" side of retrieval. */
 async function embedQuery(image: string): Promise<number[]> {
@@ -93,8 +139,19 @@ Deno.serve(async (req) => {
 
     const body = await req.json();
     // Raw base64 (no data: prefix) from the app, or a public image URL.
-    const image = String(body.image_base64 ?? body.image_url ?? '').trim();
-    if (!image) throw new Error('image_base64 or image_url is required');
+    const rawBase64 = typeof body.image_base64 === 'string' ? body.image_base64.trim() : '';
+    const imageUrl = typeof body.image_url === 'string' ? body.image_url.trim() : '';
+    if (!rawBase64 && !imageUrl) throw new Error('image_base64 or image_url is required');
+
+    let image: string;
+    if (rawBase64) {
+      // M9: cap + decodability are checked before the paid Jina call.
+      const checked = validateImageBase64(rawBase64);
+      if (!checked.ok) return checked.response;
+      image = checked.clean;
+    } else {
+      image = imageUrl;
+    }
 
     const queryEmbedding = await embedQuery(image);
 

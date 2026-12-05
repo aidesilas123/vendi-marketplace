@@ -1,21 +1,38 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
+# android/app/proguard-rules.pro — project-specific ProGuard / R8 rules.
 #
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# L11: the release build now runs with minifyEnabled true, so R8 strips
+# anything it cannot see being used. Capacitor, Cordova plugins and the
+# Capgo updater all rely on reflection / annotations, so they need explicit
+# keep rules or the release APK breaks at runtime. These rules cover the
+# Capacitor bridge, every @PluginMethod, Cordova plugins, WebView
+# JavascriptInterface methods, and Firebase. Test the release build on a
+# device before shipping.
+#
+# Keep the Capacitor bridge and all plugin classes reachable via reflection.
+-keepattributes *Annotation*
+-keep class com.getcapacitor.** { *; }
+-keepclassmembers class ** {
+    @com.getcapacitor.PluginMethod <methods>;
+}
+-keep @com.getcapacitor.annotation.CapacitorPlugin class * { *; }
+-keepclassmembers class * extends com.getcapacitor.Plugin {
+    <methods>;
+}
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Cordova plugins (capacitor-cordova-android-plugins) and the Cordova core.
+-keep class org.apache.cordova.** { *; }
+-keep class com.getcapacitor.cordova.** { *; }
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# WebView JavaScript interfaces: methods called from JS must survive.
+-keepattributes JavascriptInterface
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Firebase / Google Play services: keep the classes the google-services
+# plugin and FCM reference by name.
+-keep class com.google.firebase.** { *; }
+-keep class com.google.android.gms.** { *; }
+
+# Keep line numbers for release stack traces (does not keep source names).
+-keepattributes SourceFile,LineNumberTable

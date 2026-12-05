@@ -52,10 +52,39 @@ Deno.serve(async (req) => {
     const { data: { user }, error: authError } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
     if (authError || !user) throw new Error('Unauthorized access');
 
-    // 2. Parse request
+    // 2. Parse request + validate caps (audit L4). The reason must be
+    // one of the options the app offers — anything else is rejected, so
+    // the table only holds known reasons. Description is capped at 2000
+    // chars; images at 3 https URLs (the app uploads at most 3 evidence
+    // photos, each through upload-media, so a URL here must be one of
+    // those — never an arbitrary string or a data: URL).
     const { transactionRef, reason, description, images } = await req.json();
     if (!transactionRef || !reason || !description) {
       throw new Error('Missing required dispute information');
+    }
+    const ALLOWED_REASONS = [
+      'Item not as described',
+      'Item is damaged or faulty',
+      'Item never received',
+      'Seller did not show up',
+      'Wrong item delivered',
+      'Other',
+    ];
+    if (typeof reason !== 'string' || !ALLOWED_REASONS.includes(reason)) {
+      throw new Error('Please choose a valid reason for the dispute');
+    }
+    if (typeof description !== 'string' || description.trim().length === 0) {
+      throw new Error('Please describe what went wrong');
+    }
+    const cleanDescription = description.trim().slice(0, 2000);
+    const imageList = Array.isArray(images) ? images : [];
+    if (imageList.length > 3) {
+      throw new Error('At most 3 evidence photos can be attached');
+    }
+    for (const img of imageList) {
+      if (typeof img !== 'string' || img.length > 500 || !img.startsWith('https://')) {
+        throw new Error('Evidence photos must be uploaded image URLs');
+      }
     }
 
     // 3. Find the original pending transaction to verify ownership
@@ -116,8 +145,8 @@ Deno.serve(async (req) => {
         seller_id: transaction.seller_id,
         product_id: transaction.product_id,
         reason,
-        description,
-        images: JSON.stringify(images || []),
+        description: cleanDescription,
+        images: JSON.stringify(imageList),
         status: 'open'
       });
 

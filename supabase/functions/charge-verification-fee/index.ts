@@ -27,6 +27,12 @@ const corsHeaders = {
 
 const VERIFICATION_FEE = 1500; // keep in sync with VERIFICATION_FEE in verification/page.tsx
 
+// M-22: re-files are capped so a rejected applicant cannot re-queue
+// forever. 'stopped' is what the admin writes on rejection; 'rejected'
+// is the older spelling — both count as rejected (H-15).
+const MAX_REFILING_ATTEMPTS = 5;
+const REJECTED_STATUSES = ['stopped', 'rejected'];
+
 const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
 const supabase = createClient(supabaseUrl, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
 
@@ -98,6 +104,12 @@ Deno.serve(async (req) => {
     const documentUrl = String(body.document_url ?? '');
     const selfieUrl = String(body.selfie_url ?? '');
     const pin = String(body.pin ?? '');
+    // M-27: one idempotency key per fee attempt (the client generates it
+    // and reuses it across retries). A retried submit with the same key
+    // returns the original charge instead of charging twice.
+    const idempotencyKey = typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()
+      ? body.idempotencyKey.trim().slice(0, 64)
+      : null;
     if (documentType !== 'id_card' && documentType !== 'admission_letter') {
       throw new UserError('Choose a valid document type');
     }
@@ -121,6 +133,19 @@ Deno.serve(async (req) => {
       // Already paid — no charge. Re-file with the new documents unless
       // already approved (an approved user must never be un-verified by
       // a re-submit). A stopped (rejected) applicant goes back to pending.
+      // M-22: re-file ONLY when the application was rejected. A pending
+      // application is still under review — error instead of overwriting
+      // the evidence the admin is reviewing. Re-files are capped.
+      const priorStatus = String(priorRow.status ?? '').toLowerCase();
+      if (priorStatus === 'pending') {
+        throw new UserError('Your application is still under review. You can re-submit it once it has been reviewed.');
+      }
+      if (priorStatus !== 'approved' && !REJECTED_STATUSES.includes(priorStatus)) {
+        throw new UserError('Your application cannot be re-submitted right now.');
+      }
+      if (priorStatus !== 'approved' && ((priorRow as any).attempts ?? 1) >= MAX_REFILING_ATTEMPTS) {
+        throw new UserError('You have reached the maximum number of re-submissions. Please contact support.');
+      }
       if (priorRow.status !== 'approved') {
         const { error: refileError } = await supabase
           .from('verifications')
@@ -157,6 +182,34 @@ Deno.serve(async (req) => {
       return json({ success: false, error: 'insufficient', fee: VERIFICATION_FEE }, 400);
     }
 
+    // M-27: a retried submit with the same idempotency key returns the
+    // original charge instead of charging again. Also re-read the
+    // verifications row just before the debit: a concurrent first call
+    // may have filed (and paid) while this one was verifying the PIN.
+    if (idempotencyKey) {
+      const { data: priorTx } = await supabase
+        .from('transactions')
+        .select('reference')
+        .eq('user_id', user.id)
+        .eq('type', 'debit')
+        .eq('status', 'successful')
+        .eq('metadata->>idempotency_key', idempotencyKey)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (priorTx?.reference) {
+        return json({ success: true, reference: priorTx.reference, alreadyPaid: false, duplicate: true, fee: VERIFICATION_FEE });
+      }
+    }
+    const { data: priorAgain } = await supabase
+      .from('verifications')
+      .select('id, fee_paid, status, fee_reference, attempts')
+      .eq('user_id', user.id)
+      .limit(1);
+    if (priorAgain && priorAgain.length > 0 && (priorAgain[0] as any).fee_paid) {
+      return json({ success: true, alreadyPaid: true, reference: (priorAgain[0] as any).fee_reference ?? null });
+    }
+
     const reference = `VERFEE-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`;
     await adjustBalance(wallet.id, -VERIFICATION_FEE, true);
     try {
@@ -168,6 +221,7 @@ Deno.serve(async (req) => {
         amount: -VERIFICATION_FEE,
         title: 'Verification fee',
         reference,
+        ...(idempotencyKey ? { metadata: { idempotency_key: idempotencyKey } } : {}),
       });
       if (txError) throw new Error('Could not record the fee payment');
 

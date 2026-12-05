@@ -10,7 +10,7 @@ import { supabase } from '@/lib/supabase';
 import { usePlatformSettings } from '@/shared/hooks/usePlatformSettings';
 import { notify } from '@/lib/notify';
 import { calcFees, naira } from '@/lib/pricing';
-import { payWithFlutterwave } from '@/lib/flutterwave';
+import { loadFlutterwaveScript, payWithFlutterwave } from '@/lib/flutterwave';
 import { Skeleton } from '@/shared/Skeleton/Skeleton';
 import { Avatar } from '@/shared/Avatar';
 import { Badge } from '@/shared/Badge';
@@ -131,6 +131,59 @@ export default function BuyPage() {
   // buyer can never be charged twice for the same order. The reference
   // always carries the FLW- prefix (Flutterwave is the only online provider).
   const [onlinePendingRef, setOnlinePendingRef] = useState<string | null>(null);
+
+  // M-06: one UUID per checkout attempt, generated once and reused across
+  // retries of the same attempt (a dropped initialize response, a re-tap
+  // after a failure). The server resumes the pending row carrying this key
+  // instead of creating a second payable row. It clears only once the
+  // attempt reaches a terminal outcome (paid, refunded, cancelled,
+  // expired, never started), so a fresh attempt gets a fresh key.
+  const checkoutAttemptIdRef = useRef('');
+  const getCheckoutAttemptId = () => {
+    if (!checkoutAttemptIdRef.current) checkoutAttemptIdRef.current = crypto.randomUUID();
+    return checkoutAttemptIdRef.current;
+  };
+  const clearCheckoutAttempt = () => {
+    checkoutAttemptIdRef.current = '';
+  };
+
+  // H-06: the amounts shown after a payment come from the server, never
+  // from the local product math (the product the page loaded may be stale
+  // — a price change between load and pay is exactly what the server
+  // guards against). The checkout functions return the breakdown; if the
+  // deployed function predates those fields, the escrow_hold row itself
+  // (written server-side) is read instead. Local itemPrice math is never
+  // used as a fallback — when neither source has the numbers, the caller
+  // navigates to the order page without them.
+  const resolveEscrowAmounts = async (reference: string, data: any) => {
+    const fromData = (d: any) => {
+      const total = Number(d?.total_charge);
+      const item = Number(d?.item_price);
+      const fee = Number(d?.buyer_fee);
+      const net = Number(d?.seller_net);
+      if ([total, item, fee, net].every((n) => Number.isFinite(n))) {
+        return { totalCharge: total, itemPrice: item, buyerFee: fee, sellerNet: net };
+      }
+      return null;
+    };
+    const direct = fromData(data);
+    if (direct) return direct;
+    const { data: row } = await supabase
+      .from('transactions')
+      .select('amount, metadata')
+      .eq('reference', reference)
+      .maybeSingle();
+    if (row) {
+      const meta: any = (row as any).metadata ?? {};
+      const item = Number(meta.item_price ?? 0);
+      const fee = Number(meta.buyer_fee_paid ?? 0);
+      const net = item - Number(meta.seller_fee_owed ?? 0);
+      if (Number.isFinite(item) && item > 0) {
+        return { totalCharge: item + fee, itemPrice: item, buyerFee: fee, sellerNet: net };
+      }
+    }
+    return null;
+  };
 
   /* ------------------------------ SWR data layer ------------------------------ */
 
@@ -306,13 +359,24 @@ export default function BuyPage() {
         showToast('You must be logged in to checkout.', 'error');
         return;
       }
+      // N-L2: load + verify the Flutterwave script BEFORE starting the
+      // payment on the server. Initialising first would leave an orphaned
+      // PENDING row (and a stuck "check my payment" button) when the script
+      // fails to load on a slow connection.
+      await loadFlutterwaveScript();
+      if (typeof window === 'undefined' || typeof window.FlutterwaveCheckout !== 'function') {
+        throw new Error('Could not load the Flutterwave checkout. Check your connection and try again.');
+      }
       const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/flutterwave-checkout-initialize`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
         // expectedPrice is the item price shown to the buyer when they
         // tapped pay (agreed offer, or base price). The server rejects the
         // checkout if the seller changed the price since.
-        body: JSON.stringify({ productId: product.id, offerPrice: negotiatedOffer, expectedPrice: itemPrice }),
+        // clientAttemptId is one UUID per checkout attempt (M-06): a
+        // retried initialize reuses it, so the server resumes the pending
+        // row instead of creating a second payable one.
+        body: JSON.stringify({ productId: product.id, offerPrice: negotiatedOffer, expectedPrice: itemPrice, clientAttemptId: getCheckoutAttemptId() }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Could not start the online payment');
@@ -382,16 +446,19 @@ export default function BuyPage() {
         if (data.success && data.reference) {
           paymentDone.current = true;
           setOnlinePendingRef(null);
+          clearCheckoutAttempt();
           setActiveModal('none');
 
-          // Exact numbers from the reconcile; fallback to the local math.
-          const itemAmount = Number(negotiatedOffer || product?.base_price || 0);
-          const totalChargePaid = Number(data.total_charge ?? totalCharge);
-          const sellerNet = Number(data.seller_net ?? itemAmount);
+          // Exact numbers from the reconcile (H-06): the server's
+          // breakdown, or the escrow_hold row it wrote — never the local
+          // math from the product this page loaded.
+          const serverAmounts = await resolveEscrowAmounts(data.reference, data);
+          const totalChargePaid = serverAmounts?.totalCharge;
+          const sellerNet = serverAmounts?.sellerNet;
           const productImage = (product as any)?.images?.[0] || '';
 
           // Sold -> seller (same words as the wallet path)
-          if (product?.seller_id && product.seller_id !== userId) {
+          if (product?.seller_id && product.seller_id !== userId && sellerNet != null && totalChargePaid != null) {
             void (async () => {
               let buyerName = 'A buyer';
               try {
@@ -417,8 +484,11 @@ export default function BuyPage() {
             })();
           }
 
-          // Escrow hold -> buyer (same words as the wallet path)
-          if (userId) {
+          // Escrow hold -> buyer (same words as the wallet path).
+          // Skipped when the server amounts could not be resolved — the
+          // buyer is still taken to the order page, which reads the
+          // server's numbers; no local fallback is ever shown.
+          if (userId && totalChargePaid != null) {
             void notify({
               userId,
               type: 'wallet',
@@ -442,6 +512,7 @@ export default function BuyPage() {
 
         if (data.refunded) {
           setOnlinePendingRef(null);
+          clearCheckoutAttempt();
           setActiveModal('none');
           showToast('This item was just sold. Your payment was returned to your wallet.', 'info');
           mutateWallet();
@@ -451,12 +522,14 @@ export default function BuyPage() {
 
         if (data.cancelled) {
           setOnlinePendingRef(null);
+          clearCheckoutAttempt();
           showToast('Payment cancelled.', 'info');
           return;
         }
 
         if (data.dead) {
           setOnlinePendingRef(null);
+          clearCheckoutAttempt();
           showToast('This payment has expired. Start a new one if you still want the item.', 'info');
           return;
         }
@@ -466,6 +539,7 @@ export default function BuyPage() {
         // start a fresh payment instead of re-checking a dead one.
         if (data.not_started) {
           setOnlinePendingRef(null);
+          clearCheckoutAttempt();
           showToast('This payment never started. You can start a new one.', 'info');
           return;
         }
@@ -558,15 +632,16 @@ export default function BuyPage() {
       paymentDone.current = true;
       setActiveModal('none');
 
-      // Exact numbers from the escrow function; fallback to the item price
-      // if the deployed function predates the breakdown fields.
-      const itemAmount = Number(negotiatedOffer || product.base_price || 0);
-      const totalCharge = Number(data.total_charge ?? itemAmount);
-      const sellerNet = Number(data.seller_net ?? itemAmount);
+      // Exact numbers from the escrow function (H-06); the escrow_hold
+      // row it wrote is the fallback — never the local math from the
+      // product this page loaded.
+      const serverAmounts = await resolveEscrowAmounts(data.reference, data);
+      const totalCharge = serverAmounts?.totalCharge;
+      const sellerNet = serverAmounts?.sellerNet;
       const productImage = (product as any).images?.[0] || '';
 
       // Sold -> seller (warm and specific; routes to the seller's order view)
-      if (product.seller_id && product.seller_id !== userId) {
+      if (product.seller_id && product.seller_id !== userId && sellerNet != null && totalCharge != null) {
         void (async () => {
           let buyerName = 'A buyer';
           try {
@@ -592,8 +667,11 @@ export default function BuyPage() {
         })();
       }
 
-      // Escrow hold -> buyer (money-movement record for the bell + push)
-      if (userId) {
+      // Escrow hold -> buyer (money-movement record for the bell + push).
+      // Skipped when the server amounts could not be resolved — the buyer
+      // is still taken to the order page, which reads the server's
+      // numbers; no local fallback is ever shown.
+      if (userId && totalCharge != null) {
         void notify({
           userId,
           type: 'wallet',

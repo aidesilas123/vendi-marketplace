@@ -116,10 +116,14 @@ begin
     raise exception 'Payout amount does not match the escrow';
   end if;
 
-  -- Lock the dispute row: it must still be open.
+  -- Lock the dispute row: it must still be open. Filtered by status
+  -- (not just the ref): after a dismiss + re-raise, a ref can have two
+  -- dispute rows (one resolved, one open), and an unfiltered select
+  -- into would raise "more than one row".
   select status into v_dispute_status
   from public.disputes
   where transaction_ref = v_tx.reference
+    and status in ('open', 'under_review')
   for update;
   if not found then
     raise exception 'Dispute not found';
@@ -136,7 +140,8 @@ begin
       resolved_at = now(),
       updated_at = now(),
       admin_notes = case when nullif(p_admin_note, '') is not null then p_admin_note else admin_notes end
-  where transaction_ref = v_tx.reference;
+  where transaction_ref = v_tx.reference
+    and status in ('open', 'under_review');
 
   update public.transactions
   set status = 'successful', updated_at = now()
@@ -170,8 +175,12 @@ begin
     p_credit_reference,
     jsonb_build_object(
       'original_ref', v_tx.reference,
-      'item_price', p_item_price,
-      'fee_deducted', p_seller_fee,
+      -- M-09: the ledger row carries the SNAPSHOT components, never the
+      -- caller-supplied p_item_price / p_seller_fee (see
+      -- release-escrow-payout.sql). The parameters stay in the signature
+      -- (callers pass them) but are ignored here.
+      'item_price', (v_tx.metadata->>'item_price')::numeric,
+      'fee_deducted', (v_tx.metadata->>'seller_fee_owed')::numeric,
       'payment_method', nullif(p_payment_method, ''),
       'available_at', p_available_at,
       'bucket', 'pending',

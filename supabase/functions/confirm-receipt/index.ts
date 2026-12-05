@@ -36,6 +36,11 @@ const corsHeaders = {
 // "24-hour" wording in the seller push below and in the app
 // (src/app/order/confirm/page.tsx, src/app/order/page.tsx,
 // src/app/dispute/page.tsx — grep for "2-minute").
+// TWIN FILE (audit A-L3): supabase/functions/confirm-handover/index.ts
+// carries the SAME 2-minute value as its own INSPECTION_WINDOW_MS.
+// Change the value in BOTH files together — reverting one and not the
+// other silently splits the window by path. Do NOT put this constant in
+// a shared module (deploy risk); this twin comment is the link.
 const INSPECTION_WINDOW_MS = 2 * 60 * 1000;
 
 const json = (body: unknown, status = 200) =>
@@ -133,8 +138,10 @@ Deno.serve(async (req) => {
     // Stamp the window. The status stays 'pending' on purpose: raise-dispute
     // only accepts 'pending' transactions, so the buyer can still dispute
     // inside the window, and the sweep only releases rows whose window has
-    // expired. The conditional update (still 'pending') is the exactly-once
-    // guard against two devices confirming at once.
+    // expired. The conditional update (still 'pending' AND no window
+    // stamped yet — A-L1) is the exactly-once guard against two devices
+    // confirming at once: the last writer no longer silently extends the
+    // window.
     const { data: stamped, error: stampError } = await supabase
       .from('transactions')
       .update({
@@ -147,9 +154,20 @@ Deno.serve(async (req) => {
       })
       .eq('id', transaction.id)
       .eq('status', 'pending')
+      .is('metadata->>inspection_ends_at', null)
       .select('id');
     if (stampError) throw new UserError(`Could not start the inspection window: ${stampError.message}`);
     if (!stamped || stamped.length === 0) {
+      // The stamp lost a race: re-read so the error says which — a window
+      // already running, or the order already processed.
+      const { data: fresh } = await supabase
+        .from('transactions')
+        .select('metadata')
+        .eq('id', transaction.id)
+        .maybeSingle();
+      if ((fresh?.metadata as Record<string, unknown> | undefined)?.inspection_ends_at) {
+        return json({ success: false, error: 'Receipt was already confirmed — the inspection window is running' }, 409);
+      }
       return json({ success: false, error: 'This order was already confirmed or processed' }, 409);
     }
 

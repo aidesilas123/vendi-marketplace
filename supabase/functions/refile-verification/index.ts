@@ -89,7 +89,7 @@ Deno.serve(async (req) => {
     }
 
     const status = String(row.status ?? '').toLowerCase();
-    // The admin writes 'stopped' on rejection (admin-review-verification);
+    // H-15: the admin writes 'stopped' on rejection (admin-review-verification);
     // the fee flows historically checked 'rejected'. Accept both spellings.
     const isRejected = ['stopped', 'rejected'].includes(status);
     if (status === 'pending') {

@@ -92,6 +92,15 @@ export default function SponsorshipsPage() {
   const [pinMode, setPinMode] = useState<'create' | 'confirm' | 'verify'>('verify');
   const [pin, setPin] = useState('');
   const [tempPin, setTempPin] = useState('');
+  // M-27: one idempotency key per wallet sponsorship attempt, generated
+  // once and reused across retries of the same attempt. The server
+  // returns the original boost instead of charging twice. It clears only
+  // on a successful charge, so a new attempt gets a fresh key.
+  const sponsorKeyRef = React.useRef('');
+  const getSponsorKey = () => {
+    if (!sponsorKeyRef.current) sponsorKeyRef.current = crypto.randomUUID();
+    return sponsorKeyRef.current;
+  };
   // Flutterwave fee + total for display (price +
   // 2% gateway fee + 7.5% VAT on the fee). The server is authoritative;
   // these are only the numbers shown before the modal opens.
@@ -357,7 +366,7 @@ export default function SponsorshipsPage() {
       const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/sponsor-listing`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ product_id: listing.id, pin: completedPin }),
+        body: JSON.stringify({ product_id: listing.id, pin: completedPin, idempotencyKey: getSponsorKey() }),
       });
       const body = await res.json().catch(() => null);
       if (!res.ok || !body?.success) {
@@ -368,6 +377,7 @@ export default function SponsorshipsPage() {
         }
         throw new Error(body?.error || 'Could not sponsor this listing.');
       }
+      sponsorKeyRef.current = ''; // charged: the next attempt gets a fresh key
       await mutate();
       await mutateHistory();
       showGlobalToast(`"${listing.title}" is now sponsored for ${SPONSOR_DAYS} days.`);
@@ -377,6 +387,11 @@ export default function SponsorshipsPage() {
       setSponsoringId(null);
     }
   };
+
+  // N-L4: the payment-method buttons are disabled while a sponsorship
+  // is in flight (or a confirm / PIN sheet is open), so the method
+  // cannot be switched mid-payment.
+  const methodBusy = sponsoringId !== null || pinOpen || confirmListing !== null;
 
   return (
     <div className="w-full min-h-screen bg-background text-foreground pb-safe">
@@ -404,7 +419,9 @@ export default function SponsorshipsPage() {
 
         {/* Payment method — same buttons and layout as the verification page.
             These pick how you pay; the per-listing Sponsor button below charges
-            with the method chosen here. */}
+            with the method chosen here. N-L4: both are disabled while a
+            sponsorship is in flight (or a confirm / PIN sheet is open), so
+            the method cannot be switched mid-payment. */}
         <div className="flex justify-between items-center text-sm mb-4">
           <span className="text-gray-500 font-bold">Sponsorship fee</span>
           <span className="font-black text-gray-900 dark:text-white">₦{SPONSOR_PRICE.toLocaleString()}</span>
@@ -416,8 +433,9 @@ export default function SponsorshipsPage() {
         <button
           type="button"
           onClick={() => setPayMethod('wallet')}
+          disabled={methodBusy}
           style={{ minHeight: '60px', height: '60px', borderRadius: '9999px' }}
-          className={`w-full border-none outline-none flex items-center justify-center gap-2 bg-orange-500 hover:bg-orange-600 text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98] ${payMethod !== 'wallet' ? 'opacity-50' : ''}`}
+          className={`w-full border-none outline-none flex items-center justify-center gap-2 bg-orange-500 hover:bg-orange-600 text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed ${payMethod !== 'wallet' ? 'opacity-50' : ''}`}
         >
           Pay ₦{SPONSOR_PRICE.toLocaleString()} from wallet
         </button>
@@ -429,8 +447,9 @@ export default function SponsorshipsPage() {
         <button
           type="button"
           onClick={() => setPayMethod('flutterwave')}
+          disabled={methodBusy}
           style={{ minHeight: '60px', height: '60px', borderRadius: '9999px' }}
-          className={`w-full outline-none flex items-center justify-center gap-2 border-2 border-gray-900 dark:border-white bg-transparent text-gray-900 dark:text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98] ${payMethod !== 'flutterwave' ? 'opacity-50' : ''}`}
+          className={`w-full outline-none flex items-center justify-center gap-2 border-2 border-gray-900 dark:border-white bg-transparent text-gray-900 dark:text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed ${payMethod !== 'flutterwave' ? 'opacity-50' : ''}`}
         >
           Pay ₦{flutterwaveTotal.toLocaleString()} with Flutterwave
         </button>

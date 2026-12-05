@@ -158,8 +158,15 @@ begin
     p_credit_reference,
     jsonb_build_object(
       'original_ref', v_tx.reference,
-      'item_price', p_item_price,
-      'fee_deducted', p_seller_fee,
+      -- M-09: the ledger row carries the SNAPSHOT components, never the
+      -- caller-supplied p_item_price / p_seller_fee. The total was
+      -- already validated against the snapshot above; writing the
+      -- caller's components as well let a matching total with wrong
+      -- parts (item_price=0, negative fee) permanently disagree with
+      -- the escrow. The parameters stay in the signature (callers pass
+      -- them) but are ignored here.
+      'item_price', (v_tx.metadata->>'item_price')::numeric,
+      'fee_deducted', (v_tx.metadata->>'seller_fee_owed')::numeric,
       'payment_method', nullif(p_payment_method, ''),
       'available_at', p_available_at,
       'bucket', 'pending',

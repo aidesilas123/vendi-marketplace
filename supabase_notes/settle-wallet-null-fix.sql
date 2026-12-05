@@ -20,8 +20,14 @@
 --
 -- RUN: paste into the Supabase SQL editor and run as postgres. Idempotent
 -- — safe to re-run (CREATE OR REPLACE + unconditional revoke/grant).
--- PRECONDITION: none. Verify after running: settling your own wallet
--- from the app still works; calling it logged out must fail.
+-- RUN ORDER: run wallet-pending-balance.sql first (it creates the
+-- pending_balance column), then this file — this file replaces the
+-- settle_wallet defined there. Verify after running: settling your own
+-- wallet from the app still works; calling it logged out must fail;
+-- calling it for someone else's wallet must now RAISE (it used to
+-- silently return 0); a wallet with one malformed pending row still
+-- settles its good rows (see the quarantine query at the bottom).
+-- PRECONDITION: none.
 create or replace function public.settle_wallet(p_wallet_id uuid)
 returns numeric
 language plpgsql
@@ -40,11 +46,23 @@ begin
     return 0;
   end if;
   -- NULL-safe owner check: a NULL caller (anon) is distinct from any
-  -- owner, so the check can never be skipped.
+  -- owner, so the check can never be skipped. A wrong owner is a loud
+  -- error now, not a silent 0 — returning 0 hid both caller bugs and
+  -- confused the app into thinking "nothing was due" (audit M-13).
   if v_owner is distinct from auth.uid() then
-    return 0;
+    raise exception 'settle_wallet: wallet % does not belong to the caller', p_wallet_id;
   end if;
 
+  -- Validate the metadata BEFORE casting (audit M-13): one malformed
+  -- row used to throw on (metadata->>'settled')::boolean or
+  -- (metadata->>'available_at')::timestamptz and fail the WHOLE settle,
+  -- bricking settlement for that wallet. Bad rows are now skipped
+  -- (quarantined, never settled — see the query at the bottom) and the
+  -- good rows still move. The guards below are the only casts in the
+  -- loop: 'settled' must be 'true'/'false' (or absent), and
+  -- 'available_at' must look like an ISO-8601 timestamp before it is
+  -- cast. A row whose settled flag is some other string, or whose
+  -- available_at is not a timestamp, is never touched here.
   for v_row in
     select id, amount
     from public.transactions
@@ -53,7 +71,9 @@ begin
       and status = 'successful'
       and (metadata->>'bucket') = 'pending'
       and (metadata->>'available_at') is not null
+      and (metadata->>'available_at') ~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])([T ]([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?(Z|[+-]([01]\d|2[0-3]):?[0-5]\d)?)?$'
       and (metadata->>'available_at')::timestamptz <= now()
+      and (metadata->>'settled' is null or (metadata->>'settled') in ('true', 'false'))
       and coalesce((metadata->>'settled')::boolean, false) = false
     order by created_at asc
     for update
@@ -67,7 +87,12 @@ begin
   if v_moved > 0 then
     -- The settled flag above guarantees each credit moves exactly once, and
     -- release-escrow is the only writer to pending_balance, so v_moved can
-    -- never exceed it; the greatest() is only a safety net.
+    -- never exceed it — but that is an invariant, not a proof. Assert it
+    -- before crediting (audit M-13): if the invariant ever breaks, the
+    -- settle fails loudly instead of over-crediting the wallet.
+    if v_moved > coalesce(v_pending, 0) then
+      raise exception 'settle_wallet: tried to move % from a pending balance of % (wallet %)', v_moved, v_pending, p_wallet_id;
+    end if;
     update public.wallets
       set balance = balance + v_moved,
           pending_balance = greatest(pending_balance - v_moved, 0),
@@ -84,3 +109,20 @@ $$;
 -- function calls settle_wallet.
 revoke execute on function public.settle_wallet(uuid) from public;
 grant execute on function public.settle_wallet(uuid) to authenticated;
+
+-- ======================================================================
+-- Quarantine check — run this if a wallet settles less than expected.
+-- Rows that look pending (bucket='pending', matured, not settled) but
+-- were skipped because their metadata failed the validation above.
+-- A row here means corrupt metadata, not a code bug: inspect it, fix or
+-- discard the row by hand, and never hand-edit 'settled' to true without
+-- moving the money.
+-- ======================================================================
+-- select id, wallet_id, amount, metadata
+--   from public.transactions
+--  where type = 'credit'
+--    and status = 'successful'
+--    and (metadata->>'bucket') = 'pending'
+--    and (metadata->>'settled' is not null and (metadata->>'settled') not in ('true', 'false')
+--      or (metadata->>'available_at') is not null
+--         and (metadata->>'available_at') !~ '^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])([T ]([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?(Z|[+-]([01]\d|2[0-3]):?[0-5]\d)?)?$');

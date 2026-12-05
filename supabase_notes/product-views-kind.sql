@@ -28,3 +28,25 @@ alter table public.product_views
   alter column kind set not null;
 alter table public.product_views
   alter column kind set default 'open';
+
+-- Kind values (audit M-20): only these two are ever written — 'open'
+-- by the product page (the DEFAULT above), 'impression' by
+-- src/lib/impressions.ts; feed-ranking.sql and algorithm.sql split on
+-- exactly these two. Without the CHECK, a raw insert could store any
+-- string and silently drop out of both counts. Added only if the
+-- constraint does not exist yet, so the file stays re-runnable. NOTE:
+-- if live rows already carry another kind, this ALTER FAILS — find
+-- them first:
+--   select kind, count(*) from public.product_views group by kind;
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'product_views_kind_check'
+      and conrelid = 'public.product_views'::regclass
+  ) then
+    alter table public.product_views
+      add constraint product_views_kind_check
+      check (kind in ('open', 'impression'));
+  end if;
+end $$;

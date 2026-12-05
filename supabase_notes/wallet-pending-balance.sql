@@ -15,6 +15,12 @@
 --
 -- RUN FIRST, in the Supabase SQL editor, before applying the app + function
 -- changes that use pending_balance.
+--
+-- NOTE — settle_wallet below is the ORIGINAL version: its owner check
+-- (`v_owner <> auth.uid()`) is not NULL-safe (an anon caller skips it),
+-- it has no search_path, and it is granted to PUBLIC by default.
+-- settle-wallet-null-fix.sql replaces it — run that file immediately
+-- after this one. Do not run this file on its own and stop there.
 
 alter table public.wallets
   add column if not exists pending_balance numeric not null default 0;
@@ -77,3 +83,11 @@ begin
   return v_moved;
 end;
 $$;
+
+-- User-scoped helper (audit L16): revoke the default PUBLIC execute
+-- grant and grant to authenticated only, so anon cannot call it at all.
+-- (settle-wallet-null-fix.sql carries the same two lines — running
+-- either file keeps the same result. The NULL-safe owner check itself
+-- lives in that file, not here.)
+revoke execute on function public.settle_wallet(uuid) from public;
+grant execute on function public.settle_wallet(uuid) to authenticated;

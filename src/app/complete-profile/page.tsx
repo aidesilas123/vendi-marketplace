@@ -12,15 +12,14 @@ import { showGlobalToast } from '@/shared/Toast/Toast';
 import { Dropdown } from '@/shared/Dropdown';
 import IonIcon from '@/shared/Icon/Icon';
 import { useInstitutions } from '@/shared/hooks/useInstitutions';
+import { uploadMedia } from '@/lib/uploadMedia';
 import {
   personOutline, callOutline, cameraOutline,
   checkmarkCircleOutline, closeCircleOutline, syncOutline
 } from 'ionicons/icons';
 
-// --- Cloudinary config — pull from env, unsigned upload preset only
-// (same setup as the edit-profile page).
-const CLOUDINARY_CLOUD_NAME = process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME;
-const CLOUDINARY_UPLOAD_PRESET = process.env.NEXT_PUBLIC_CLOUDINARY_UPLOAD_PRESET;
+// (Avatar uploads go through the upload-media edge function — see
+// uploadPhoto below. No Cloudinary credentials live in this file.)
 
 export default function CompleteProfilePage() {
   const router = useRouter();
@@ -113,27 +112,16 @@ export default function CompleteProfilePage() {
     return digits.length === 9 ? `0${digits}` : digits;
   };
 
-  // Uploads straight to Cloudinary (same avatars folder as edit-profile).
-  // The URL is only written to the users row when the form is saved, so
-  // abandoning this page orphans nothing in the database.
+  // Avatar upload goes through the upload-media edge function (never
+  // straight to Cloudinary) — the server owns the preset, checks the file
+  // type, and files the photo under 'avatars/'. The URL is only written
+  // to the users row when the form is saved, so abandoning this page
+  // orphans nothing in the database.
   const uploadPhoto = async (file: File) => {
-    if (!CLOUDINARY_CLOUD_NAME || !CLOUDINARY_UPLOAD_PRESET) {
-      showGlobalToast('Photo uploads are not configured yet.', 'error');
-      return;
-    }
     setUploadingPhoto(true);
     try {
-      const form = new FormData();
-      form.append('file', file);
-      form.append('upload_preset', CLOUDINARY_UPLOAD_PRESET);
-      form.append('folder', 'avatars');
-      const res = await fetch(`https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}/image/upload`, {
-        method: 'POST',
-        body: form,
-      });
-      const data = await res.json();
-      if (!res.ok || !data.secure_url) throw new Error('Upload failed. Please try again.');
-      setAvatarUrl(data.secure_url as string);
+      const url = await uploadMedia(file, { folder: 'avatars' });
+      setAvatarUrl(url);
       setAvatarFromGoogle(false);
       setPhotoRemoved(false);
       showGlobalToast('Photo uploaded — save to apply it.');

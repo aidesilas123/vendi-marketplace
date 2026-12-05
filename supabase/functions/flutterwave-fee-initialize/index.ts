@@ -69,6 +69,27 @@ async function findPendingFeeRow(userId: string, kind: string, productId: string
   return data ?? null;
 }
 
+// M-24: a resumed fee payment must file the documents the user just
+// uploaded, not the ones from the first attempt. Updates the pending
+// row's metadata with the new document fields before it is returned.
+async function refreshResumeDocuments(rowReference: string, body: any) {
+  const docType = body?.document_type;
+  const docUrl = body?.document_url;
+  const selfieUrl = body?.selfie_url;
+  if (docType == null && docUrl == null && selfieUrl == null) return;
+  const { data: row } = await supabase
+    .from('transactions')
+    .select('metadata')
+    .eq('reference', rowReference)
+    .maybeSingle();
+  if (!row) return;
+  const meta = { ...(row.metadata ?? {}) };
+  if (docType != null) meta.document_type = docType;
+  if (docUrl != null) meta.document_url = docUrl;
+  if (selfieUrl != null) meta.selfie_url = selfieUrl;
+  await supabase.from('transactions').update({ metadata: meta }).eq('reference', rowReference);
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
   try {
@@ -76,6 +97,27 @@ Deno.serve(async (req) => {
     if (!authHeader) throw new Error('Missing Authorization header');
     const { data: { user }, error: authError } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
     if (authError || !user) throw new Error('Unauthorized');
+
+    // M-21: fail-closed per-user rate limit (20/hour). A limiter outage
+    // is a 503, never an open door.
+    let rlAllowed: boolean;
+    try {
+      const { data: rlData, error: rlError } = await supabase.rpc('check_rate_limit', {
+        p_user_id: user.id,
+        p_fn: 'flutterwave-fee-initialize',
+        p_limit: 20,
+        p_window_minutes: 60,
+      });
+      if (rlError) throw rlError;
+      rlAllowed = rlData === true;
+    } catch (e) {
+      console.error('[flutterwave-fee-initialize] rate-limit check failed:', e);
+      return json({ success: false, error: 'Fee payment is temporarily unavailable. Please try again shortly.' }, 503);
+    }
+    if (!rlAllowed) {
+      return json({ success: false, error: 'Too many fee payment attempts. Please try again later.' }, 429);
+    }
+
     const body = await req.json().catch(() => ({}));
     const kind = body?.kind;
     if (kind !== 'verification' && kind !== 'sponsorship') throw new Error('Unknown fee kind');
@@ -97,10 +139,10 @@ Deno.serve(async (req) => {
         .limit(1);
       if (priorError) throw new Error(`Database Error (Verification): ${priorError.message}`);
       if (prior && prior.length > 0) {
-        // The admin writes 'stopped' on rejection, but older code (and
-        // the terms) call it 'rejected' — accept both spellings, so the
-        // free retry can never be unreachable because of vocabulary. The
-        // DB check constraint (supabase_notes/
+        // H-15: the admin writes 'stopped' on rejection, but older code
+        // (and the terms) call it 'rejected' — accept both spellings, so
+        // the free retry can never be unreachable because of vocabulary.
+        // The DB check constraint (supabase_notes/
         // add-verification-status-constraint.sql) pins the allowed
         // spellings so they cannot drift again.
         const isRejected = ['stopped', 'rejected'].includes(String(prior[0].status ?? '').toLowerCase());
@@ -165,13 +207,13 @@ Deno.serve(async (req) => {
       .maybeSingle();
     if (!wallet) throw new Error('Wallet not found');
 
-    // Idempotency, cross-provider: a still-pending fee row for this user
-    // + kind (+ product for sponsorship) is returned instead of starting
-    // a second one — whichever provider started it. Two rapid taps (or a
-    // double submit) would otherwise create two rows the buyer could pay
-    // twice, and a Monnify row does not block a Flutterwave row (or vice
-    // versa) without this. A pending row is still payable: its tx_ref is
-    // fresh and unused, so the app opens Inline with it.
+    // H-20 — idempotency, cross-provider: a still-pending fee row for
+    // this user + kind (+ product for sponsorship) is returned instead of
+    // starting a second one — whichever provider started it. Two rapid
+    // taps (or a double submit) would otherwise create two rows the buyer
+    // could pay twice, and a Monnify row does not block a Flutterwave row
+    // (or vice versa) without this. A pending row is still payable: its
+    // tx_ref is fresh and unused, so the app opens Inline with it.
     //
     // A row started by ANOTHER provider is NOT returned as a Flutterwave
     // payment: the app opens the checkout for the provider it called, so
@@ -192,6 +234,9 @@ Deno.serve(async (req) => {
           paymentReference: pendingRow.reference,
         }, 400);
       }
+      // M-24: file the documents from THIS request on the resumed row,
+      // so a re-uploaded (corrected) document is what gets reviewed.
+      if (kind === 'verification') await refreshResumeDocuments(pendingRow.reference, body);
       return json({
         success: true,
         resumed: true,
@@ -235,6 +280,7 @@ Deno.serve(async (req) => {
           const rm = racedRow.metadata ?? {};
           const racedProvider = String(rm.provider ?? 'flutterwave');
           if (racedProvider === 'flutterwave') {
+            if (kind === 'verification') await refreshResumeDocuments(racedRow.reference, body);
             return json({
               success: true,
               resumed: true,

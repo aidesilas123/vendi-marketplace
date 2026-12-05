@@ -110,22 +110,36 @@ async function fetchActivity(): Promise<{ transactions: any[]; savedItems: any[]
     .from('saved_items')
     .select(`
       product_id,
-      products (*, seller:users(id, username, full_name, avatar_url, is_verified, is_admin, average_rating))
+      products (*, seller:users(id, username, full_name, avatar_url, is_verified, average_rating))
     `)
     .eq('user_id', user.id)
     .order('created_at', { ascending: false });
   if (savedError) throw savedError;
 
-  const savedItems = (savedData ?? [])
+  const savedProducts = (savedData ?? [])
     .map((item: any) => item.products)
-    .filter(Boolean)
+    .filter(Boolean);
+  // users.is_admin is revoked for clients, so the seller join above
+  // cannot select it; merge it back from public_profiles.
+  const sellerIds = [...new Set(savedProducts.map((p: any) => p.seller_id).filter(Boolean))];
+  const adminBySeller = new Map<string, boolean>();
+  if (sellerIds.length > 0) {
+    const { data: adminRows, error: adminError } = await supabase
+      .from('public_profiles')
+      .select('id, is_admin')
+      .in('id', sellerIds);
+    if (adminError) throw adminError;
+    for (const r of adminRows ?? []) adminBySeller.set(String(r.id), r.is_admin === true);
+  }
+
+  const savedItems = savedProducts
     .map((p: any) => ({
       ...p,
       seller: {
         username: p.seller?.username || p.seller?.full_name?.split(' ')[0] || 'User',
         avatar_url: p.seller?.avatar_url,
         is_verified: p.seller?.is_verified,
-        is_admin: p.seller?.is_admin,
+        is_admin: adminBySeller.get(String(p.seller_id)) ?? false,
         average_rating: p.seller?.average_rating
       }
     }));

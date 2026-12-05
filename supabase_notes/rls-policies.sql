@@ -102,6 +102,10 @@ grant select (id, username, full_name, bio, avatar_url, is_verified, is_admin, a
 -- user_metadata. The trigger runs as its owner, but full_name is public
 -- anyway, so granting it costs nothing and keeps signup working if the
 -- trigger ever runs as the caller. No other column is insertable.
+-- is_admin / is_verified / average_rating / total_reviews are NOT here
+-- (audit M-17): the BEFORE INSERT backstop in is_admin.sql
+-- (users_prevent_is_admin_insert) is the second layer, so a future
+-- grant loosening cannot silently let a signup set is_admin = true.
 grant insert (id, username, full_name, whatsapp, university_id, campus, avatar_url)
   on public.users to authenticated;
 -- UPDATE: exactly the columns profile/edit, complete-profile and the
@@ -161,6 +165,10 @@ set search_path = public
 as $$
   select * from public.users where id = auth.uid();
 $$;
+-- User-scoped helpers (audit L16): the default PUBLIC execute grant
+-- survives a grant to authenticated alone, so revoke from PUBLIC
+-- first — otherwise anon holds EXECUTE on these too.
+revoke execute on function public.get_own_profile() from public;
 grant execute on function public.get_own_profile() to authenticated;
 
 create or replace function public.get_counterparty_contact(p_ref text)
@@ -180,6 +188,7 @@ as $$
   from public.transactions t
   where t.reference = p_ref;
 $$;
+revoke execute on function public.get_counterparty_contact(text) from public;
 grant execute on function public.get_counterparty_contact(text) to authenticated;
 
 -- Public profiles view — the contract for other-user lookups that do NOT
@@ -193,6 +202,18 @@ grant execute on function public.get_counterparty_contact(text) to authenticated
 --   * bio / university_id / campus / created_at are public, non-sensitive
 --     profile fields (the profile page shows them for other sellers).
 --   * Explicit GRANT so anon + authenticated can read it.
+--
+-- FIXED 2026-12-04: the five admin SELECT policies (created by
+-- admin-read-policies.sql and admin-audit-log.sql) depend on this
+-- view, so a plain DROP fails with 2BP01. Drop those five policies
+-- first, then drop and recreate the view. They come back when you
+-- re-run admin-read-policies.sql and admin-audit-log.sql AFTER this
+-- file (run those two last, in either order).
+drop policy if exists "admin_audit_log_select_admin" on public.admin_audit_log;
+drop policy if exists "transactions_select_admin" on public.transactions;
+drop policy if exists "disputes_select_admin" on public.disputes;
+drop policy if exists "verifications_select_admin" on public.verifications;
+drop policy if exists "wallets_select_admin" on public.wallets;
 drop view if exists public.public_profiles;
 create view public.public_profiles with (security_invoker = false) as
   select id, username, full_name, avatar_url, is_verified, is_admin,
@@ -411,6 +432,7 @@ begin
   return v_id;
 end;
 $$;
+revoke execute on function public.get_or_create_admin_thread(uuid) from public;
 grant execute on function public.get_or_create_admin_thread(uuid) to authenticated;
 
 -- ======================================================================
@@ -481,19 +503,25 @@ create policy "messages_update_receiver" on public.messages
 -- edit/delete menu after 30 minutes, but that is UI-only — a direct call
 -- could rewrite a message hours later ("yes, I accept ₦5,000"). This
 -- trigger is the server-side backstop. It blocks ONLY changes to the
--- message text (content) and deletes (is_deleted) once the message is
--- older than 30 minutes. Status flips (sent -> delivered -> read) never
--- touch those columns, so the delivery detector in AppShell, the inbox
--- sweep and the room's read receipts keep working at any age. A delete
--- clears content in the same update, so a late delete is blocked too —
--- matching the app's own menu, which hides delete after the same
--- 30 minutes. Edits/deletes inside the window are unaffected.
+-- message text (content), the photo (media_url — audit M-11: a sender
+-- could otherwise swap the photo at any time, after the deal was
+-- agreed, and the chat history would then "prove" something else) and
+-- deletes (is_deleted) once the message is older than 30 minutes.
+-- Status flips (sent -> delivered -> read) never touch those columns, so
+-- the delivery detector in AppShell, the inbox sweep and the room's read
+-- receipts keep working at any age. A delete clears content in the same
+-- update, so a late delete is blocked too — matching the app's own menu,
+-- which hides delete after the same 30 minutes. Edits/deletes inside the
+-- window are unaffected. (A lone is_edited flip without a content
+-- change is not guarded — it changes no evidence.)
 create or replace function public.prevent_late_message_edit()
 returns trigger
 language plpgsql
+set search_path = public
 as $$
 begin
   if (new.content is distinct from old.content
+      or new.media_url is distinct from old.media_url
       or new.is_deleted is distinct from old.is_deleted)
      and old.created_at < now() - interval '30 minutes' then
     raise exception 'Message can only be edited or deleted within 30 minutes of sending';
@@ -578,6 +606,39 @@ drop policy if exists "notifications_update_own" on public.notifications;
 create policy "notifications_update_own" on public.notifications
   for update using (user_id = auth.uid()) with check (user_id = auth.uid());
 
+-- Column lock (audit L18): the policy above is own-row only, but RLS
+-- cannot restrict WHICH columns an UPDATE touches — a compromised
+-- session could rewrite a notification's title / body / route and
+-- point the user at a fake chat room or a phishing link. The app only
+-- ever sets is_read (mark-read in the notification + notifications
+-- pages); edge functions write the rows via the service role and
+-- bypass this trigger. Anything other than is_read (or updated_at)
+-- changing raises. The jsonb-minus comparison is schema-agnostic: any
+-- future column is locked by default until it is added to the list.
+create or replace function public.prevent_notification_column_abuse()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  -- Service-role calls (edge functions) and direct database access (no
+  -- JWT: the admin working in the SQL editor) are allowed through.
+  if (auth.jwt() ->> 'role') = 'service_role' or auth.jwt() is null then
+    return new;
+  end if;
+  if (to_jsonb(old) - 'is_read' - 'updated_at') is distinct from (to_jsonb(new) - 'is_read' - 'updated_at') then
+    raise exception 'notifications: only is_read can be changed by the client';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists notifications_column_lock on public.notifications;
+create trigger notifications_column_lock
+  before update on public.notifications
+  for each row execute function public.prevent_notification_column_abuse();
+
 -- ======================================================================
 -- notification_preferences — insert / update: user_id = auth.uid() only
 -- (the settings page upserts). No DELETE policy: no client code deletes
@@ -597,6 +658,37 @@ create policy "notification_preferences_insert_own" on public.notification_prefe
 drop policy if exists "notification_preferences_update_own" on public.notification_preferences;
 create policy "notification_preferences_update_own" on public.notification_preferences
   for update using (user_id = auth.uid()) with check (user_id = auth.uid());
+
+-- Column lock (audit L18): the settings page upserts only one
+-- preference key (or the sound) plus updated_at per save — user_id,
+-- created_at and the row id must never move. Same pattern as the
+-- notifications lock above: any column outside the allow-list changing
+-- raises. Service role / no-JWT sessions bypass it.
+create or replace function public.prevent_notification_preferences_column_abuse()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  -- Service-role calls (edge functions) and direct database access (no
+  -- JWT: the admin working in the SQL editor) are allowed through.
+  if (auth.jwt() ->> 'role') = 'service_role' or auth.jwt() is null then
+    return new;
+  end if;
+  if (to_jsonb(old) - 'master' - 'chat' - 'question' - 'order' - 'wallet' - 'review' - 'dispute' - 'announcement' - 'sound' - 'updated_at')
+     is distinct from
+     (to_jsonb(new) - 'master' - 'chat' - 'question' - 'order' - 'wallet' - 'review' - 'dispute' - 'announcement' - 'sound' - 'updated_at') then
+    raise exception 'notification_preferences: only the preference keys and sound can be changed by the client';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists notification_preferences_column_lock on public.notification_preferences;
+create trigger notification_preferences_column_lock
+  before update on public.notification_preferences
+  for each row execute function public.prevent_notification_preferences_column_abuse();
 
 -- No DELETE policy (removed 2026-11-13): the settings page only upserts;
 -- nothing in src/ deletes a notification_preferences row.
@@ -620,6 +712,37 @@ create policy "user_push_tokens_insert_own" on public.user_push_tokens
 drop policy if exists "user_push_tokens_update_own" on public.user_push_tokens;
 create policy "user_push_tokens_update_own" on public.user_push_tokens
   for update using (user_id = auth.uid()) with check (user_id = auth.uid());
+
+-- Column lock (audit L18): the app registers a token with an upsert on
+-- (user_id, token) — the only column that can legitimately change on
+-- UPDATE is platform (e.g. the same token re-registered from a
+-- different platform). user_id, token, created_at and the row id must
+-- never move: a session that could rewrite a token row could steal
+-- another user's push destination. Same pattern as the notifications
+-- lock above. Service role / no-JWT sessions bypass it.
+create or replace function public.prevent_user_push_tokens_column_abuse()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  -- Service-role calls (edge functions) and direct database access (no
+  -- JWT: the admin working in the SQL editor) are allowed through.
+  if (auth.jwt() ->> 'role') = 'service_role' or auth.jwt() is null then
+    return new;
+  end if;
+  if (to_jsonb(old) - 'platform' - 'updated_at') is distinct from (to_jsonb(new) - 'platform' - 'updated_at') then
+    raise exception 'user_push_tokens: only platform can be changed by the client';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists user_push_tokens_column_lock on public.user_push_tokens;
+create trigger user_push_tokens_column_lock
+  before update on public.user_push_tokens
+  for each row execute function public.prevent_user_push_tokens_column_abuse();
 
 drop policy if exists "user_push_tokens_delete_own" on public.user_push_tokens;
 create policy "user_push_tokens_delete_own" on public.user_push_tokens
@@ -681,6 +804,19 @@ create policy "product_reviews_insert_own_live_product" on public.product_review
       select 1 from public.products p
       where p.id = product_id and p.status in ('ACTIVE', 'APPROVED')
     )
+    -- parent_id check (audit M-18): a reply must attach to a real
+    -- top-level question on the SAME product. Without this, anyone
+    -- could forge a "Seller Reply" under a question on another listing
+    -- (or nest replies under replies to fake a thread). Any logged-in
+    -- user may reply in a thread — the product page shows a "Reply to
+    -- thread" box to everyone and badges seller replies — so the check
+    -- is existence + same product + top-level parent, not seller-only.
+    and (parent_id is null or exists (
+      select 1 from public.product_reviews parent
+      where parent.id = parent_id
+        and parent.product_id = product_reviews.product_id
+        and parent.parent_id is null
+    ))
   );
 
 -- No UPDATE / DELETE policies (removed 2026-11-13): no client code in
@@ -729,13 +865,64 @@ drop policy if exists "seller_reviews_delete_own" on public.seller_reviews;
 --   SELECT: NO policy on purpose — nobody reads the raw log from the
 --   client; popular searches go through the SECURITY DEFINER
 --   popular_searches RPC. The length cap lives in popular-searches.sql.
+--   PER-USER CAP (audit L19): 60 logged searches per user per hour.
+--   The table has no user_id column (popular-searches.sql defines it
+--   without one), so this file adds it and the trigger below stamps it
+--   from auth.uid() and enforces the cap. The cap is a trigger, not a
+--   policy, because a policy cannot count rows. 60/hour is generous for
+--   a human (searches log fire-and-forget as the user types) and stops
+--   a single account flooding the table. The app ignores log failures
+--   (page.tsx logSearch catches everything), so a capped user just
+--   stops being logged — search itself keeps working.
 -- ======================================================================
 alter table public.search_queries enable row level security;
+
+-- Who logged it. Backfilled as NULL for old rows (they predate the
+-- column); the trigger below always stamps new rows.
+alter table public.search_queries
+  add column if not exists user_id uuid;
+
+create or replace function public.enforce_search_queries_cap()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_count integer;
+begin
+  -- Fail closed: without a caller there is nothing to attribute the
+  -- row to, and the policy already requires auth.uid() not null.
+  if auth.uid() is null then
+    raise exception 'search_queries: only logged-in users can log a search';
+  end if;
+  -- Stamp the caller even if the client passed a user_id (or someone
+  -- else's): a client must never be able to log searches as another
+  -- user, or to dodge their own cap by leaving the column null.
+  new.user_id := auth.uid();
+  select count(*) into v_count
+    from public.search_queries
+    where user_id = auth.uid()
+      and created_at > now() - interval '1 hour';
+  if v_count >= 60 then
+    raise exception 'search_queries: search logging limit reached (60 per hour)';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists search_queries_cap on public.search_queries;
+create trigger search_queries_cap
+  before insert on public.search_queries
+  for each row execute function public.enforce_search_queries_cap();
 
 drop policy if exists "Anyone can log a search" on public.search_queries;
 drop policy if exists "Authenticated users can log a search" on public.search_queries;
 create policy "Authenticated users can log a search" on public.search_queries
-  for insert with check (auth.uid() is not null);
+  for insert with check (
+    auth.uid() is not null
+    and (user_id = auth.uid() or user_id is null)
+  );
 
 -- ======================================================================
 -- saved_items — insert / delete: user_id = auth.uid() only. No UPDATE
@@ -886,6 +1073,7 @@ alter table public.order_cancellations enable row level security;
 --   search_queries:
 --     select * from search_queries;                             -- ERROR / 0 rows
 --     -- (anon) insert into search_queries (query) values ('x');-- ERROR
+--     -- 61 inserts in one hour as one user: the 61st ERRORs (60/hour cap)
 --   saved_items:
 --     select * from saved_items where user_id <> '<own>';       -- 0 rows
 --   platform_settings:

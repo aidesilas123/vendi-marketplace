@@ -61,6 +61,15 @@ begin
   if p_amount is null or p_amount <= 0 then
     raise exception 'Amount must be positive';
   end if;
+  -- Minimum withdrawal (audit L15): ₦100. The edge function
+  -- (process-withdrawal MIN_WITHDRAWAL = 100) and the WithdrawPage
+  -- (MIN_WITHDRAWAL = 100) already enforce it, but the RPC is the
+  -- authoritative check — a direct caller must not be able to start a
+  -- ₦1 withdrawal. Amounts here are NAIRA (max 500000, daily 1000000
+  -- below), so ₦100 is p_amount < 100, i.e. 10000 kobo.
+  if p_amount < 100 then
+    raise exception 'Minimum withdrawal is ₦100';
+  end if;
   -- Reject PostgreSQL numeric special values (NaN, Infinity) and amounts
   -- with more than two decimal places. These must be enforced in the RPC,
   -- not only in the Edge Function — the RPC is the authoritative check.

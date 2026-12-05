@@ -55,7 +55,9 @@ Deno.serve(async (req) => {
     if (authError || !user) throw new HttpError('Unauthorized access', 401);
 
     // Rate limit check: 10 lookups per day per user (security-hardening.sql / rate-limit.sql)
-    // Fail-open if the RPC errors (e.g. migration not yet run) so bank verification is not broken.
+    // N-L1: FAIL-CLOSED — a limiter error (or an RPC error, e.g. the
+    // migration not yet run) is a 503, never an open door. An unlimited
+    // account-name oracle must not be possible while the limiter is down.
     try {
       const { data: allowed, error: rlError } = await supabase.rpc('check_rate_limit', {
         p_user_id: user.id,
@@ -63,16 +65,16 @@ Deno.serve(async (req) => {
         p_limit: 10,
         p_window_minutes: 1440,
       });
-      if (rlError) {
-        console.warn('[resolve-account] Rate-limit check RPC error — failing open:', rlError.message);
-      } else if (allowed === false) {
+      if (rlError) throw rlError;
+      if (allowed === false) {
         throw new HttpError('Daily account verification limit reached (10/day). Please try again tomorrow.', 429);
       }
     } catch (err: any) {
       if (err instanceof HttpError && err.status === 429) {
         throw err;
       }
-      console.warn('[resolve-account] Rate-limit check failed — failing open:', err?.message || err);
+      console.error('[resolve-account] Rate-limit check failed — failing closed:', err?.message || err);
+      throw new HttpError('Account verification is temporarily unavailable. Please try again shortly.', 503);
     }
 
     const body = await req.json().catch(() => ({}));
@@ -123,6 +125,7 @@ Deno.serve(async (req) => {
     const loginRes = await fetch(`${MONNIFY_BASE}/api/v1/auth/login`, {
       method: 'POST',
       headers: { Authorization: `Basic ${btoa(`${apiKey}:${secretKey}`)}` },
+      signal: AbortSignal.timeout(15000),
     });
     const loginData = await loginRes.json().catch(() => null);
     if (!loginRes.ok || !loginData?.requestSuccessful) {
@@ -135,7 +138,10 @@ Deno.serve(async (req) => {
     const url =
       `${MONNIFY_BASE}/api/v2/disbursements/account/validate` +
       `?accountNumber=${encodeURIComponent(accountNumber)}&bankCode=${encodeURIComponent(bankCode)}`;
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(15000),
+    });
     const data = await res.json().catch(() => null);
 
     if (!res.ok || !data?.requestSuccessful || !data?.responseBody?.accountName) {

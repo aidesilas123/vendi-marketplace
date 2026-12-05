@@ -7,60 +7,60 @@
 -- 1) disputes.status gains 'awaiting_return': the admin has decided the
 --    funds go to the buyer, the money stays held, and the seller must
 --    collect the item and confirm in-app before the refund moves.
+--    'withdrawn' is the second value: cancel-dispute marks a cancelled
+--    dispute 'withdrawn' (security-hardening.sql §1b covers the same
+--    value with a notice-only block — the executable ALTER lives here).
 --    ALTER TYPE ... ADD VALUE cannot run inside a transaction block, so
---    this block only prints the statement (same pattern as
---    security-hardening.sql §1b) — run it as its OWN statement in the
---    SQL editor if the column is an enum. If the column is plain text,
---    there is nothing to run.
+--    the two ALTERs at the bottom of this file are SEPARATE executable
+--    statements: run them as their own statements in the SQL editor,
+--    NOT wrapped in BEGIN ... COMMIT, and not as part of a multi-
+--    statement transaction. If disputes.status is plain text (not an
+--    enum), the DO block below says so and there is nothing to run —
+--    skip the ALTERs. If the column is an enum, the ALTERs below are
+--    what makes resolve-dispute's refund path and cancel-dispute work:
+--    without them, both fail at the status update and every case
+--    biases toward the seller (audit M-25).
 -- 2) disputes.last_nudged_at: when Vendi last reminded a party about an
 --    open dispute (the reminder sweep + the admin nudge button). Lets the
 --    dashboard show "last contacted" and stops the sweep re-nudging daily.
 --
--- Re-runnable (the column add is IF NOT EXISTS; the DO block only
--- prints a notice when the value already exists).
+-- Re-runnable (the column add is IF NOT EXISTS; the check below is a
+-- plain SELECT; the ALTERs are IF NOT EXISTS).
+--
+-- FIXED 2026-12-04: the old version used a DO $$ block to print the
+-- check as notices, but the SQL editor splits the block at its inner
+-- semicolons and runs the FOREACH line as plain SQL, which fails with
+-- 42601. The check is now a plain SELECT (same answer, no DO block),
+-- so the whole file can be pasted and run at once.
 
-do $$
-declare
-  v_schema text;
-  v_type text;
-  v_is_enum boolean;
-  v_qualified text;
-  v_has boolean;
-begin
-  select c.udt_schema, c.udt_name, (c.data_type = 'USER-DEFINED')
-    into v_schema, v_type, v_is_enum
-  from information_schema.columns c
-  where c.table_schema = 'public'
-    and c.table_name = 'disputes'
-    and c.column_name = 'status';
-
-  if v_type is null then
-    raise notice 'disputes.status not found — check the disputes table exists before deploying confirm-return.';
-    return;
-  end if;
-
-  if not v_is_enum then
-    raise notice 'disputes.status is % (plain text) — ''awaiting_return'' needs no schema change.', v_type;
-    return;
-  end if;
-
-  v_qualified := case when v_schema = 'public' then quote_ident(v_type)
-    else quote_ident(v_schema) || '.' || quote_ident(v_type) end;
-
-  select exists (
-    select 1
-    from pg_catalog.pg_enum e
-    join pg_catalog.pg_type t on t.oid = e.enumtypid
-    join pg_catalog.pg_namespace n on n.oid = t.typnamespace
-    where n.nspname = v_schema and t.typname = v_type and e.enumlabel = 'awaiting_return'
-  ) into v_has;
-
-  if v_has then
-    raise notice 'disputes.status enum % already accepts ''awaiting_return'' — nothing to do.', v_qualified;
-  else
-    raise notice 'disputes.status is enum % and lacks ''awaiting_return''. Run this as its OWN statement in the SQL editor (ALTER TYPE ... ADD VALUE cannot run inside a transaction block): ALTER TYPE % ADD VALUE IF NOT EXISTS ''awaiting_return'';', v_qualified, v_qualified;
-  end if;
-end $$;
+-- CHECK FIRST (read the result before the ALTERs below):
+--   data_type = 'USER-DEFINED' means disputes.status is an enum: run
+--   the two ALTERs at the bottom, one at a time.
+--   data_type = 'text' means it is plain text: skip both ALTERs.
+--   existing_values lists the values the enum already accepts.
+select c.data_type, c.udt_name,
+  (select string_agg(e.enumlabel, ', ' order by e.enumsortorder)
+     from pg_catalog.pg_enum e
+     join pg_catalog.pg_type t on t.oid = e.enumtypid
+    where t.typname = c.udt_name) as existing_values
+from information_schema.columns c
+where c.table_schema = 'public'
+  and c.table_name = 'disputes'
+  and c.column_name = 'status';
 
 alter table public.disputes
   add column if not exists last_nudged_at timestamptz;
+
+-- ======================================================================
+-- Enum values — RUN THESE AS THEIR OWN STATEMENTS.
+-- ALTER TYPE ... ADD VALUE cannot run inside a transaction block, so
+-- each line below must execute on its own (the Supabase SQL editor runs
+-- each statement separately — paste one line, run it, then the next;
+-- do NOT wrap them in BEGIN ... COMMIT). IF NOT EXISTS makes them safe
+-- to re-run. These assume the enum is named dispute_status in the
+-- public schema (the name the check above prints — if it printed a
+-- different qualified name, use that name here instead). Skip both
+-- lines if disputes.status is plain text (the check above says so).
+-- ======================================================================
+alter type dispute_status add value if not exists 'awaiting_return';
+alter type dispute_status add value if not exists 'withdrawn';

@@ -42,6 +42,7 @@ declare
   v_tx public.transactions%rowtype;
   v_dispute_status text;
   v_expected_refund numeric;
+  v_gateway_total numeric;
   v_refund_reference text;
   v_buyer_wallet_id uuid;
   v_refund_id uuid;
@@ -97,8 +98,15 @@ begin
     raise exception 'Receipt was already confirmed — this refund must go through the item return flow';
   end if;
 
+  -- M-16: FULL REFUND — item price + buyer fee + gateway fee. The
+  -- terms promise the provider fee back in full (Vendi absorbs it), so
+  -- gateway_total from the escrow metadata is part of the expected
+  -- refund. Wallet-funded holds carry no gateway_total, so it falls
+  -- back to 0 there and the refund is item price + buyer fee.
+  v_gateway_total := coalesce((v_tx.metadata->>'gateway_total')::numeric, 0);
   v_expected_refund := coalesce((v_tx.metadata->>'item_price')::numeric, 0)
-    + coalesce((v_tx.metadata->>'buyer_fee_paid')::numeric, 0);
+    + coalesce((v_tx.metadata->>'buyer_fee_paid')::numeric, 0)
+    + v_gateway_total;
   if v_expected_refund is null or v_expected_refund <= 0 then
     raise exception 'This escrow has an invalid amount. Contact support.';
   end if;
@@ -106,10 +114,14 @@ begin
     raise exception 'Refund amount does not match the escrow';
   end if;
 
-  -- Lock the dispute row: it must still be open.
+  -- Lock the dispute row: it must still be open. Filtered by status
+  -- (not just the ref): after a dismiss + re-raise, a ref can have two
+  -- dispute rows (one resolved, one open), and an unfiltered select
+  -- into would raise "more than one row".
   select status into v_dispute_status
   from public.disputes
   where transaction_ref = v_tx.reference
+    and status in ('open', 'under_review')
   for update;
   if not found then
     raise exception 'Dispute not found';
@@ -135,7 +147,8 @@ begin
       resolved_at = now(),
       updated_at = now(),
       admin_notes = case when nullif(p_admin_note, '') is not null then p_admin_note else admin_notes end
-  where transaction_ref = v_tx.reference;
+  where transaction_ref = v_tx.reference
+    and status in ('open', 'under_review');
 
   update public.transactions
   set status = 'cancelled', updated_at = now()
@@ -160,7 +173,8 @@ begin
       'original_ref', v_tx.reference,
       'dispute_resolution', 'refund',
       'resolved_by', p_admin_id,
-      'pre_confirm_refund', true
+      'pre_confirm_refund', true,
+      'gateway_fee_refunded', v_gateway_total
     )
   )
   returning id into v_refund_id;

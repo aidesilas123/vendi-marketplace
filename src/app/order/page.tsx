@@ -247,6 +247,34 @@ export default function OrderDetails() {
 
   const [handoverInput, setHandoverInput] = useState('');
   const [confirmingHandover, setConfirmingHandover] = useState(false);
+  // H-09: the seller's own handover claim — "I handed over the item".
+  // Once claimed, the buyer can no longer self-serve cancel (they must
+  // raise a dispute instead). The claim does NOT start the inspection
+  // window — only the buyer's code confirm (above) or the buyer's
+  // receipt confirm does that.
+  const [claimingHandover, setClaimingHandover] = useState(false);
+  const handoverClaimed = !!(md as any).seller_handover_claimed_at;
+
+  const handleClaimHandover = async () => {
+    if (claimingHandover || !transaction) return;
+    setClaimingHandover(true);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/claim-handover`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${session?.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transactionRef: transaction.reference }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not record the handover');
+      showToast('Handover noted. The buyer can no longer cancel this order — if there is a problem they can raise a dispute.', 'success');
+      mutateOrder();
+    } catch (error: any) {
+      showToast(error.message || 'Could not record the handover', 'error');
+    } finally {
+      setClaimingHandover(false);
+    }
+  };
 
   const handleConfirmHandover = async () => {
     if (confirmingHandover || !transaction) return;
@@ -630,6 +658,23 @@ export default function OrderDetails() {
                   {confirmingHandover ? 'Confirming…' : 'Confirm'}
                 </Button>
               </div>
+              {/* H-09: the seller's own handover claim — for meetups where
+                  the buyer never shows the code. Once claimed, the buyer
+                  can no longer self-serve cancel; a dispute stays open
+                  if there is a real problem. */}
+              {handoverClaimed ? (
+                <p className="text-xs text-gray-600 dark:text-gray-400 font-medium leading-relaxed mt-3">
+                  You confirmed you handed the item over — the buyer can no longer cancel this order.
+                </p>
+              ) : (
+                <button
+                  onClick={handleClaimHandover}
+                  disabled={claimingHandover}
+                  className="w-full mt-3 !bg-gray-100 dark:!bg-gray-800 text-gray-900 dark:text-white font-bold !py-3 !rounded-2xl text-sm transition-all active:scale-[0.98] disabled:opacity-60"
+                >
+                  {claimingHandover ? 'Recording…' : 'I handed over the item'}
+                </button>
+              )}
             </div>
           </div>
         )}

@@ -27,7 +27,13 @@ const json = (body: unknown, status = 200) =>
     status,
   });
 
-class UserError extends Error {}
+class UserError extends Error {
+  status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -61,7 +67,9 @@ async function verifyPin(authHeader: string, pin: string) {
   });
   const body = await res.json().catch(() => null);
   if (!res.ok || body?.error || body?.isValid !== true) {
-    throw new UserError(body?.error || 'Incorrect PIN');
+    // L9: a lockout (429) keeps its status so the client can show the
+    // wait — it must not be flattened into a generic 400.
+    throw new UserError(body?.error || 'Incorrect PIN', res.status === 429 ? 429 : 400);
   }
 }
 
@@ -75,6 +83,12 @@ Deno.serve(async (req) => {
     const body = await req.json().catch(() => ({}));
     const productId = body?.product_id;
     if (!productId) throw new UserError('Missing product_id');
+    // M-27: one idempotency key per sponsorship attempt (the client
+    // generates it and reuses it across retries). A retried submit with
+    // the same key returns the original boost instead of charging twice.
+    const idempotencyKey = typeof body?.idempotencyKey === 'string' && body.idempotencyKey.trim()
+      ? body.idempotencyKey.trim().slice(0, 64)
+      : null;
 
     const pin = String(body?.pin ?? '').trim();
     if (!pin) throw new UserError('PIN required');
@@ -89,6 +103,32 @@ Deno.serve(async (req) => {
     if (product.seller_id !== user.id) throw new UserError('This is not your listing');
     if (product.status !== 'ACTIVE' && product.status !== 'APPROVED') {
       throw new UserError('Only an active listing can be sponsored');
+    }
+
+    // M-27: a retried submit with the same key returns the original
+    // sponsorship instead of charging again. The boost is already live
+    // on the listing, so the current sponsored_until is returned.
+    if (idempotencyKey) {
+      const { data: priorTx } = await supabase
+        .from('transactions')
+        .select('reference')
+        .eq('user_id', user.id)
+        .eq('type', 'debit')
+        .eq('status', 'successful')
+        .eq('metadata->>idempotency_key', idempotencyKey)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (priorTx?.reference) {
+        return json({
+          success: true,
+          duplicate: true,
+          sponsored_until: product.sponsored_until,
+          reference: priorTx.reference,
+          price: SPONSOR_PRICE,
+          days: SPONSOR_DAYS,
+        });
+      }
     }
 
     const { data: wallet, error: walletError } = await supabase
@@ -114,7 +154,12 @@ Deno.serve(async (req) => {
         amount: -SPONSOR_PRICE,
         title: `Sponsored: ${product.title}`,
         reference,
-        metadata: { product_id: productId, sponsor_days: SPONSOR_DAYS, platform_revenue: SPONSOR_PRICE },
+        metadata: {
+          product_id: productId,
+          sponsor_days: SPONSOR_DAYS,
+          platform_revenue: SPONSOR_PRICE,
+          ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+        },
       }).select('id').single();
       if (txError || !txRow) throw new Error('Could not record the sponsorship payment');
       txRowId = txRow.id;
@@ -153,7 +198,7 @@ Deno.serve(async (req) => {
   } catch (e: any) {
     const msg = e?.message || 'Could not sponsor this listing';
     const isInsufficient = msg === 'Insufficient verified funds';
-    const status = isInsufficient ? 400 : (e instanceof UserError ? 400 : 500);
+    const status = isInsufficient ? 400 : (e instanceof UserError ? (e.status || 400) : 500);
     const errorBody = isInsufficient
       ? { success: false, error: 'insufficient', price: SPONSOR_PRICE }
       : { success: false, error: msg };

@@ -3,6 +3,15 @@
 // Admin-only platform fee change, for the Overview "Platform fee" card
 // dropdown (0–10%) and later the Settings page form.
 //
+// L10: every successful fee change writes one row to
+// public.admin_audit_log (action 'fee.change') with the old and new
+// fee percent, so a fee move is always on the record. The audit write
+// is best-effort — it is logged loudly if it fails, but it never
+// reports a saved fee change as failed (the change already happened).
+// Second approval for fee changes is NOT implemented here: that is a
+// product decision for the admin dashboard, not a change to this
+// function.
+//
 // POST { scope: 'global' | 'institution', university_id?, fee } with
 // the admin's JWT. Requires users.is_admin = true for the caller.
 //   scope 'global' — the master switch: updates platform_settings
@@ -60,6 +69,25 @@ Deno.serve(async (req) => {
       return json({ ok: false, error: 'Admin access required' }, 403);
     }
 
+    // L10: audit row for every successful fee change
+    // (public.admin_audit_log — supabase_notes/admin-audit-log.sql).
+    // Best-effort: a failed audit write is logged loudly but never
+    // turns a saved fee change into an error response.
+    const writeAudit = async (row: { action: string; target_type: string; target_id: string; details: Record<string, unknown> }) => {
+      try {
+        const { error } = await supabase.from('admin_audit_log').insert({
+          admin_id: user.id,
+          action: row.action,
+          target_type: row.target_type,
+          target_id: row.target_id,
+          details: row.details,
+        });
+        if (error) console.error('[admin-update-fee] audit insert failed:', error.message);
+      } catch (e) {
+        console.error('[admin-update-fee] audit insert threw:', e);
+      }
+    };
+
     const body = await req.json().catch(() => ({}));
     const scope = String(body?.scope ?? '');
     const universityId = String(body?.university_id ?? '').trim().toLowerCase();
@@ -76,6 +104,14 @@ Deno.serve(async (req) => {
       // move together. If the cascade below fails after the global
       // row was saved, the error says so plainly — re-running the
       // same change finishes it (the write is idempotent).
+      // L10: read the old global fee first, for the audit row.
+      const { data: oldGlobal } = await supabase
+        .from('platform_settings')
+        .select('platform_fee_percentage')
+        .eq('id', 1)
+        .maybeSingle();
+      const oldFee = oldGlobal?.platform_fee_percentage ?? null;
+
       const { data: updated, error: updateError } = await supabase
         .from('platform_settings')
         .update({ platform_fee_percentage: fee })
@@ -99,6 +135,17 @@ Deno.serve(async (req) => {
         if (cascadeError) throw new Error(`Global fee saved, but the cascade to institutions failed: ${cascadeError.message}`);
         cascaded = cascadedRows?.length ?? 0;
       }
+      await writeAudit({
+        action: 'fee.change',
+        target_type: 'platform_settings',
+        target_id: '1',
+        details: {
+          scope: 'global',
+          old_fee_percent: oldFee,
+          new_fee_percent: fee,
+          institutions_updated: cascaded,
+        },
+      });
       return json({ ok: true, scope, fee, institutions_updated: cascaded, message: `Global platform fee set to ${fee}% — all ${cascaded} institution${cascaded === 1 ? '' : 's'} updated.` });
     }
 
@@ -111,6 +158,15 @@ Deno.serve(async (req) => {
       .eq('id', universityId)
       .maybeSingle();
     if (instError || !inst) throw new Error(`Unknown institution: ${universityId}`);
+
+    // L10: read the old fee first, for the audit row (null when the
+    // settings row does not exist yet and is created below).
+    const { data: oldRow } = await supabase
+      .from('institution_settings')
+      .select('platform_fee_percentage')
+      .eq('university_id', universityId)
+      .maybeSingle();
+    const oldFee = oldRow?.platform_fee_percentage ?? null;
 
     const { data: updated, error: updateError } = await supabase
       .from('institution_settings')
@@ -129,6 +185,18 @@ Deno.serve(async (req) => {
         });
       if (insertError) throw new Error(`Failed to create the fee row: ${insertError.message}`);
     }
+
+    await writeAudit({
+      action: 'fee.change',
+      target_type: 'institution_settings',
+      target_id: universityId,
+      details: {
+        scope: 'institution',
+        university_id: universityId,
+        old_fee_percent: oldFee,
+        new_fee_percent: fee,
+      },
+    });
 
     return json({ ok: true, scope, university_id: universityId, fee, message: `Platform fee set to ${fee}% for ${universityId.toUpperCase()}.` });
   } catch (e) {
