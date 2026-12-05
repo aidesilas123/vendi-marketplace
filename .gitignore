@@ -42,3 +42,6 @@ next-env.d.ts
 
 #supabase
 supabase/.temp/
+
+android/app/debug.keystore
+release.keystore
