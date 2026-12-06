@@ -820,7 +820,7 @@ export default function ProductDetails() {
     // app is https://localhost, which does nothing for the person who
     // receives it. The https link opens the app (App Link, verified by
     // assetlinks.json) or the web product page with a download prompt.
-    const url = `https://vendi-ng.vercel.app/product?id=${productId}`;
+    const url = `https://vendi.com.ng/product?id=${productId}`;
     if (navigator.share) {
       try { await navigator.share({ title: product?.title || 'Campus Marketplace', url }); } catch { /* user dismissed */ }
     } else {

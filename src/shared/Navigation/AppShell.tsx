@@ -401,15 +401,17 @@ export const AppShell = ({ children }: AppShellProps) => {
     let removed = false;
     let handle: { remove: () => Promise<void> } | undefined;
     CapacitorApp.addListener('appUrlOpen', ({ url }) => {
-      // Strict deep-link validation: only com.vendi.app:// and
-      // https://vendi-ng.vercel.app/ URLs whose path is exactly
-      // auth/callback, reset-password, payment-return, product or
-      // profile are accepted (no substring matching, no other paths).
+      // Strict deep-link validation: only com.vendi.app://,
+      // https://vendi.com.ng/ and https://vendi-ng.vercel.app/ URLs
+      // whose path is exactly auth/callback, reset-password,
+      // payment-return, product or profile are accepted (no substring
+      // matching, no other paths). The old vercel.app prefix stays so
+      // links shared before the domain switch still open in the app.
       // The fragment is
       // dropped entirely — it is NEVER copied into query params, so a
       // crafted link cannot smuggle recovery tokens into the app.
       // Only the named query params each route needs are forwarded.
-      const prefixes = ['com.vendi.app://', 'https://vendi-ng.vercel.app/'];
+      const prefixes = ['com.vendi.app://', 'https://vendi.com.ng/', 'https://vendi-ng.vercel.app/'];
       let rest: string | null = null;
       for (const p of prefixes) {
         if (url.startsWith(p)) { rest = url.slice(p.length); break; }
@@ -444,13 +446,15 @@ export const AppShell = ({ children }: AppShellProps) => {
           router.push(`/buy?id=${encodeURIComponent(productId)}&paymentReference=${encodeURIComponent(paymentReference)}`);
         }
       } else if (path === 'product') {
-        // Shared listing link (https://vendi-ng.vercel.app/product?id=...):
+        // Shared listing link (https://vendi.com.ng/product?id=... — old
+        // links use https://vendi-ng.vercel.app/...):
         // the OS opened the app instead of the browser (App Link), so go
         // to the in-app product page. Only the id is forwarded.
         const id = params.get('id') ?? '';
         if (id) router.push(`/product?id=${encodeURIComponent(id)}`);
       } else if (path === 'profile') {
-        // Shared profile link (https://vendi-ng.vercel.app/profile?id=...):
+        // Shared profile link (https://vendi.com.ng/profile?id=... — old
+        // links use https://vendi-ng.vercel.app/...):
         // same as product — open the in-app profile page for that seller.
         // Only the id is forwarded.
         const id = params.get('id') ?? '';
