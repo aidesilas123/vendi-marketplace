@@ -2,6 +2,7 @@
 "use client";
 
 import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
+import dynamic from 'next/dynamic';
 import useSWR from 'swr';
 import useSWRInfinite from 'swr/infinite';
 import { supabase } from '@/lib/supabase';
@@ -18,9 +19,14 @@ import { VanIcon } from '@/shared/Icon/VanIcon';
 import { useHideOnScroll } from '@/shared/hooks/useHideOnScroll';
 import { useScrollRestore } from '@/shared/hooks/useScrollRestore';
 import { registerBackHandler } from '@/shared/HardwareBackButton';
-import { PhotoSourceSheet } from '@/shared/PhotoSourceSheet';
 import Link from 'next/link';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
+
+// Cold-start: the sheet only renders when the camera button is tapped (it
+// returns null while closed), so it loads on demand instead of blocking the
+// initial parse. It starts loading on mount, so it is ready by the time the
+// user taps the button.
+const PhotoSourceSheet = dynamic(() => import('@/shared/PhotoSourceSheet').then((m) => m.PhotoSourceSheet), { ssr: false, loading: () => null });
 
 const CATEGORIES = ['All', 'Gadgets', 'Electronics', 'Fashion', 'Books', 'Cooking Stuff', 'Hostel Stuff', 'Accommodation', 'Furniture', 'Beauty & Care', 'Sports & Fitness', 'Shoes & Bags', 'Accessories', 'Food & Groceries', 'Vehicles'];
 

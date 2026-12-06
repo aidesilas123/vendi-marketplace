@@ -2,26 +2,37 @@
 // src/shared/Navigation/AppShell.tsx
 
 import React, { useState, useEffect, useRef, useLayoutEffect } from 'react';
+import dynamic from 'next/dynamic';
 import { usePathname, useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
-import { CapacitorUpdater } from '@capgo/capacitor-updater';
 import { isBackNavigation } from '@/shared/hooks/useScrollRestore';
 import { StackContext, findPageScroller } from './StackOverlay';
 import { PausedSWR } from './PausedSWR';
 import type { StackMode } from './StackOverlay';
 import { Header } from './Header';
-import { Sidebar } from './Sidebar';
 import { BottomNav } from './BottomNav';
-import { PushBanner } from './PushBanner';
 import EmailVerificationGate from './EmailVerificationGate';
 import { useRubberBand } from '@/shared/hooks/useRubberBand';
 import { mutate as globalMutate } from 'swr';
 import { ensurePresence, dropPresence, ensureChannel, dropChannel } from '@/lib/realtime';
-import { registerPushToken } from '@/lib/push';
 import { useUnreadNotifications } from '@/shared/hooks/useUnreadNotifications';
 import { showGlobalToast } from '@/shared/Toast/Toast';
+
+// Cold-start: these two are not needed for first paint, so they load on
+// demand instead of blocking the initial JS parse on a slow phone.
+// - Sidebar: closed on first paint (off-screen, pointer-events-none), so
+//   rendering nothing until its chunk loads is visually identical. It
+//   starts loading on mount, so it is ready long before the user opens it.
+//   Splitting it also pulls Modal + Button + localCache out of the initial
+//   chunk (nothing else in the shell imports them).
+// - PushBanner: renders null until a foreground push arrives. Its listener
+//   registers once the chunk loads (right after mount); a push arriving in
+//   that first ~100ms window would only miss its banner, never the
+//   notification itself.
+const Sidebar = dynamic(() => import('./Sidebar').then((m) => m.Sidebar), { ssr: false, loading: () => null });
+const PushBanner = dynamic(() => import('./PushBanner').then((m) => m.PushBanner), { ssr: false, loading: () => null });
 
 interface AppShellProps {
   children: React.ReactNode;
@@ -195,24 +206,19 @@ export const AppShell = ({ children }: AppShellProps) => {
     };
   }, []);
 
-  // Fired once when the shell knows the auth state — the SplashOverlay listens
-  // for this to lift (it also has its own safety timeout, so this can't trap).
-  const readyDispatched = useRef(false);
   // One avatar-backfill attempt per app lifetime (see fetchUser below).
   const avatarBackfillTriedRef = useRef(false);
-  const dispatchAppReady = () => {
-    if (!readyDispatched.current && typeof window !== 'undefined') {
-      readyDispatched.current = true;
-      window.dispatchEvent(new Event('vendi:app-ready'));
-    }
-  };
 
   // Capgo OTA: tell the updater this build is good, once per launch.
   // Without this call Capgo treats the update as failed and rolls it
   // back on the next launch. Native only; a no-op on web.
+  // Dynamic import: the updater SDK is not needed for first paint, so it
+  // stays out of the initial chunk and loads in parallel after mount.
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
-    CapacitorUpdater.notifyAppReady().catch(() => { /* non-fatal */ });
+    import('@capgo/capacitor-updater')
+      .then(({ CapacitorUpdater }) => CapacitorUpdater.notifyAppReady())
+      .catch(() => { /* non-fatal */ });
   }, []);
 
   // Rubber-band bounce for pages that scroll in the shell's main
@@ -240,7 +246,6 @@ export const AppShell = ({ children }: AppShellProps) => {
       const { data: { session } } = await supabase.auth.getSession();
       if (!session?.user) {
         setUser(null);
-        dispatchAppReady();
         return;
       }
 
@@ -279,7 +284,6 @@ export const AppShell = ({ children }: AppShellProps) => {
         // blocks those sessions from the app until they confirm.
         emailConfirmed: !!session.user.email_confirmed_at,
       });
-      dispatchAppReady();
     };
 
     fetchUser();
@@ -316,7 +320,11 @@ export const AppShell = ({ children }: AppShellProps) => {
 
     // 0. Push: register this device's FCM token (native only, no-op on web).
     //    Tapping a notification deep-links via the payload's `route`.
-    void registerPushToken((route) => router.push(route));
+    //    Dynamic import: push registration is post-mount work, so the
+    //    push-notifications SDK stays out of the initial chunk.
+    void import('@/lib/push')
+      .then(({ registerPushToken }) => registerPushToken((route) => router.push(route)))
+      .catch(() => { /* non-fatal */ });
 
     // 1. This device owns global presence: the user appears online app-wide,
     //    from the moment the app opens (not only inside a chat room).

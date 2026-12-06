@@ -2,7 +2,13 @@
 // src/shared/Modal/NetworkListener.tsx
 
 import { useState, useEffect } from 'react';
-import { NetworkModal } from './NetworkModal';
+import dynamic from 'next/dynamic';
+
+// Cold-start: the modal only renders when offline, so it (and Modal +
+// Button) loads on demand instead of blocking the initial parse. When
+// online it renders nothing either way; when offline the chunk loads from
+// local assets, so it still appears even with no connection.
+const NetworkModal = dynamic(() => import('./NetworkModal').then((m) => m.NetworkModal), { ssr: false, loading: () => null });
 
 export function NetworkListener() {
   const [isOffline, setIsOffline] = useState(false);
