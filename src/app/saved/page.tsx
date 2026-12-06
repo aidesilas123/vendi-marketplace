@@ -62,12 +62,6 @@ async function fetchSavedItems(): Promise<SavedProduct[] | null> {
         images,
         seller_id,
 
-        seller:seller_id (
-          username,
-          avatar_url,
-          is_verified,
-          average_rating
-        )
       )
     `)
     .eq('user_id', user.id)
@@ -80,18 +74,29 @@ async function fetchSavedItems(): Promise<SavedProduct[] | null> {
   const products = rows
     .filter((row) => row.product !== null)
     .map((row) => row.product as SavedProduct);
-  // users.is_admin is revoked for clients, so the seller join above
-  // cannot select it; merge it back from public_profiles.
+  // Seller display data comes from the public_profiles view, not a
+  // seller:seller_id(...) embed: the users table has no table-level
+  // SELECT for clients, so the embed 401s with PostgREST 42501. The
+  // view exposes exactly the public columns (no whatsapp).
   const sellerIds = [...new Set(products.map((p: any) => p.seller_id).filter(Boolean))];
   if (sellerIds.length > 0) {
-    const { data: adminRows, error: adminError } = await supabase
+    const { data: sellerRows, error: sellerError } = await supabase
       .from('public_profiles')
-      .select('id, is_admin')
+      .select('id, username, avatar_url, is_verified, is_admin, average_rating')
       .in('id', sellerIds);
-    if (adminError) throw adminError;
-    const byId = new Map((adminRows ?? []).map((r: any) => [String(r.id), r.is_admin === true]));
+    if (sellerError) throw sellerError;
+    const byId = new Map((sellerRows ?? []).map((r: any) => [String(r.id), r]));
     for (const p of products) {
-      if (p.seller) p.seller.is_admin = byId.get(String((p as any).seller_id)) ?? false;
+      const s = byId.get(String((p as any).seller_id));
+      (p as any).seller = s
+        ? {
+            username: s.username,
+            avatar_url: s.avatar_url,
+            is_verified: s.is_verified,
+            is_admin: s.is_admin === true,
+            average_rating: s.average_rating,
+          }
+        : { username: 'User', avatar_url: null, is_verified: false, is_admin: false, average_rating: null };
     }
   }
   return products;

@@ -42,17 +42,11 @@ async function fetchMyReviews(): Promise<ReviewsData | null> {
   const [reviewsRes, userRes] = await Promise.all([
     supabase
       .from('seller_reviews')
-      .select(`
-        id,
-        rating,
-        review_text,
-        created_at,
-        buyer:buyer_id(id, full_name, avatar_url)
-      `)
+      .select('id, rating, review_text, created_at, buyer_id')
       .eq('seller_id', user.id)
       .order('created_at', { ascending: false }),
     supabase
-      .from('users')
+      .from('public_profiles')
       .select('average_rating, total_reviews')
       .eq('id', user.id)
       .single(),
@@ -60,9 +54,25 @@ async function fetchMyReviews(): Promise<ReviewsData | null> {
 
   if (reviewsRes.error) throw reviewsRes.error;
 
+  const reviews = (reviewsRes.data ?? []) as unknown as Review[];
+  // Buyer display data comes from the public_profiles view, not a
+  // buyer:buyer_id(...) embed: the users table has no table-level SELECT
+  // for clients, so the embed 401s with PostgREST 42501. The view
+  // exposes exactly the public columns (no whatsapp).
+  if (reviews.length > 0) {
+    const ids = [...new Set(reviews.map((r: any) => r.buyer_id).filter(Boolean))];
+    const { data: buyers, error: buyerError } = await supabase.from('public_profiles').select('id, full_name, avatar_url').in('id', ids);
+    if (buyerError) throw buyerError;
+    const byId = new Map((buyers ?? []).map((r: any) => [String(r.id), r]));
+    for (const r of reviews as any[]) {
+      const b = byId.get(String((r as any).buyer_id));
+      if (b) (r as any).buyer = b;
+    }
+  }
+
   return {
-    reviews: (reviewsRes.data ?? []) as unknown as Review[],
-    // Single source of truth: the users-table columns the profile page reads.
+    reviews,
+    // Single source of truth: the public_profiles columns the profile page reads.
     averageRating: Number(userRes.data?.average_rating ?? 0),
     totalReviews: userRes.data?.total_reviews ?? 0,
   };

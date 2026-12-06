@@ -52,9 +52,11 @@ const USER_KEY = 'current-user-id';
 
 const EMPTY: any[] = []; // stable reference so memo hooks don't re-run every render
 
-const SELLER_JOIN = 'seller:users(id, username, full_name, avatar_url, is_verified, average_rating)';
-const REVIEW_BUYER_JOIN = 'buyer:buyer_id(full_name, avatar_url)';
-const QA_USER_JOIN = 'user:user_id(full_name, avatar_url, username)';
+// No PostgREST embeds of the users table here: it is locked down
+// (column-only SELECT, no table-level grant), so any seller:users,
+// buyer:buyer_id or user:user_id embed 401s with PostgREST 42501
+// "permission denied for table users". Display profiles come from the
+// public_profiles view instead (public columns only, no whatsapp).
 
 // Shown when a listing has no real seller record
 const LEGACY_SELLER = {
@@ -113,17 +115,29 @@ const mapSeller = (p: any) => ({
   }
 });
 
-// Attach each seller's is_admin flag from public_profiles.
-// users.is_admin is revoked for clients, so the seller join above
-// cannot select it; this merges it back from the view.
-async function withSellerAdminFlags(products: any[]): Promise<any[]> {
-  if (products.length === 0) return products;
-  const ids = [...new Set(products.map((p: any) => p.seller_id).filter(Boolean))];
-  if (ids.length === 0) return products;
-  const { data, error } = await supabase.from('public_profiles').select('id, is_admin').in('id', ids);
+/** Attach display profiles from public_profiles onto rows, keyed by
+    the row's id column (seller_id / buyer_id / user_id) and stored under
+    the given key (seller / buyer / user). Rows whose profile is missing
+    keep whatever value they already had (usually undefined). */
+async function attachProfiles<T extends Record<string, any>>(rows: T[], idKey: string, asKey: string, columns: string): Promise<T[]> {
+  if (rows.length === 0) return rows;
+  const ids = [...new Set(rows.map((r) => r[idKey]).filter(Boolean))];
+  if (ids.length === 0) return rows;
+  const { data, error } = await supabase.from('public_profiles').select(columns).in('id', ids);
   if (error) throw error;
-  const byId = new Map((data ?? []).map((r: any) => [String(r.id), r.is_admin === true]));
-  return products.map((p: any) => (p.seller ? { ...p, seller: { ...p.seller, is_admin: byId.get(String(p.seller_id)) ?? false } } : p));
+  const byId = new Map((data ?? []).map((r: any) => [String(r.id), r]));
+  return rows.map((r) => {
+    const profile = byId.get(String(r[idKey]));
+    return profile ? { ...r, [asKey]: profile } : r;
+  });
+}
+
+/** Attach each product's full seller display profile from public_profiles
+    (id, username, full_name, avatar_url, is_verified, is_admin,
+    average_rating). Replaces the old seller:users(...) embed + the
+    is_admin-only merge. */
+async function withSellerProfiles(products: any[]): Promise<any[]> {
+  return attachProfiles(products, 'seller_id', 'seller', 'id, username, full_name, avatar_url, is_verified, is_admin, average_rating');
 }
 
 async function fetchCurrentUserId(): Promise<string | null> {
@@ -179,23 +193,23 @@ async function fetchSellerStats(sellerId: string) {
 async function fetchSellerReviews(sellerId: string) {
   const { data, error } = await supabase
     .from('seller_reviews')
-    .select(`*, ${REVIEW_BUYER_JOIN}`)
+    .select('*')
     .eq('seller_id', sellerId)
     .order('created_at', { ascending: false });
   if (error) throw error;
-  return (data ?? []) as any[];
+  return attachProfiles(data ?? [], 'buyer_id', 'buyer', 'id, full_name, avatar_url');
 }
 
 async function fetchSellerOtherItems(sellerId: string, productId: string) {
   const { data, error } = await supabase
     .from('products')
-    .select(`*, ${SELLER_JOIN}, product_views(count)`)
+    .select('*, product_views(count)')
     .eq('status', 'ACTIVE')
     .eq('seller_id', sellerId)
     .neq('id', productId)
     .limit(4);
   if (error) throw error;
-  const rows = await withSellerAdminFlags(data ?? []);
+  const rows = await withSellerProfiles(data ?? []);
   return rows.map((p: any) => ({
     ...mapSeller(p),
     views_count: p.product_views?.[0]?.count ?? 0,
@@ -205,13 +219,13 @@ async function fetchSellerOtherItems(sellerId: string, productId: string) {
 async function fetchSimilarItems(category: string, productId: string) {
   const { data, error } = await supabase
     .from('products')
-    .select(`*, ${SELLER_JOIN}, product_views(count)`)
+    .select('*, product_views(count)')
     .eq('status', 'ACTIVE')
     .eq('category', category)
     .neq('id', productId)
     .limit(4);
   if (error) throw error;
-  const rows = await withSellerAdminFlags(data ?? []);
+  const rows = await withSellerProfiles(data ?? []);
   return rows.map((p: any) => ({
     ...mapSeller(p),
     views_count: p.product_views?.[0]?.count ?? 0,
@@ -221,11 +235,11 @@ async function fetchSimilarItems(category: string, productId: string) {
 async function fetchQuestions(productId: string) {
   const { data, error } = await supabase
     .from('product_reviews')
-    .select(`*, ${QA_USER_JOIN}`)
+    .select('*')
     .eq('product_id', productId)
     .order('created_at', { ascending: true });
   if (error) throw error;
-  return (data ?? []) as any[];
+  return attachProfiles(data ?? [], 'user_id', 'user', 'id, full_name, avatar_url, username');
 }
 
 /* ------------------------------------------------------------------ */
@@ -866,7 +880,7 @@ export default function ProductDetails() {
         let buyerName = 'A buyer';
         let buyerAvatar = '';
         try {
-          const { data: buyer } = await supabase.from('users').select('full_name, avatar_url').eq('id', uid).maybeSingle();
+          const { data: buyer } = await supabase.from('public_profiles').select('full_name, avatar_url').eq('id', uid).maybeSingle();
           if (buyer?.full_name) buyerName = buyer.full_name.split(' ')[0];
           if (buyer?.avatar_url) buyerAvatar = buyer.avatar_url;
         } catch { /* name is a nicety, never block the notification */ }
@@ -903,7 +917,7 @@ export default function ProductDetails() {
 
       // Notify: new question -> seller; thread reply -> the question asker (unless self).
       try {
-        const { data: me } = await supabase.from('users').select('full_name, username').eq('id', uid).maybeSingle();
+        const { data: me } = await supabase.from('public_profiles').select('full_name, username').eq('id', uid).maybeSingle();
         const myName = me?.username || me?.full_name?.split(' ')[0] || 'Someone';
         const productImage = product.images?.[0] || '';
         if (!parentId) {

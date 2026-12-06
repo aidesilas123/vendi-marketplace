@@ -54,6 +54,27 @@ type ChatPreview = {
   product?: { id: string; title: string; image: string };
 };
 
+/** Attach sender/receiver display profiles from public_profiles.
+    The users table is locked down (column-only SELECT, no table-level
+    grant), so the old sender:sender_id(...) / receiver:receiver_id(...)
+    embeds 401 with PostgREST 42501 "permission denied for table users".
+    The view exposes exactly the public columns (no whatsapp). Rows
+    whose profile is missing keep sender/receiver as null, and the
+    inbox UI falls back to "Vendi User" for those. */
+async function withMessageProfiles<T extends Record<string, any>>(msgs: T[]): Promise<T[]> {
+  if (msgs.length === 0) return msgs;
+  const ids = [...new Set(msgs.flatMap((m) => [m.sender_id, m.receiver_id]).filter((id): id is string => !!id))];
+  if (ids.length === 0) return msgs;
+  const { data, error } = await supabase.from('public_profiles').select('id, full_name, avatar_url, is_verified').in('id', ids);
+  if (error) throw error;
+  const byId = new Map((data ?? []).map((r: any) => [String(r.id), r]));
+  return msgs.map((m) => ({
+    ...m,
+    sender: byId.get(String(m.sender_id)) ?? null,
+    receiver: byId.get(String(m.receiver_id)) ?? null,
+  }));
+}
+
 /* ------------------------------------------------------------------ */
 /*  Inbox fetcher: latest message per transaction_ref + unread counts  */
 /* ------------------------------------------------------------------ */
@@ -72,11 +93,7 @@ async function fetchInboxFresh(userId: string): Promise<ChatPreview[]> {
   const [msgsRes, userTxsRes, myThreadsRes, unreadRes] = await Promise.all([
     supabase
       .from('messages')
-      .select(
-        `*,
-         sender:sender_id(id, full_name, avatar_url, is_verified),
-         receiver:receiver_id(id, full_name, avatar_url, is_verified)`
-      )
+      .select('*')
       .or(`sender_id.eq.${userId},receiver_id.eq.${userId}`)
       .order('created_at', { ascending: false })
       .limit(200),
@@ -104,11 +121,12 @@ async function fetchInboxFresh(userId: string): Promise<ChatPreview[]> {
 
   const { data: msgs, error } = msgsRes as any;
   if (error) throw error;
+  const msgsWithProfiles = await withMessageProfiles(msgs ?? []);
 
   // Mark incoming messages as delivered when loaded by receiver.
   // The update is scoped to receiver_id == me: a broadcast alone never
   // marks anything delivered, only rows the database says are mine.
-  const undelivered = (msgs ?? []).filter(
+  const undelivered = msgsWithProfiles.filter(
     (m: any) => m.receiver_id === userId && m.status === 'sent'
   );
   if (undelivered.length > 0) {
@@ -130,12 +148,12 @@ async function fetchInboxFresh(userId: string): Promise<ChatPreview[]> {
 
   // Refs for the product lookup (batch 2): every transaction reference
   // in the latest messages.
-  const allRefs = Array.from(new Set((msgs ?? []).map((m: any) => m.transaction_ref).filter(Boolean)));
+  const allRefs = Array.from(new Set(msgsWithProfiles.map((m: any) => m.transaction_ref).filter(Boolean)));
 
   const chatMap = new Map<string, ChatPreview>();
   const unreadByRef = new Map<string, number>();
 
-  for (const msg of msgs ?? []) {
+  for (const msg of msgsWithProfiles) {
     // Room ref: the thread id for admin-thread messages, the transaction
     // reference for deal messages. Threads have no product.
     const roomRef = msg.admin_thread_id ?? msg.transaction_ref;
@@ -187,11 +205,7 @@ async function fetchInboxFresh(userId: string): Promise<ChatPreview[]> {
     missingRefs.length > 0
       ? supabase
           .from('messages')
-          .select(
-            `*,
-             sender:sender_id(id, full_name, avatar_url, is_verified),
-             receiver:receiver_id(id, full_name, avatar_url, is_verified)`
-          )
+          .select('*')
           .in('transaction_ref', missingRefs)
           .order('created_at', { ascending: false })
           .then((r) => r, () => ({ data: null }))
@@ -199,16 +213,18 @@ async function fetchInboxFresh(userId: string): Promise<ChatPreview[]> {
     threadIds.length > 0
       ? supabase
           .from('messages')
-          .select(
-            `*,
-             sender:sender_id(id, full_name, avatar_url, is_verified),
-             receiver:receiver_id(id, full_name, avatar_url, is_verified)`
-          )
+          .select('*')
           .in('admin_thread_id', threadIds)
           .order('created_at', { ascending: false })
           .then((r) => r, () => ({ data: null }))
       : Promise.resolve({ data: null }),
   ]);
+
+  // Attach sender/receiver profiles to the follow-up batches (best
+  // effort: these queries are fail-soft, so a failed lookup must not
+  // drop conversations they already saved).
+  const olderMsgs = await withMessageProfiles((olderMsgsRes.data ?? []) as any[]).catch(() => (olderMsgsRes.data ?? []) as any[]);
+  const threadMsgs = await withMessageProfiles((threadMsgsRes.data ?? []) as any[]).catch(() => (threadMsgsRes.data ?? []) as any[]);
 
   // Products from batch 2, then patch them onto the rows built above
   // (they were built before batch 2 ran, so their product was empty).
@@ -228,7 +244,7 @@ async function fetchInboxFresh(userId: string): Promise<ChatPreview[]> {
     if (!chat.product) chat.product = productByRef.get(chat.transaction_ref);
   }
 
-  for (const msg of (olderMsgsRes.data ?? []) as any[]) {
+  for (const msg of olderMsgs) {
     const roomRef = msg.admin_thread_id ?? msg.transaction_ref;
     if (!chatMap.has(roomRef)) {
       chatMap.set(roomRef, {
@@ -242,7 +258,7 @@ async function fetchInboxFresh(userId: string): Promise<ChatPreview[]> {
     }
   }
 
-  for (const msg of (threadMsgsRes.data ?? []) as any[]) {
+  for (const msg of threadMsgs) {
     const roomRef = msg.admin_thread_id ?? msg.transaction_ref;
     if (!chatMap.has(roomRef)) {
       chatMap.set(roomRef, {

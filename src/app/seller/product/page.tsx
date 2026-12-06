@@ -31,7 +31,6 @@ import { showGlobalToast } from '@/shared/Toast/Toast';
 import { safeBack } from '@/shared/safeBack';
 import { ImageViewer } from '@/shared/ImageViewer/ImageViewer';
 
-const QA_USER_JOIN = 'user:user_id(full_name, avatar_url, username)';
 const DAYS = 14;
 
 /* ------------------------------------------------------------------ */
@@ -49,7 +48,7 @@ async function fetchSellerProduct(productId: string) {
   const [productRes, viewsRes, qaRes, savesRes, ordersRes, orderCountRes] = await Promise.all([
     supabase.from('products').select('*').eq('id', productId).eq('seller_id', user.id).single(),
     supabase.from('product_views').select('created_at').eq('product_id', productId).gte('created_at', since.toISOString()),
-    supabase.from('product_reviews').select(`*, ${QA_USER_JOIN}`).eq('product_id', productId).order('created_at', { ascending: false }),
+    supabase.from('product_reviews').select('*').eq('product_id', productId).order('created_at', { ascending: false }),
     supabase.from('saved_items').select('id', { count: 'exact', head: true }).eq('product_id', productId),
     supabase.from('transactions').select('id, reference, amount, status, created_at').eq('product_id', productId).order('created_at', { ascending: false }).limit(5),
     supabase.from('transactions').select('id', { count: 'exact', head: true }).eq('product_id', productId),
@@ -57,10 +56,26 @@ async function fetchSellerProduct(productId: string) {
 
   if (productRes.error) throw productRes.error;
 
+  const questions = (qaRes.data ?? []) as any[];
+  // Asker display data comes from the public_profiles view, not a
+  // user:user_id(...) embed: the users table has no table-level SELECT
+  // for clients, so the embed 401s with PostgREST 42501. The view
+  // exposes exactly the public columns (no whatsapp).
+  if (questions.length > 0) {
+    const ids = [...new Set(questions.map((q: any) => q.user_id).filter(Boolean))];
+    const { data: profiles, error: profileError } = await supabase.from('public_profiles').select('id, full_name, avatar_url, username').in('id', ids);
+    if (profileError) throw profileError;
+    const byId = new Map((profiles ?? []).map((r: any) => [String(r.id), r]));
+    for (const q of questions) {
+      const p = byId.get(String(q.user_id));
+      if (p) q.user = p;
+    }
+  }
+
   return {
     product: productRes.data as any,
     views: (viewsRes.data ?? []) as { created_at: string }[],
-    questions: (qaRes.data ?? []) as any[],
+    questions,
     saves: savesRes.count ?? 0,
     orders: (ordersRes.data ?? []) as any[],
     orderCount: orderCountRes.count ?? 0,

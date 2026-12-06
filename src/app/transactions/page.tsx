@@ -110,7 +110,7 @@ async function fetchActivity(): Promise<{ transactions: any[]; savedItems: any[]
     .from('saved_items')
     .select(`
       product_id,
-      products (*, seller:users(id, username, full_name, avatar_url, is_verified, average_rating))
+      products (*)
     `)
     .eq('user_id', user.id)
     .order('created_at', { ascending: false });
@@ -119,30 +119,36 @@ async function fetchActivity(): Promise<{ transactions: any[]; savedItems: any[]
   const savedProducts = (savedData ?? [])
     .map((item: any) => item.products)
     .filter(Boolean);
-  // users.is_admin is revoked for clients, so the seller join above
-  // cannot select it; merge it back from public_profiles.
+  // Seller display data comes from the public_profiles view, not a
+  // seller:users(...) embed: the users table has no table-level SELECT
+  // for clients, so the embed 401s with PostgREST 42501. The view
+  // exposes exactly the public columns (no whatsapp).
   const sellerIds = [...new Set(savedProducts.map((p: any) => p.seller_id).filter(Boolean))];
-  const adminBySeller = new Map<string, boolean>();
+  const sellerById = new Map<string, any>();
   if (sellerIds.length > 0) {
-    const { data: adminRows, error: adminError } = await supabase
+    const { data: sellerRows, error: sellerError } = await supabase
       .from('public_profiles')
-      .select('id, is_admin')
+      .select('id, username, full_name, avatar_url, is_verified, is_admin, average_rating')
       .in('id', sellerIds);
-    if (adminError) throw adminError;
-    for (const r of adminRows ?? []) adminBySeller.set(String(r.id), r.is_admin === true);
+    if (sellerError) throw sellerError;
+    for (const r of sellerRows ?? []) sellerById.set(String(r.id), r);
   }
 
   const savedItems = savedProducts
-    .map((p: any) => ({
-      ...p,
-      seller: {
-        username: p.seller?.username || p.seller?.full_name?.split(' ')[0] || 'User',
-        avatar_url: p.seller?.avatar_url,
-        is_verified: p.seller?.is_verified,
-        is_admin: adminBySeller.get(String(p.seller_id)) ?? false,
-        average_rating: p.seller?.average_rating
-      }
-    }));
+    .map((p: any) => {
+      const s = sellerById.get(String(p.seller_id));
+      return {
+        ...p,
+        seller: {
+          id: p.seller_id,
+          username: s?.username || s?.full_name?.split(' ')[0] || 'User',
+          avatar_url: s?.avatar_url,
+          is_verified: s?.is_verified,
+          is_admin: s?.is_admin === true,
+          average_rating: s?.average_rating
+        }
+      };
+    });
 
   return { transactions, savedItems };
 }

@@ -17,7 +17,6 @@ import { PullSpinner } from '@/shared/Loaders/PullSpinner';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 import { safeBack } from '@/shared/safeBack';
 
-const QA_USER_JOIN = 'user:user_id(full_name, avatar_url, username)';
 const QA_PRODUCT_JOIN = 'product:product_id(id, title, images)';
 
 async function fetchAllQuestions() {
@@ -33,11 +32,26 @@ async function fetchAllQuestions() {
 
   const { data, error } = await supabase
     .from('product_reviews')
-    .select(`*, ${QA_USER_JOIN}, ${QA_PRODUCT_JOIN}`)
+    .select(`*, ${QA_PRODUCT_JOIN}`)
     .in('product_id', ids)
     .order('created_at', { ascending: false });
   if (error) throw error;
-  return { questions: (data ?? []) as any[], userId: user.id };
+  const questions = (data ?? []) as any[];
+  // Asker display data comes from the public_profiles view, not a
+  // user:user_id(...) embed: the users table has no table-level SELECT
+  // for clients, so the embed 401s with PostgREST 42501. The view
+  // exposes exactly the public columns (no whatsapp).
+  if (questions.length > 0) {
+    const ids = [...new Set(questions.map((q: any) => q.user_id).filter(Boolean))];
+    const { data: profiles, error: profileError } = await supabase.from('public_profiles').select('id, full_name, avatar_url, username').in('id', ids);
+    if (profileError) throw profileError;
+    const byId = new Map((profiles ?? []).map((r: any) => [String(r.id), r]));
+    for (const q of questions) {
+      const p = byId.get(String(q.user_id));
+      if (p) q.user = p;
+    }
+  }
+  return { questions, userId: user.id };
 }
 
 function timeAgo(iso: string) {

@@ -76,17 +76,34 @@ async function withTrueViewCounts<T extends { id: string; views_count?: number }
   return products.map((p) => ({ ...p, views_count: counts.get(p.id) ?? p.views_count ?? 0 }));
 }
 
-/** Attach each seller's is_admin flag from public_profiles.
-    users.is_admin is revoked for clients, so the seller join above
-    cannot select it; this merges it back from the view. */
-async function withSellerAdminFlags<T extends { seller_id?: string | null; seller?: { is_admin?: boolean } | null }>(products: T[]): Promise<T[]> {
+/** Attach each product's seller display profile from public_profiles.
+    The users table is locked down (column-only SELECT, no table-level
+    grant), so the old seller:users(...) embed 401s with PostgREST 42501
+    "permission denied for table users". The public_profiles view exposes
+    exactly the public columns (id, username, full_name, avatar_url,
+    is_verified, is_admin, average_rating — no whatsapp) and anon has a
+    table-level SELECT on it, so this is the read path for seller data.
+    Products whose seller has no profile row keep seller undefined, as
+    the card renders its fallbacks for that case. */
+async function withSellerProfiles<T extends { seller_id?: string | null; seller?: { is_admin?: boolean } | null }>(products: T[]): Promise<T[]> {
   if (products.length === 0) return products;
   const ids = [...new Set(products.map((p) => p.seller_id).filter((id): id is string => !!id))];
   if (ids.length === 0) return products;
-  const { data, error } = await supabase.from('public_profiles').select('id, is_admin').in('id', ids);
+  const { data, error } = await supabase.from('public_profiles').select('id, username, full_name, avatar_url, is_verified, is_admin, average_rating').in('id', ids);
   if (error) throw error;
-  const byId = new Map((data ?? []).map((r: any) => [String(r.id), r.is_admin === true]));
-  return products.map((p) => (p.seller ? { ...p, seller: { ...p.seller, is_admin: byId.get(String(p.seller_id)) ?? false } } : p));
+  const byId = new Map((data ?? []).map((r: any) => [String(r.id), {
+    id: r.id,
+    username: r.username,
+    full_name: r.full_name,
+    avatar_url: r.avatar_url,
+    is_verified: r.is_verified,
+    is_admin: r.is_admin === true,
+    average_rating: r.average_rating,
+  }]));
+  return products.map((p) => {
+    const seller = byId.get(String(p.seller_id));
+    return seller ? { ...p, seller } : p;
+  });
 }
 
 /**
@@ -125,12 +142,12 @@ async function fetchRankedFeed(opts: {
     // SQL not run yet: date order, same page window.
     const { data, error } = await supabase
       .from('products')
-      .select('*, seller:users(username, is_verified, average_rating, avatar_url), product_views(count)')
+      .select('*, product_views(count)')
       .in('status', ['ACTIVE', 'SOLD'])
       .order('created_at', { ascending: false })
       .range(opts.offset, opts.offset + opts.limit - 1);
     if (error) throw error;
-    return withSellerAdminFlags(await withTrueViewCounts((data ?? []).map((product: any) => ({
+    return withSellerProfiles(await withTrueViewCounts((data ?? []).map((product: any) => ({
       ...product,
       views_count: product.product_views?.[0]?.count ?? 0,
       _trending: false,
@@ -141,7 +158,7 @@ async function fetchRankedFeed(opts: {
   const trending = new Map<string, boolean>((rows ?? []).map((r: any) => [String(r.product_id), !!r.trending]));
   const { data, error } = await supabase
     .from('products')
-    .select('*, seller:users(username, is_verified, average_rating, avatar_url), product_views(count)')
+    .select('*, product_views(count)')
     .in('id', ids);
   if (error) throw error;
   const now = Date.now();
@@ -160,7 +177,7 @@ async function fetchRankedFeed(opts: {
   }));
   const order = new Map<string, number>(ids.map((id: string, idx: number) => [id, idx]));
   withViews.sort((a: any, b: any) => (order.get(a.id) ?? 99) - (order.get(b.id) ?? 99));
-  return withSellerAdminFlags(await withTrueViewCounts(withViews));
+  return withSellerProfiles(await withTrueViewCounts(withViews));
 }
 
 // Campus + university for the signed-in user, cached at module level so a
@@ -275,7 +292,7 @@ async function fetchProducts(
 
     const { data, error } = await supabase
       .from('products')
-      .select('*, seller:users(username, is_verified, average_rating, avatar_url), product_views(count)')
+      .select('*, product_views(count)')
       .in('id', ids);
     if (error) throw error;
 
@@ -301,7 +318,7 @@ async function fetchProducts(
     });
     // Rank order from the RPC, not date order.
     filtered.sort((a: any, b: any) => (rank.get(a.id) ?? 99) - (rank.get(b.id) ?? 99));
-    return withSellerAdminFlags(await withTrueViewCounts(filtered));
+    return withSellerProfiles(await withTrueViewCounts(filtered));
   }
 
   // Non-search feed: ranked server-side (feed_products RPC). limitCount 0
@@ -403,7 +420,7 @@ export default function HomeFeed() {
         }
         cachedCampusUserId = userId;
         const { data } = await supabase
-          .from('users')
+          .from('public_profiles')
           .select('campus, university_id')
           .eq('id', userId)
           .maybeSingle();
