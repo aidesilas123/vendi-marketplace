@@ -119,10 +119,7 @@ async function fetchActivity(): Promise<{ transactions: any[]; savedItems: any[]
   const savedProducts = (savedData ?? [])
     .map((item: any) => item.products)
     .filter(Boolean);
-  // Seller display data comes from the public_profiles view, not a
-  // seller:users(...) embed: the users table has no table-level SELECT
-  // for clients, so the embed 401s with PostgREST 42501. The view
-  // exposes exactly the public columns (no whatsapp).
+
   const sellerIds = [...new Set(savedProducts.map((p: any) => p.seller_id).filter(Boolean))];
   const sellerById = new Map<string, any>();
   if (sellerIds.length > 0) {
