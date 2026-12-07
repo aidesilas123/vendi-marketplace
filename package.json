@@ -1,6 +1,7 @@
 {
+  "_path": "package.json",
   "name": "campus-marketplace",
-  "version": "0.1.7",
+  "version": "0.1.4",
   "private": true,
   "scripts": {
     "dev": "next dev",
@@ -34,7 +35,7 @@
     "capacitor-voice-recorder": "^7.0.6",
     "ionicons": "^8.0.13",
     "motion": "^13.4.4",
-    "next": "16.2.9",
+    "next": "16.5.1",
     "next-themes": "^0.4.6",
     "react": "19.2.4",
     "react-dom": "19.2.4",
@@ -48,9 +49,13 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "16.2.9",
+    "eslint-config-next": "16.5.1",
     "supabase": "^2.115.0",
     "tailwindcss": "^4",
     "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "tar": "^7.5.24",
+    "cross-spawn": "^7.1.2"
   }
 }

@@ -1,9 +1,28 @@
 # .github/workflows/build-apk.yml
+# Build Android APK.
+#
+# RELEASE is the only build that reaches users: every push to main builds
+# the release APK, signed with the release keystore from GitHub secrets,
+# and uploads it as `vendi-release`.
+#
+# DEBUG is never built on push and never uploaded as a release. It only
+# builds when someone runs this workflow by hand (Actions tab, Run
+# workflow) and ticks "Build debug APK". The debug artifact is named
+# `vendi-debug-DEBUG-ONLY-DO-NOT-DISTRIBUTE`, is kept for 1 day only, and
+# must never be shared with users: it is signed with the public debug key
+# and cannot be updated to a release build on a user's phone.
 name: Build Android APK
 on:
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      build_debug_apk:
+        description: 'Build a debug APK as well (testing only, never share with users)'
+        required: false
+        default: false
+        type: boolean
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -84,7 +103,7 @@ jobs:
       # This is now a RELEASE build, so it must show the RELEASE SHA-1
       # 91:71:B0:F9:D7:F3:60:A0:84:34:9E:B2:3B:70:80:F3:77:FD:5F:F0,
       # not the debug SHA-1 from the Print Debug Signing SHA-1 step above.
-      # If it shows anything else, the build signed with the wrong key —
+      # If it shows anything else, the build signed with the wrong key -
       # read this before trusting anything else about the artifact.
       # Uses apksigner, not keytool: keytool only reads JAR (v1) signatures
       # and its output labels didn't match the grep, which failed the run
@@ -107,3 +126,68 @@ jobs:
           name: vendi-release
           path: android/app/build/outputs/apk/release/vendi.apk
           retention-days: 7
+
+  # Debug build, manual dispatch ONLY. Never runs on push, and its artifact
+  # is named so nobody mistakes it for the release: a debug-signed APK can
+  # never be upgraded to the release build on a user's phone, so shipping
+  # it would strand them on a build that cannot update.
+  debug:
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_debug_apk == true }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Dependencies & Build Web App
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+          NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY }}
+          NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME: ${{ secrets.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME }}
+          NEXT_PUBLIC_CLOUDINARY_UPLOAD_PRESET: ${{ secrets.NEXT_PUBLIC_CLOUDINARY_UPLOAD_PRESET }}
+          NEXT_PUBLIC_GOOGLE_WEB_CLIENT_ID: ${{ secrets.NEXT_PUBLIC_GOOGLE_WEB_CLIENT_ID }}
+          NEXT_PUBLIC_MONNIFY_API_KEY: ${{ secrets.NEXT_PUBLIC_MONNIFY_API_KEY }}
+          NEXT_PUBLIC_MONNIFY_CONTRACT_CODE: ${{ secrets.NEXT_PUBLIC_MONNIFY_CONTRACT_CODE }}
+        run: |
+          npm install
+          npm run build
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install Stable Debug Keystore
+        run: |
+          mkdir -p ~/.android
+          cp android/app/debug.keystore ~/.android/debug.keystore
+
+      - name: Sync Capacitor Android
+        run: |
+          npx cap sync android
+
+      - name: Build Android Debug APK
+        working-directory: ./android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Rename Debug APK
+        run: |
+          mv android/app/build/outputs/apk/debug/app-debug.apk android/app/build/outputs/apk/debug/vendi-debug.apk
+
+      - name: Warn - debug APK is not for users
+        run: |
+          echo "DEBUG BUILD ONLY. Do not share this APK with users: it is signed with the public debug key and cannot update to the release build."
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vendi-debug-DEBUG-ONLY-DO-NOT-DISTRIBUTE
+          path: android/app/build/outputs/apk/debug/vendi-debug.apk
+          retention-days: 1

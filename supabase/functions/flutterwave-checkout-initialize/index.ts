@@ -2,7 +2,7 @@
 //
 // Prepares a Flutterwave checkout payment for an escrow order (the direct
 // model: the buyer pays Flutterwave online, the webhook + reconcile create
-// the escrow). The wallet is never touched here — the money comes from
+// the escrow). The wallet is never touched here - the money comes from
 // Flutterwave, not the buyer's Vendi balance.
 //
 // This function does NOT call Flutterwave. It only quotes the payment and
@@ -43,7 +43,7 @@ type InstitutionSettings = {
 /**
  * Per-institution platform settings, with the global platform_settings row
  * (id = 1) as fallback. Mirrors src/lib/institutionSettings.ts (edge
- * functions cannot import from src/) — keep the copies in sync. The
+ * functions cannot import from src/) - keep the copies in sync. The
  * listing's university_id is UPPERCASED in the DB; the slug is normalized
  * to lowercase. A failed institution lookup falls through to the global
  * row; a failed GLOBAL lookup throws, and an absent global row returns
@@ -97,7 +97,7 @@ Deno.serve(async (req) => {
     if (authError || !user) throw new Error('Unauthorized access');
 
     // M-21: fail-closed per-user rate limit (20/hour). A limiter outage
-    // is a 503, never an open door — each call can create a payable row
+    // is a 503, never an open door - each call can create a payable row
     // and a Flutterwave verify call downstream.
     let rlAllowed: boolean;
     try {
@@ -129,7 +129,7 @@ Deno.serve(async (req) => {
     if (!productId) throw new Error('Product ID is missing');
 
     // 1. Fetch product (same guards as process-escrow). Only a live listing
-    // can be checked out — DRAFT, PENDING_REVIEW and REJECTED are rejected
+    // can be checked out - DRAFT, PENDING_REVIEW and REJECTED are rejected
     // here, not just SOLD.
     const { data: product, error: productError } = await supabase.from('products').select('*').eq('id', productId).single();
     if (productError) throw new Error(`Database Error (Product): ${productError.message}`);
@@ -150,10 +150,10 @@ Deno.serve(async (req) => {
     }
 
     // Price bait-and-switch (ChatGPT audit): the buyer saw a price when
-    // they tapped pay. If the seller changed the price since, refuse here —
+    // they tapped pay. If the seller changed the price since, refuse here -
     // before any charge or checkout row is created. expectedPrice is the
     // item price the buy page displayed (agreed offer, or base price).
-    // H-05 / B-L3: expectedPrice is REQUIRED server-side — an absent or
+    // H-05 / B-L3: expectedPrice is REQUIRED server-side - an absent or
     // non-finite value is rejected with 400. Old app builds that do not
     // send it can no longer check out; the current client sends it on
     // both the online and wallet paths.
@@ -209,7 +209,7 @@ Deno.serve(async (req) => {
     const customerEmail = user.email;
     if (!customerEmail) throw new Error('Your account has no email address. Add one, then try again.');
 
-    // M-21 / N-L2 — pending-row resume + expiry, mirroring fee-initialize.
+    // M-21 / N-L2 - pending-row resume + expiry, mirroring fee-initialize.
     // A still-pending checkout row for this buyer + product is returned
     // instead of starting a second one: two rapid taps (or a retried
     // initialize after a dropped response) must never create two payable
@@ -217,29 +217,47 @@ Deno.serve(async (req) => {
     // attempt (clientAttemptId) and reuses it across retries; a row
     // carrying that key is the same attempt, so it is resumed first.
     // A pending row older than CHECKOUT_PENDING_TTL_MS never started (the
-    // buyer never opened the modal, or closed it without paying) — it is
+    // buyer never opened the modal, or closed it without paying) - it is
     // closed as 'failed' when a new initialize for the same user+product
     // arrives, so orphaned PENDING rows cannot pile up forever. A payment
     // that lands late on a failed row is still refunded by the reconcile's
-    // late-payment path — closing the row never keeps the money.
+    // late-payment path - closing the row never keeps the money.
+    // HIGH 2: the close stamps failure_reason 'stale_pending' into the
+    // row's metadata (merged, never wiping the snapshot). A bare
+    // status-only close used to leave the reconcile with no reason to
+    // recognise, so a late payment on the row returned {failed, already}
+    // - terminal for the webhook - and the money stranded with
+    // Flutterwave. 'stale_pending' is one of the reasons the reconcile's
+    // late-payment path now honours for ANY close reason.
     const CHECKOUT_PENDING_TTL_MS = 30 * 60 * 1000;
     const clientAttemptId = typeof body.clientAttemptId === 'string' && body.clientAttemptId.trim()
       ? body.clientAttemptId.trim().slice(0, 64)
       : null;
     const pendingCutoff = new Date(Date.now() - CHECKOUT_PENDING_TTL_MS).toISOString();
-    // Close stale pending rows for this buyer + product first.
-    await supabase
+    // Close stale pending rows for this buyer + product first. A bulk
+    // update cannot merge a value into each row's metadata, so the stale
+    // rows are read first and closed one by one with the reason merged
+    // into their existing metadata.
+    const { data: staleRows } = await supabase
       .from('transactions')
-      .update({ status: 'failed' })
+      .select('id, metadata')
       .eq('user_id', user.id)
       .eq('product_id', product.id)
       .eq('type', 'debit')
       .eq('status', 'pending')
       .eq('metadata->>provider', 'flutterwave')
       .lt('created_at', pendingCutoff);
+    for (const stale of staleRows ?? []) {
+      const staleMeta = stale.metadata ?? {};
+      await supabase
+        .from('transactions')
+        .update({ status: 'failed', metadata: { ...staleMeta, failure_reason: 'stale_pending' } })
+        .eq('id', stale.id)
+        .eq('status', 'pending');
+    }
     let pendingQuery = supabase
       .from('transactions')
-      .select('reference, created_at, metadata')
+      .select('id, reference, created_at, metadata')
       .eq('user_id', user.id)
       .eq('product_id', product.id)
       .eq('type', 'debit')
@@ -253,19 +271,43 @@ Deno.serve(async (req) => {
     const { data: pendingRow } = await pendingQuery.maybeSingle();
     if (pendingRow) {
       const pm = pendingRow.metadata ?? {};
-      return new Response(JSON.stringify({
-        success: true,
-        resumed: true,
-        paymentReference: pendingRow.reference,
-        gatewayTotal: Number(pm.gateway_total ?? 0),
-        gatewayFee: Number(pm.gateway_fee ?? 0),
-        gatewayVat: Number(pm.gateway_vat ?? 0),
-        customerName,
-        customerEmail,
-      }), {
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-        status: 200,
-      });
+      // MEDIUM: never silently resume a stale price. The seller may have
+      // changed the price (or the platform fee may have changed) since
+      // this row was created, and the amounts in its metadata are the
+      // amounts the buyer would be charged. Compare the row's snapshot
+      // against the freshly computed price and fees; if anything differs,
+      // close the old row with failure_reason 'stale_price' - a reason
+      // the reconcile's late-payment path honours, so a payment that
+      // lands late on it is still refunded - and fall through to create
+      // a new row at the current price instead of resuming.
+      const priceChanged =
+        Number(pm.item_price ?? NaN) !== itemPrice ||
+        Number(pm.buyer_fee_paid ?? NaN) !== buyerFee ||
+        Number(pm.gateway_fee ?? NaN) !== gatewayFee ||
+        Number(pm.gateway_vat ?? NaN) !== gatewayVat ||
+        Number(pm.gateway_total ?? NaN) !== gatewayTotal;
+      if (priceChanged) {
+        console.log('Checkout price changed since pending row', pendingRow.reference, ': closing it and starting a new row');
+        await supabase
+          .from('transactions')
+          .update({ status: 'failed', metadata: { ...pm, failure_reason: 'stale_price' } })
+          .eq('id', pendingRow.id)
+          .eq('status', 'pending');
+      } else {
+        return new Response(JSON.stringify({
+          success: true,
+          resumed: true,
+          paymentReference: pendingRow.reference,
+          gatewayTotal: Number(pm.gateway_total ?? 0),
+          gatewayFee: Number(pm.gateway_fee ?? 0),
+          gatewayVat: Number(pm.gateway_vat ?? 0),
+          customerName,
+          customerEmail,
+        }), {
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+          status: 200,
+        });
+      }
     }
 
     // 7. Unique transaction reference. Flutterwave rejects a tx_ref it has
@@ -275,7 +317,7 @@ Deno.serve(async (req) => {
     const paymentReference =
       `FLW-${crypto.randomUUID().replace(/-/g, '').toUpperCase()}`;
 
-    // 8. Pending checkout row — the reconcile anchor. Status 'pending' is the
+    // 8. Pending checkout row - the reconcile anchor. Status 'pending' is the
     // gate: it moves to 'successful' (escrow created) or 'failed' (refunded /
     // cancelled) exactly once, by the reconcile function only.
     const { error: rowError } = await supabase.from('transactions').insert({

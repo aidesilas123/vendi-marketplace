@@ -132,6 +132,12 @@ export default function BuyPage() {
   // always carries the FLW- prefix (Flutterwave is the only online provider).
   const [onlinePendingRef, setOnlinePendingRef] = useState<string | null>(null);
 
+  // A payment the server says is still confirming (for example a bank
+  // transfer the buyer closed the modal on). Shown as a banner on the
+  // page, not just a toast, so the buyer sees it is still being worked
+  // on and can re-check it instead of paying again.
+  const [pendingPayment, setPendingPayment] = useState<{ reference: string; status: string } | null>(null);
+
   // M-06: one UUID per checkout attempt, generated once and reused across
   // retries of the same attempt (a dropped initialize response, a re-tap
   // after a failure). The server resumes the pending row carrying this key
@@ -301,6 +307,17 @@ export default function BuyPage() {
     mutateWallet();
   };
 
+  // The server refuses the charge when the seller changed the price after
+  // this page loaded. Refresh the listing and the fee settings so the
+  // buyer sees the new price, and say so in plain words.
+  const isPriceChangedError = (message: string) =>
+    message.toLowerCase().includes('price of this item changed');
+  const handlePriceChanged = () => {
+    mutateProduct();
+    mutateSettings();
+    showToast('The price changed. We updated it to the new price. Check the total and try again.', 'info');
+  };
+
   /* --------------------------------- actions ---------------------------------- */
 
   const handleProceedToPin = () => {
@@ -405,7 +422,11 @@ export default function BuyPage() {
       // reconcile finds out.
       await reconcileOnlinePayment(paymentReference, 'flutterwave', result.transactionId ?? null, !result.completed);
     } catch (error: any) {
-      showToast(error.message || 'Could not start the online payment', 'error');
+      if (isPriceChangedError(error?.message ?? '')) {
+        handlePriceChanged();
+      } else {
+        showToast(error.message || 'Could not start the online payment', 'error');
+      }
       setIsProcessingTx(false);
     }
   };
@@ -446,6 +467,7 @@ export default function BuyPage() {
         if (data.success && data.reference) {
           paymentDone.current = true;
           setOnlinePendingRef(null);
+          setPendingPayment(null);
           clearCheckoutAttempt();
           setActiveModal('none');
 
@@ -512,6 +534,7 @@ export default function BuyPage() {
 
         if (data.refunded) {
           setOnlinePendingRef(null);
+          setPendingPayment(null);
           clearCheckoutAttempt();
           setActiveModal('none');
           showToast('This item was just sold. Your payment was returned to your wallet.', 'info');
@@ -522,6 +545,7 @@ export default function BuyPage() {
 
         if (data.cancelled) {
           setOnlinePendingRef(null);
+          setPendingPayment(null);
           clearCheckoutAttempt();
           showToast('Payment cancelled.', 'info');
           return;
@@ -529,6 +553,7 @@ export default function BuyPage() {
 
         if (data.dead) {
           setOnlinePendingRef(null);
+          setPendingPayment(null);
           clearCheckoutAttempt();
           showToast('This payment has expired. Start a new one if you still want the item.', 'info');
           return;
@@ -539,18 +564,30 @@ export default function BuyPage() {
         // start a fresh payment instead of re-checking a dead one.
         if (data.not_started) {
           setOnlinePendingRef(null);
+          setPendingPayment(null);
           clearCheckoutAttempt();
           showToast('This payment never started. You can start a new one.', 'info');
           return;
         }
 
+        // Not paid (yet) - the payment is still confirming at the provider
+        // (a bank transfer takes a while). Show it on the page so the buyer
+        // knows it is pending and can re-check it, instead of paying again.
+        if (data.paymentStatus) {
+          setPendingPayment({ reference: paymentReference, status: String(data.paymentStatus) });
+        }
         // Not paid (yet) — wait a moment and try again, in case the provider
         // is still confirming. After the last try, leave the sheet open: the
         // order appears once the webhook lands, and the button re-checks.
         if (attempt < 2) await new Promise((r) => setTimeout(r, 3000));
       }
+      setPendingPayment({ reference: paymentReference, status: 'pending' });
       showToast(`Payment not confirmed yet. Your order will appear once ${providerName} confirms it.`, 'info');
     } catch (error: any) {
+      // The check itself failed (network dropped after the modal closed):
+      // the payment may still be confirming, so keep it visible as pending
+      // with a re-check button instead of leaving the buyer unsure.
+      setPendingPayment({ reference: paymentReference, status: 'pending' });
       showToast(error.message || 'Could not confirm the payment', 'error');
     } finally {
       setIsProcessingTx(false);
@@ -596,16 +633,15 @@ export default function BuyPage() {
       }
     }
     else if (pinMode === 'verify') {
+      // The PIN is checked once, at the charge: process-escrow verifies it
+      // on the server before it debits anything. A separate verify call
+      // here would check the same PIN twice - and burn two failed attempts
+      // on one wrong entry. A wrong PIN still comes back as
+      // 'Incorrect PIN' from the charge.
       setIsProcessingTx(true);
       try {
-        const { data: { session } } = await supabase.auth.getSession();
-        const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/manage-pin`, {
-          method: 'POST',
-          headers: { 'Authorization': `Bearer ${session?.access_token}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'verify', pin: completedPin })
-        });
-        if (!res.ok) throw new Error('Incorrect PIN');
-        await executeEscrowPayment(completedPin);
+        const paid = await executeEscrowPayment(completedPin);
+        if (!paid) setPin('');
       } catch (error: any) {
         showToast(error.message, 'error');
         setPin('');
@@ -615,9 +651,10 @@ export default function BuyPage() {
 
   // Wallet escrow: the PIN the user just entered is sent with the charge —
   // the server verifies it before debiting (a stolen session alone must not
-  // be able to spend the wallet).
-  const executeEscrowPayment = async (pin: string) => {
-    if (!product) return;
+  // be able to spend the wallet). Returns true when the payment went
+  // through, false when it did not, so the caller can clear the PIN pad.
+  const executeEscrowPayment = async (pin: string): Promise<boolean> => {
+    if (!product) return false;
     try {
       const { data: { session } } = await supabase.auth.getSession();
       const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/process-escrow`, {
@@ -694,9 +731,15 @@ export default function BuyPage() {
       globalMutate(['product', product.id]);
 
       router.push(`/order?ref=${data.reference || 'ESC-63510822'}`);
+      return true;
 
     } catch (error: any) {
-      showToast(error.message, 'error');
+      if (isPriceChangedError(error?.message ?? '')) {
+        handlePriceChanged();
+      } else {
+        showToast(error.message, 'error');
+      }
+      return false;
     }
   };
 
@@ -813,6 +856,36 @@ export default function BuyPage() {
           </div>
         </div>
 
+        {/* Payment still confirming (bank transfer): a banner, not just a
+            toast, so the buyer sees it is pending and can re-check it
+            instead of paying again. */}
+        {pendingPayment && (
+          <div className="max-w-xl mx-auto w-full px-4 mt-4">
+            <div className="rounded-2xl border border-orange-500 bg-orange-500/10 p-4">
+              <p className="text-sm font-black text-gray-900 dark:text-white">Payment pending</p>
+              <p className="mt-1 text-xs text-gray-700 dark:text-gray-300 font-medium leading-relaxed">
+                Your transfer is still confirming. We will notify you once it lands. You do not need to pay again.
+              </p>
+              <div className="mt-3 flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => reconcileOnlinePayment(pendingPayment.reference)}
+                  className="rounded-full bg-orange-500 px-4 py-2 text-xs font-black text-white"
+                >
+                  Check payment
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingPayment(null)}
+                  className="rounded-full border border-gray-300 dark:border-gray-700 px-4 py-2 text-xs font-bold text-gray-600 dark:text-gray-300"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         <div className="max-w-xl mx-auto w-full px-4 mt-2 space-y-6">
 
           {/* 1. SELLER SAFETY CHECK */}
@@ -913,6 +986,9 @@ export default function BuyPage() {
                   <strong className="text-gray-900 dark:text-white">Full Refunds:</strong> Request an instant refund if you realize the seller sold the product outside the platform.
                 </p>
               </div>
+              <p className="text-xs text-gray-700 dark:text-gray-300 font-medium leading-relaxed">
+                If you get a refund, it goes to your Vendi wallet, not your card.
+              </p>
 
               <div className="mt-6 border-t border-gray-200 dark:border-gray-800 pt-5">
                 <p className="text-xs font-bold text-gray-900 dark:text-white flex items-center gap-1.5 mb-3">

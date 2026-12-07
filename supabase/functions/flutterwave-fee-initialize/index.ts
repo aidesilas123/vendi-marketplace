@@ -2,16 +2,16 @@
 //
 // Starts a Flutterwave payment for a fee (verification or sponsorship).
 // The Flutterwave Inline modal collects the payment client-side, so this
-// function does NOT call Flutterwave — it only validates, quotes the fee +
+// function does NOT call Flutterwave - it only validates, quotes the fee +
 // gateway fee, and creates the PENDING row the reconcile later settles.
 //
 // POST { kind: 'verification' | 'sponsorship', productId?, document_url?,
 //        selfie_url?, document_type? } with the user JWT.
 // Returns { success, paymentReference, gatewayTotal, gatewayFee,
 //           gatewayVat, customerName, customerEmail }.
-//   { success: true, alreadyPaid: true } — verification was already paid
+//   { success: true, alreadyPaid: true } - verification was already paid
 //     (a pending or approved verification already exists).
-//   { success: true, already_paid: false, free_retry: true } — the last
+//   { success: true, already_paid: false, free_retry: true } - the last
 //     verification was rejected, so the retry is free: no row is created
 //     and no payment is started. The app re-files the application without
 //     a payment method.
@@ -129,7 +129,7 @@ Deno.serve(async (req) => {
 
     if (kind === 'verification') {
       // One-time fee. A pending or approved verification means it was
-      // already paid — never charge again. A rejected verification means
+      // already paid - never charge again. A rejected verification means
       // the retry is free: return free_retry and create NO row, so the app
       // re-files the application without a payment method.
       const { data: prior, error: priorError } = await supabase
@@ -140,7 +140,7 @@ Deno.serve(async (req) => {
       if (priorError) throw new Error(`Database Error (Verification): ${priorError.message}`);
       if (prior && prior.length > 0) {
         // H-15: the admin writes 'stopped' on rejection, but older code
-        // (and the terms) call it 'rejected' — accept both spellings, so
+        // (and the terms) call it 'rejected' - accept both spellings, so
         // the free retry can never be unreachable because of vocabulary.
         // The DB check constraint (supabase_notes/
         // add-verification-status-constraint.sql) pins the allowed
@@ -197,7 +197,7 @@ Deno.serve(async (req) => {
     const customerEmail = user.email || '';
 
     // The payer's wallet must exist (the fee pages create it on first
-    // use). Its id anchors the fee row; the balance is NOT debited — the
+    // use). Its id anchors the fee row; the balance is NOT debited - the
     // money comes from Flutterwave, and a refund (if fulfilment fails)
     // is credited to this wallet.
     const { data: wallet } = await supabase
@@ -207,9 +207,9 @@ Deno.serve(async (req) => {
       .maybeSingle();
     if (!wallet) throw new Error('Wallet not found');
 
-    // H-20 — idempotency, cross-provider: a still-pending fee row for
+    // H-20 - idempotency, cross-provider: a still-pending fee row for
     // this user + kind (+ product for sponsorship) is returned instead of
-    // starting a second one — whichever provider started it. Two rapid
+    // starting a second one - whichever provider started it. Two rapid
     // taps (or a double submit) would otherwise create two rows the buyer
     // could pay twice, and a Monnify row does not block a Flutterwave row
     // (or vice versa) without this. A pending row is still payable: its
@@ -228,7 +228,7 @@ Deno.serve(async (req) => {
       if (pendingProvider !== 'flutterwave') {
         return json({
           success: false,
-          error: `A ${pendingProvider} payment for this ${kind === 'verification' ? 'verification fee' : 'sponsorship'} is already pending (${pendingRow.reference}). Complete it first — starting a second payment would charge you twice.`,
+          error: `A ${pendingProvider} payment for this ${kind === 'verification' ? 'verification fee' : 'sponsorship'} is already pending (${pendingRow.reference}). Complete it first - starting a second payment would charge you twice.`,
           alreadyPending: true,
           provider: pendingProvider,
           paymentReference: pendingRow.reference,
@@ -270,7 +270,7 @@ Deno.serve(async (req) => {
       },
     });
     if (insertError) {
-      // A concurrent initialize created the row first — the partial
+      // A concurrent initialize created the row first - the partial
       // unique index on pending fee rows (supabase_notes/
       // add-pending-fee-unique-index.sql) rejects the second insert.
       // Return the row that won instead of failing the buyer.
@@ -294,7 +294,7 @@ Deno.serve(async (req) => {
           }
           return json({
             success: false,
-            error: `A ${racedProvider} payment for this ${kind === 'verification' ? 'verification fee' : 'sponsorship'} is already pending (${racedRow.reference}). Complete it first — starting a second payment would charge you twice.`,
+            error: `A ${racedProvider} payment for this ${kind === 'verification' ? 'verification fee' : 'sponsorship'} is already pending (${racedRow.reference}). Complete it first - starting a second payment would charge you twice.`,
             alreadyPending: true,
             provider: racedProvider,
             paymentReference: racedRow.reference,

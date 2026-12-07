@@ -1,13 +1,23 @@
 // supabase/functions/dispute-reminder-sweep/index.ts
 //
-// NEW — scheduled sweep: the automatic half of "Vendi keeps notifying".
-// Every run it finds disputes stuck in 'awaiting_return' — the admin
+// NEW - scheduled sweep: the automatic half of "Vendi keeps notifying".
+// Every run it finds disputes stuck in 'awaiting_return' - the admin
 // decided the buyer should be refunded, and the seller has not collected
-// the item or confirmed it back — where it has been more than 24 hours
+// the item or confirmed it back - where it has been more than 24 hours
 // since the decision (or the last reminder), and nudges the seller
 // through admin-nudge-dispute (a message in the admin thread + a push).
 // The money never moves here; the sweep only reminds. The refund moves
 // only when the seller confirms (confirm-return) or the admin forces it.
+//
+// Audit round 2: the sweep also escalates stale disputes. Each run it
+// calls public.escalate_stale_disputes() (see
+// supabase_notes/dispute-auto-escalation.sql), which flags open or
+// under_review disputes left without resolution for more than 7 days
+// for admin review. Escalation moves no money and changes no status;
+// it only stamps escalated_at so the admin queue can surface them.
+// Run dispute-auto-escalation.sql BEFORE deploying this file, or the
+// escalation call finds no function and is skipped (logged in the
+// response as escalateError); the nudges above still run either way.
 //
 // Called on a schedule (pg_cron, every 6 hours) with the CRON_SECRET.
 // Same auth as reconcile-withdrawals: the shared secret, constant-time,
@@ -101,7 +111,21 @@ Deno.serve(async (req) => {
       }
     }
 
-    return json({ success: true, checked: (stuck ?? []).length, nudged, failed });
+    // Audit round 2: escalate stale disputes for admin review. The RPC
+    // is idempotent and moves no money; a failure here is logged and
+    // reported but never blocks the nudges above, which already ran.
+    let escalated = 0;
+    let escalateError: string | null = null;
+    try {
+      const { data: escalatedCount, error: escalateRpcError } = await supabase.rpc('escalate_stale_disputes');
+      if (escalateRpcError) throw new Error(escalateRpcError.message);
+      escalated = Number(escalatedCount ?? 0);
+    } catch (e: any) {
+      escalateError = e?.message ?? 'escalation failed';
+      console.error('[dispute-reminder-sweep] escalation failed:', escalateError);
+    }
+
+    return json({ success: true, checked: (stuck ?? []).length, nudged, failed, escalated, escalateError });
   } catch (error: any) {
     console.error('[dispute-reminder-sweep] error:', error?.message ?? error);
     return json({ success: false, error: error?.message ?? 'Could not run the reminder sweep' }, 400);

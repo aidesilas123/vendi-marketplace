@@ -104,9 +104,8 @@ end $$;
 --
 -- Which row signals "refunded" depends on the path:
 --   * online checkout: the checkout row is type 'debit'; it goes
---     'successful' -> 'failed' / 'cancelled' / 'refunded' when the
---     payment is reversed. ('refunded' is not written by any code
---     today — it is included so a future status spelling is covered.)
+--     'successful' -> 'failed' / 'cancelled' when the payment is
+--     reversed.
 --   * wallet checkout: the hold row is type 'escrow_hold'; it goes
 --     'pending' / 'disputed' -> 'cancelled' in the cancel / resolve
 --     refund RPCs (cancel-escrow-refund.sql, resolve-dispute-refund.sql).
@@ -114,6 +113,16 @@ end $$;
 -- (seller_reviews has no product_id, so the flag is per pair — the
 -- admin sees the pair and decides). The flag is set, never cleared,
 -- by this trigger: only an admin clears it (see the header).
+--
+-- FIX 2026-12-07: 'refunded' was removed from the first branch.
+-- It is NOT a value of the transaction_status enum (valid values:
+-- pending, successful, failed, cancelled, disputed, processing).
+-- A string literal that is not a valid enum value makes Postgres
+-- raise ERROR 22P02 inside this trigger on EVERY UPDATE to
+-- public.transactions, which broke all checkout reconciles (the
+-- claim UPDATE failed and was misreported as 409 "being processed
+-- by another run"). Never add an enum value here unless it is first
+-- added to the transaction_status enum.
 alter table public.seller_reviews
   add column if not exists flagged_for_review boolean not null default false;
 
@@ -125,7 +134,7 @@ set search_path = public
 as $$
 begin
   if (old.type = 'debit' and old.status = 'successful'
-        and new.status in ('failed', 'cancelled', 'refunded'))
+        and new.status in ('failed', 'cancelled'))
      or (old.type = 'escrow_hold' and old.status in ('pending', 'disputed')
         and new.status = 'cancelled') then
     update public.seller_reviews

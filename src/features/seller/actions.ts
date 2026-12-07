@@ -45,12 +45,16 @@ export async function submitProductAction(
     /* ------------------------------- validation ------------------------------- */
 
     // Pure parsing first: the draft branch below only requires a title.
+    // Prices are whole naira, floored here at the boundary - the form
+    // hands over raw text (e.g. "5000.5"), and the stored base_price and
+    // last_price must never carry kobo, or the charge and the listing
+    // would disagree by a few kobo.
     const rawBasePrice = Number(pricing?.basePrice);
-    const basePrice = asDraft && (!Number.isFinite(rawBasePrice) || rawBasePrice <= 0) ? 0 : rawBasePrice;
+    const basePrice = asDraft && (!Number.isFinite(rawBasePrice) || rawBasePrice <= 0) ? 0 : floorNaira(rawBasePrice);
 
     // Negotiation: lastPrice is null when the seller left negotiation off
     const lastPrice =
-      pricing?.lastPrice === null || pricing?.lastPrice === undefined ? null : Number(pricing.lastPrice);
+      pricing?.lastPrice === null || pricing?.lastPrice === undefined ? null : floorNaira(Number(pricing.lastPrice));
 
     const title = String(formData?.title ?? '').trim();
     const description = String(formData?.description ?? '').trim();
