@@ -8,8 +8,12 @@ import { supabase } from '@/lib/supabase';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import { isBackNavigation } from '@/shared/hooks/useScrollRestore';
-import { StackContext, findPageScroller } from './StackOverlay';
-import { PausedSWR } from './PausedSWR';
+import { StackContext } from './StackOverlay';
+import { setPageHidden, setActivePage } from './PageSWRScope';
+import { PageEntry } from './PageEntry';
+import type { EntryHandlers } from './PageEntry';
+import { FrozenRoute, useRouteSnapshot } from './FrozenRoute';
+import type { RouteSnapshot } from './FrozenRoute';
 import type { StackMode } from './StackOverlay';
 import { Header } from './Header';
 import { BottomNav } from './BottomNav';
@@ -44,10 +48,78 @@ const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : use
 
 // One kept page (depth 1): the route the user came from, still mounted so
 // going back reveals it already painted instead of remounting it.
-type KeptEntry = { pathname: string; element: React.ReactNode };
-type StackTransition =
-  | { kind: 'forward' }
-  | { kind: 'back-zoom' };
+//
+// `id` identifies one MOUNTED INSTANCE of a route. It is what makes the
+// keep-alive safe now that the outgoing page stays on screen after the route
+// has changed: a kept page keeps its id (so React moves it instead of
+// remounting it), while a page that was dropped and is later visited again
+// gets a fresh id (so React mounts it fresh, never resurrecting stale state
+// from a leftover hidden copy). Entries are keyed `${pathname}#${id}`.
+//
+// `route` is the router context the page had while it was current. A page that
+// is not current renders under it (FrozenRoute), so it keeps showing ITS route:
+// without it, Next's layout router would render the current route inside every
+// kept wrapper (see FrozenRoute.tsx for the measurements).
+type KeptEntry = { id: number; pathname: string; element: React.ReactNode; route: RouteSnapshot };
+type EntryRole = 'current' | 'leaving' | 'kept';
+type PageMotion = 'forward' | 'back' | 'tab';
+// Everything one navigation needs, computed once in render (guarded by
+// prevPathRef) and then only READ: by the render below, the layout effect and
+// the DOM-side animationend handler.
+type StackTransition = {
+  motion: PageMotion;
+  // false under prefers-reduced-motion: no overlap, no skeleton, no classes.
+  animate: boolean;
+  // The page that was current before this navigation (id of its entry).
+  leavingId: number;
+  // The page that is current now.
+  currentId: number;
+  // Inline `top` that keeps the outgoing page exactly where the user last saw
+  // it, even though main's scroll position and the header have changed (below).
+  leavingTop: string;
+  // The incoming page is freshly mounted: show its skeleton during the slide.
+  defer: boolean;
+  // The outgoing page is NOT kept (back navigation): drop it after its exit.
+  dropLeaving: boolean;
+  // main's scrollTop for the incoming page (0 on forward, restored on back/tab).
+  mainTarget: number;
+};
+
+const entryKey = (e: { id: number; pathname: string }) => `${e.pathname}#${e.id}`;
+const isDashboardPath = (p: string | null | undefined) => p === '/' || p === '' || p === '/index';
+
+// Shared motion (see globals.css). The two floors keep React work out of the
+// first 350ms of a navigation: neither the deferred mount nor the deferred drop
+// may run before DEFER_FLOOR_MS has passed since the navigation committed.
+const DEFER_FLOOR_MS = 360;
+// DOM-only fallback: if `animationend` never arrives (animations disabled by
+// the OS, a backgrounded WebView that skipped them, a cancelled animation) the
+// outgoing page would otherwise stay on screen. This fires well after every
+// animation is over, edits classes directly, and never touches React state.
+const SAFETY_MS = 700;
+// Header.tsx renders `h-12` = 3rem. It only exists on the feed, so it moves
+// main's top edge by exactly this much on every navigation to/from the feed.
+const HEADER_REM = 3;
+
+const ENTER_CLASS: Record<PageMotion, string> = {
+  forward: 'vendi-page-enter-forward',
+  back: 'vendi-page-enter-back',
+  tab: 'vendi-page-fade-in',
+};
+const EXIT_CLASS: Record<PageMotion, string> = {
+  forward: 'vendi-page-exit-forward',
+  back: 'vendi-page-exit-back',
+  tab: 'vendi-page-fade-out',
+};
+const ENTER_CLASSES = Object.values(ENTER_CLASS);
+const MOTION_EXIT_CLASSES = Object.values(EXIT_CLASS);
+const MOTION_CLASSES = [...ENTER_CLASSES, ...MOTION_EXIT_CLASSES, 'vendi-page-leaving'];
+
+// Take an element out of the transition and out of view, directly on the DOM.
+const hideElement = (el: HTMLElement) => {
+  el.classList.remove(...MOTION_CLASSES);
+  el.classList.add('vendi-page-hidden');
+};
 
 const PAGE_TITLES: Record<string, string> = {
   chats: 'Messages',
@@ -93,24 +165,58 @@ export const AppShell = ({ children }: AppShellProps) => {
 
   // ---- Wallet-style page stack (depth 1) ----
   // Refs only; the transition is computed during render (below, before the
-  // early return) so the overlays exist in the SAME commit as the route
+  // early return) so the outgoing page is still in the tree, and the incoming
+  // one already carries its enter class, in the SAME commit as the route
   // change — an effect would flash one frame without them. The computation
   // is idempotent (guarded by prevPathRef) so StrictMode's double render
   // can't apply it twice.
+  //
+  // There is deliberately NO React state in the transition: it is driven by
+  // these refs plus classes edited straight on the DOM when the browser fires
+  // `animationend`. The old setTimeout + setStackTick settle re-rendered the
+  // shell and the whole current page right as the animation class came off,
+  // which was the visible hitch just after every transition.
   const stackModeRef = useRef<StackMode>('stack-none');
+  // The kept page (depth 1). Persistent: survives until the next navigation.
   const stackEntriesRef = useRef<KeptEntry[]>([]);
-  const currentElRef = useRef<React.ReactNode>(null);
+  // A page the user went BACK from: still mounted and visible while it animates
+  // out, then dropped. Cleared by the next navigation (which unmounts it), never
+  // by a timer, so it needs no re-render of the shell.
+  const leavingRef = useRef<KeptEntry | null>(null);
+  const currentEntryRef = useRef<KeptEntry | null>(null);
+  const idCounterRef = useRef(0);
   const transitionRef = useRef<StackTransition | null>(null);
+  // When the last transition committed (performance.now()), for the floors.
+  const commitAtRef = useRef(0);
   const prevPathRef = useRef<string | null>(null);
   const prevChildrenRef = useRef<React.ReactNode>(null);
   const prevShellRef = useRef(false);
-  // Fade build: no entering-page visibility gate. The fade's inline
-  // opacity guard (see PageTransition) covers first paint on its own, so
-  // the gate's hidden→visible flip is redundant — one less mechanism to
-  // mistime. Modes, settling, scroll, and the loader are unchanged.
+  // Scroll bookkeeping WITHOUT layout reads. A passive scroll listener (see the
+  // effect below) records every page's scrollTop as the user scrolls, so a
+  // navigation only has to read these refs, never the DOM.
+  //  - savedScrollRef: scrollTop of the shared main container, per route.
+  //  - savedInnerRef: for pages that scroll in their OWN container (the
+  //    pull-to-refresh feed, transactions): that element and its scrollTop.
+  //  - mainTopRef: main's live scrollTop, used to keep the outgoing page
+  //    visually still while main is reset for the incoming one.
   const savedScrollRef = useRef<Record<string, number>>({});
+  const savedInnerRef = useRef<Record<string, { el: HTMLElement; top: number }>>({});
+  const mainTopRef = useRef(0);
+  // Per-entry DOM wrappers and the release/drop hooks of each PageEntry,
+  // both keyed by entryKey. Used by the animationend handler (DOM only).
   const wrapperRefs = useRef(new Map<string, HTMLElement>());
-  const [, setStackTick] = useState(0);
+  const handlersRef = useRef(new Map<string, EntryHandlers>());
+  // matchMedia is read into a ref (and kept fresh by its change event) so
+  // render never asks the browser anything.
+  const reduceMotionRef = useRef(false);
+  // The live router contexts, and the ones last committed: when a navigation
+  // renders, the committed snapshot is still the OUTGOING page's route, which is
+  // what that page must keep rendering under (FrozenRoute).
+  const liveRoute = useRouteSnapshot();
+  const committedRouteRef = useRef<RouteSnapshot>(liveRoute);
+  useIsoLayoutEffect(() => {
+    committedRouteRef.current = liveRoute;
+  }, [liveRoute]);
 
   // Connection toasts: offline / back online / slow connection. Fires only on
   // transitions (tracked in refs), never on every render, so it can't spam.
@@ -471,150 +577,304 @@ export const AppShell = ({ children }: AppShellProps) => {
     };
   }, [router]);
 
-  // Drop transition overlays after their animation: 300ms covers the 220ms
-  // forward zoom and the 220ms back zoom, both finished well inside it.
-  // The zoom has no `forwards` fill (see globals.css), so its end state is
-  // the natural state and even a late settle can't blank the page — or
-  // leave a lingering transform that hijacks fixed bottom bars. Cleanup on
-  // the next navigation so a rapid tap can't leave a stale overlay up.
-  // The back-zoom marker (no overlay) exists so settle runs for back
-  // reveals too — without it, settle would early-return on the null
-  // transition and the zoom class + guard would linger.
-  // Settling matters as much as dropping the overlay: the enter class +
-  // z-10 must not linger on the current page. Settled renders plain.
-  useEffect(() => {
-    if (!transitionRef.current) return;
-    const id = setTimeout(() => {
-      transitionRef.current = null;
-      if (stackModeRef.current === 'stack-enter' || stackModeRef.current === 'stack-reveal' || stackModeRef.current === 'stack-back') {
-        stackModeRef.current = 'stack-settled';
-      }
-      setStackTick((v) => v + 1);
-    }, 300);
-    return () => clearTimeout(id);
-  }, [pathname]);
+  // ---- Transition plumbing: DOM only, no React state ----
 
-  // Stack-managed scroll. PageTransition's own scroll-to-top is gated off in
-  // stack modes, so this owns it — layout effect, before paint, no flash.
-  // Kept pages never remount, so their useScrollRestore hooks don't re-run
-  // and can't fight this; the direct set below is the only positioning.
-  useIsoLayoutEffect(() => {
-    if (stackModeRef.current === 'stack-none') return;
-    if (typeof document === 'undefined') return;
+  // prefers-reduced-motion, read into a ref (JS level; globals.css handles the
+  // CSS level). Under it the shell does no overlap, no skeleton, no classes.
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const sync = () => { reduceMotionRef.current = mq.matches; };
+    sync();
+    mq.addEventListener?.('change', sync);
+    return () => mq.removeEventListener?.('change', sync);
+  }, []);
+
+  // Scroll tracking: replaces the layout reads the shell used to do during
+  // render (getComputedStyle + scrollHeight over up to 400 nodes, on every
+  // navigation). A passive capture listener on main sees the scroll events of
+  // main itself AND of every nested scroller (scroll events don't bubble, but
+  // they do pass through the capture phase), and records them in refs. A
+  // navigation then only reads refs.
+  useEffect(() => {
+    if (!showShell) return;
     const main = document.getElementById('main-scroll-container');
     if (!main) return;
-    if (stackModeRef.current === 'stack-enter') {
-      main.scrollTop = 0;
-    } else if (stackModeRef.current === 'stack-reveal' || stackModeRef.current === 'stack-back') {
-      const w = wrapperRefs.current.get(pathname ?? '');
-      const scroller = findPageScroller(w ?? null, main);
-      if (scroller) scroller.scrollTop = savedScrollRef.current[pathname ?? ''] ?? 0;
+    const lastTop = new WeakMap<Element, number>();
+    const onScroll = (ev: Event) => {
+      const target = ev.target;
+      const path = prevPathRef.current ?? '';
+      if (target === main) {
+        const top = main.scrollTop;
+        mainTopRef.current = top;
+        savedScrollRef.current[path] = top;
+        return;
+      }
+      if (!(target instanceof HTMLElement)) return;
+      const top = target.scrollTop;
+      const last = lastTop.get(target) ?? 0;
+      lastTop.set(target, top);
+      // Horizontal carousels also fire scroll events; their scrollTop never moves.
+      if (top === last) return;
+      const wrapper = target.closest<HTMLElement>('[data-page-path]');
+      if (!wrapper) return;
+      const wpath = wrapper.dataset.pagePath ?? '';
+      // A scroller nested inside the page's own scroller (a list in a sheet)
+      // must not replace it.
+      const rec = savedInnerRef.current[wpath];
+      if (rec && rec.el !== target && rec.el.isConnected && rec.el.contains(target)) return;
+      savedInnerRef.current[wpath] = { el: target, top };
+    };
+    main.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    return () => main.removeEventListener('scroll', onScroll, { capture: true } as EventListenerOptions);
+  }, [showShell]);
+
+  // Stack-managed scroll. PageTransition's own scroll-to-top is gated off in
+  // stack modes, so this owns it — layout effect, before paint, no flash. Kept
+  // pages never remount, so their useScrollRestore hooks don't re-run and can't
+  // fight this. It only WRITES, and only when the value differs from what the
+  // scroll tracker already knows, so the common forward-from-top case touches
+  // nothing and cannot force a layout.
+  useIsoLayoutEffect(() => {
+    commitAtRef.current = performance.now();
+    const t = transitionRef.current;
+    if (!t || stackModeRef.current === 'stack-none') return;
+    const main = document.getElementById('main-scroll-container');
+    if (!main) return;
+    if (mainTopRef.current !== t.mainTarget) {
+      main.scrollTop = t.mainTarget;
+      mainTopRef.current = t.mainTarget;
+    }
+    if (t.motion !== 'forward') {
+      const inner = savedInnerRef.current[pathname ?? ''];
+      if (inner && inner.top > 0 && inner.el.isConnected) inner.el.scrollTop = inner.top;
     }
   }, [pathname]);
 
+  // Mount the incoming page / drop the outgoing one, outside the first 350ms.
+  // Both go through the entry's own local state (PageEntry), so neither
+  // re-renders the shell or the current page.
+  const afterFloor = (run: () => void) => {
+    const wait = Math.max(0, DEFER_FLOOR_MS - (performance.now() - commitAtRef.current));
+    window.setTimeout(run, wait);
+  };
+  const scheduleRelease = (key: string) => {
+    afterFloor(() => {
+      // Two frames: the last animation frame is on screen before heavy work starts.
+      requestAnimationFrame(() => requestAnimationFrame(() => handlersRef.current.get(key)?.release()));
+    });
+  };
+  const scheduleDrop = (key: string) => {
+    afterFloor(() => {
+      // Only if this page is still the one being dropped: a newer navigation
+      // has already unmounted it otherwise.
+      if (!leavingRef.current || entryKey(leavingRef.current) !== key) return;
+      const run = () => handlersRef.current.get(key)?.drop();
+      const ric = (window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number }).requestIdleCallback;
+      if (ric) ric(run, { timeout: 400 });
+      else window.setTimeout(run, 0);
+    });
+  };
+
+  // End of one page's animation, straight on the DOM. An exiting page is taken
+  // out of view (display:none); an entering page just loses its class, which
+  // also drops will-change. No setState: nothing re-renders.
+  const settleWrapper = (el: HTMLElement) => {
+    const key = el.dataset.pageKey ?? '';
+    const classes = el.classList;
+    if (MOTION_EXIT_CLASSES.some((c) => classes.contains(c))) {
+      hideElement(el);
+      if (leavingRef.current && entryKey(leavingRef.current) === key) scheduleDrop(key);
+    } else if (ENTER_CLASSES.some((c) => classes.contains(c))) {
+      classes.remove(...ENTER_CLASSES);
+      if (transitionRef.current?.defer && key.endsWith(`#${transitionRef.current.currentId}`)) scheduleRelease(key);
+    }
+  };
+  const handleAnimationEnd = (ev: React.AnimationEvent<HTMLDivElement>) => {
+    const el = ev.target;
+    // Only the page wrappers' own page animations: pages run their own
+    // keyframes inside (spinners, pops) and those bubble through here too.
+    if (!(el instanceof HTMLElement) || !el.dataset.pageKey) return;
+    if (!ev.animationName.startsWith('vendi-page-')) return;
+    settleWrapper(el);
+  };
+
+  // Safety net for a missed animationend. DOM only, well after every animation.
+  useEffect(() => {
+    const t = transitionRef.current;
+    if (!t || !t.animate) return;
+    const id = window.setTimeout(() => {
+      wrapperRefs.current.forEach((el) => {
+        if (!el.isConnected) return;
+        const c = el.classList;
+        if (MOTION_EXIT_CLASSES.some((x) => c.contains(x)) || ENTER_CLASSES.some((x) => c.contains(x))) settleWrapper(el);
+      });
+      // Only if the skeleton is still up: a page that already mounted must not
+      // be poked again (a no-op setState still costs a render pass).
+      const cur = currentEntryRef.current;
+      if (t.defer && cur && wrapperRefs.current.get(entryKey(cur))?.querySelector('[data-route-skeleton]')) {
+        handlersRef.current.get(entryKey(cur))?.release();
+      }
+    }, SAFETY_MS);
+    return () => window.clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pathname]);
+
+  // react-hooks/refs is switched off for this block ON PURPOSE. The rule flags
+  // any ref read during render, and this computation is exactly that by design:
+  // it must run in the SAME render as the route change (an effect would paint
+  // one frame without the outgoing page or the enter class), and it is made
+  // safe by prevPathRef, which makes it idempotent under StrictMode's double
+  // render and under discarded concurrent renders (each navigation is applied
+  // exactly once, whatever the number of renders). Nothing here reads the DOM.
+  /* eslint-disable react-hooks/refs */
   // ---- Page-stack transition, computed during render ----
   // Shell-to-shell navigations only; anything else clears the stack and
-  // falls back to PageTransition's plain div (no animation, never stuck).
+  // falls back to PageTransition's plain div (never stuck).
   // Note: query-only changes (?receipt=, ?topup=) don't change pathname, so
   // they skip this entirely — the wallet's own overlay markers are untouched.
+  //
+  // Nothing in here touches the DOM or asks the browser anything: scroll
+  // positions come from the refs the scroll listener fills, and the mutations
+  // are to refs and to module state (PageSWRScope), both idempotent so a
+  // StrictMode double render (guarded by prevPathRef) can't apply them twice.
   let stackMode: StackMode;
   let renderKept: KeptEntry[];
-  let renderCurrent: React.ReactNode;
+  let renderLeaving: KeptEntry | null;
+  let renderCurrent: KeptEntry;
   let transition: StackTransition | null;
   if (pathname !== prevPathRef.current) {
     const from = prevPathRef.current;
-    // reaches here and never animates.
-
     const fromEl = prevChildrenRef.current;
     const fromShell = prevShellRef.current;
-    // Capture the outgoing page's scroll while its DOM is still laid out
-    // (commit hasn't happened yet). For main-scrolling pages this is main's
-    // scrollTop; for pull-to-refresh / own-scroller pages it's the inner
-    // scroller's — findPageScroller returns whichever actually scrolls.
-    if (from && fromEl && fromShell && typeof document !== 'undefined') {
-      const w = wrapperRefs.current.get(from);
-      const scroller = findPageScroller(w ?? null, document.getElementById('main-scroll-container'));
-      if (scroller) savedScrollRef.current[from] = scroller.scrollTop;
-    }
-    if (from && fromEl && fromShell && showShell) {
+    const fromEntry: KeptEntry | null =
+      from && fromEl && fromShell && currentEntryRef.current
+        ? { id: currentEntryRef.current.id, pathname: from, element: fromEl, route: committedRouteRef.current }
+        : null;
+    const toPath = pathname ?? '';
+    const freshEntry = (): KeptEntry => ({ id: ++idCounterRef.current, pathname: toPath, element: children, route: liveRoute });
+    if (fromEntry && showShell) {
       const keptMatch = stackEntriesRef.current.find((e) => e.pathname === pathname);
       const back = isBackNavigation(pathname);
+      const motion: PageMotion = back ? 'back' : keptMatch ? 'tab' : 'forward';
+      let fresh = false;
       if (keptMatch && back) {
-        // Back to a kept page: the kept page zooms in (stack-back mode,
-        // same vendi-zoom-in as forward) — visible and uniform with
-        // forward, no overlay sliding out over it. The kept page is
-        // already mounted and painted; scroll is still restored.
-        // transition 'back-zoom' renders NO overlay: it is only a settle
-        // marker, so the settle timer runs and drops the zoom class +
-        // guard at 300ms (without a non-null transition, settle would
-        // early-return and the zoom transform would linger). Outgoing
-        // is dropped. Back to feed uses this same branch (no loader).
+        // Back to a kept page: it is already mounted and painted, so it just
+        // slides in from the left while the page being left slides out to the
+        // right. The page being left is dropped after its exit.
         stackMode = 'stack-back';
-        transition = { kind: 'back-zoom' };
         renderKept = [];
-        renderCurrent = keptMatch.element;
+        renderLeaving = fromEntry;
+        renderCurrent = keptMatch;
       } else if (keptMatch) {
-        // Forward tap back to a kept tab: reveal it instantly, no animation.
-        // The kept page is already mounted and painted — animating it in
-        // reads as a repeat ("shows, then slides on itself"). Tabs switch
-        // like native tab bars: instant, scroll restored (reveal mode),
-        // outgoing page kept for the way back.
+        // Forward tap back to a kept tab: crossfade (150ms), scroll restored.
+        // The outgoing page is kept for the way back.
         stackMode = 'stack-reveal';
-        transition = null;
-        renderKept = [{ pathname: from, element: fromEl }];
-        renderCurrent = keptMatch.element;
+        renderKept = [fromEntry];
+        renderLeaving = null;
+        renderCurrent = keptMatch;
       } else if (back) {
-        // Back to a page that isn't kept (two-step back, or back to feed
-        // after a longer chain dropped it): fresh mount, but still zooms
-        // (stack-back + settle marker) so every back nav zooms, not just
-        // kept ones. Scroll restores from the last saved position for
-        // this route (or top if never visited) — better than leaving
-        // the outgoing page's scroll in place, which plain mode did.
+        // Back to a page that isn't kept (two-step back, or back to feed after
+        // a longer chain dropped it): fresh mount, same back motion, so every
+        // back navigation moves alike. Scroll restores from the last saved
+        // position for this route (or top if never visited).
         stackMode = 'stack-back';
-        transition = { kind: 'back-zoom' };
         renderKept = [];
-        renderCurrent = children;
+        renderLeaving = fromEntry;
+        renderCurrent = freshEntry();
+        fresh = true;
       } else {
-        // Forward to a new page: keep `from` (depth 1, hidden) for the
-        // way back, and zoom the new page in exactly like a back nav —
-        // single layer over blank, NO snapshot of the previous page
-        // beneath it. The snapshot (two layers moving at once) read as
-        // "shows the next page, then zooms on it again"; back was smooth
-        // precisely because it had nothing beneath it, so forward does
-        // the same now. transition 'forward' is only a settle marker.
+        // Forward to a new page: keep `from` (depth 1) for the way back; it
+        // stays visible while it slides out, then is hidden by the browser's
+        // animationend (see settleWrapper).
         stackMode = 'stack-enter';
-        transition = { kind: 'forward' };
-        renderKept = [{ pathname: from, element: fromEl }];
-        renderCurrent = children;
+        renderKept = [fromEntry];
+        renderLeaving = null;
+        renderCurrent = freshEntry();
+        fresh = true;
       }
+      // Where the incoming page's scroll goes, and what that does to the
+      // outgoing page. On forward the new page starts at the top (and a stale
+      // saved position is forgotten); on back / tab the saved one is restored.
+      if (motion === 'forward') {
+        savedScrollRef.current[toPath] = 0;
+        delete savedInnerRef.current[toPath];
+      }
+      const mainTarget = motion === 'forward' ? 0 : savedScrollRef.current[toPath] ?? 0;
+      // The outgoing page leaves the flow (position:absolute) so the incoming
+      // one lays out alone. To stay exactly where the user last saw it, it is
+      // offset by how far main's scroll moves, plus the header (3rem, feed
+      // only) that appears or disappears and moves main's top edge with it.
+      const headerShift = (isDashboardPath(from) ? HEADER_REM : 0) - (isDashboardPath(toPath) ? HEADER_REM : 0);
+      const reduce = reduceMotionRef.current;
+      transition = {
+        motion,
+        animate: !reduce,
+        leavingId: fromEntry.id,
+        currentId: renderCurrent.id,
+        leavingTop: `calc(${mainTarget - mainTopRef.current}px + ${headerShift}rem)`,
+        defer: fresh && !reduce,
+        dropLeaving: renderLeaving !== null,
+        mainTarget,
+      };
     } else {
       // First mount, or a shell boundary (auth only): no stack.
       stackMode = 'stack-none';
-      transition = null;
       renderKept = [];
-      renderCurrent = children;
+      renderLeaving = null;
+      renderCurrent = freshEntry();
+      transition = null;
     }
     stackEntriesRef.current = renderKept;
+    leavingRef.current = renderLeaving;
+    currentEntryRef.current = renderCurrent;
     stackModeRef.current = stackMode;
-    currentElRef.current = renderCurrent;
     transitionRef.current = transition;
     prevPathRef.current = pathname;
     prevChildrenRef.current = children;
     prevShellRef.current = showShell;
+    // Hidden pages stay quiet on focus / reconnect; the current one is live.
+    renderKept.forEach((e) => setPageHidden(entryKey(e), true));
+    if (renderLeaving) setPageHidden(entryKey(renderLeaving), true);
+    setPageHidden(entryKey(renderCurrent), false);
+    setActivePage(entryKey(renderCurrent));
   } else {
     stackMode = stackModeRef.current;
     renderKept = stackEntriesRef.current;
-    renderCurrent = currentElRef.current ?? children;
+    renderLeaving = leavingRef.current;
+    renderCurrent = currentEntryRef.current ?? { id: 0, pathname: pathname ?? '', element: children, route: liveRoute };
     transition = transitionRef.current;
   }
 
-  // Keyed by route, so React moves (never remounts) an entry when it goes
-  // from current to kept and back. Each entry is cloned with its own
-  // pagePath so PageTransition's slide div keeps a stable key per entry —
-  // keying it by the global pathname would remount the page on every
-  // navigation and defeat the keep-alive. display:none entries take no
-  // space, so main's scroll height is the current page's alone.
-  const renderEntries: KeptEntry[] = [...renderKept, { pathname: pathname ?? '', element: renderCurrent }];
+  // Every mounted page, in a stable order (by id, which never changes for a
+  // mounted instance). Keyed by instance, so React moves (never remounts) an
+  // entry when it goes from current to kept and back, and never has to reorder
+  // the DOM (a reorder would detach a page and reset its scroll). Each entry is
+  // cloned with its own pagePath so PageTransition keeps a stable key per entry
+  // — keying it by the global pathname would remount the page on every
+  // navigation and defeat the keep-alive. Under reduced motion the page being
+  // left is not rendered at all (nothing to animate out).
+  const showLeaving = !!transition?.animate;
+  const renderEntries: { entry: KeptEntry; role: EntryRole }[] = [
+    ...renderKept.map((entry) => ({ entry, role: (showLeaving && transition?.leavingId === entry.id ? 'leaving' : 'kept') as EntryRole })),
+    ...(renderLeaving && showLeaving ? [{ entry: renderLeaving, role: 'leaving' as EntryRole }] : []),
+    { entry: renderCurrent, role: 'current' as EntryRole },
+  ].sort((a, b) => a.entry.id - b.entry.id);
+
+  // Classes are decided here, in render, from refs that only a navigation
+  // changes — so a re-render for any other reason produces the same string and
+  // React leaves the DOM alone. That is what lets animationend edit classList
+  // directly without React ever putting the animation classes back.
+  const classFor = (e: KeptEntry, role: EntryRole): string => {
+    const pad = e.pathname === '/chats' ? 'w-full px-0' : 'w-full px-4 md:px-8';
+    if (role === 'current') {
+      const enter = transition?.animate && transition.currentId === e.id ? ` ${ENTER_CLASS[transition.motion]}` : '';
+      return `${pad} relative z-10${enter}`;
+    }
+    if (role === 'leaving' && transition) return `${pad} z-0 vendi-page-leaving ${EXIT_CLASS[transition.motion]}`;
+    return `${pad} relative z-0 vendi-page-hidden`;
+  };
+  /* eslint-enable react-hooks/refs */
 
   if (!showShell) return <>{children}</>;
 
@@ -663,43 +923,39 @@ export const AppShell = ({ children }: AppShellProps) => {
             content only. Fixed elements (bottom nav, modals, toasts) live
             outside it so a transform never breaks their positioning. */}
         <div ref={bounceRef}>
-          <div className="max-w-[1600px] mx-auto w-full relative">
+          {/* onAnimationEnd bubbles up from the page wrappers: it is how a
+              transition ends (classes edited on the DOM, no state). */}
+          {/* eslint-disable react-hooks/refs -- the two Maps are created once and
+              only handed down; PageEntry reads/writes them in effects and
+              ref callbacks, never during its render. */}
+          <div className="max-w-[1600px] mx-auto w-full relative" onAnimationEnd={handleAnimationEnd}>
             <StackContext.Provider value={stackMode}>
-              {renderEntries.map((e) => {
-                const isCurrent = e.pathname === (pathname ?? '');
-                const isVisible = isCurrent;
+              {renderEntries.map(({ entry: e, role }) => {
+                const key = entryKey(e);
                 return (
-                  <div
-                    key={e.pathname}
-                    ref={(el) => {
-                      if (el) wrapperRefs.current.set(e.pathname, el);
-                      else wrapperRefs.current.delete(e.pathname);
-                    }}
-                    className={`${e.pathname === '/chats' ? 'w-full px-0' : 'w-full px-4 md:px-8'} ${isCurrent ? 'relative z-10' : 'relative z-0'}`}
-                    style={{
-                      display: isVisible ? 'block' : 'none',
-                      pointerEvents: isCurrent ? 'auto' : 'none',
-                    }}
+                  <PageEntry
+                    key={key}
+                    entryKey={key}
+                    pathname={e.pathname}
+                    className={classFor(e, role)}
+                    top={role === 'leaving' && transition ? transition.leavingTop : undefined}
+                    defer={!!transition?.defer && transition.currentId === e.id}
+                    handlers={handlersRef.current}
+                    wrappers={wrapperRefs.current}
                   >
-                    {/* PausedSWR: a kept (display:none) page must not
-                        revalidate on focus/reconnect — its SWR hooks would
-                        refetch on every reconnect and burn main-thread time
-                        mid-fling on the visible page (see PausedSWR.tsx /
-                        2026-11-15 trace). Only focus/reconnect revalidation
-                        is suppressed, never the first fetch: the first
-                        version used isPaused and stranded pages that mounted
-                        while hidden, because SWR never retries a fetch whose
-                        key didn't change. */}
-                    <PausedSWR active={isCurrent}>
+                    {/* Current page: live router. Any other: the route it had. Same
+                        wrapper either way, so a switch never remounts the page. */}
+                    <FrozenRoute snapshot={role === 'current' ? liveRoute : e.route}>
                       {React.isValidElement(e.element)
                         ? React.cloneElement(e.element as React.ReactElement<{ pagePath?: string }>, { pagePath: e.pathname })
                         : e.element}
-                    </PausedSWR>
-                  </div>
+                    </FrozenRoute>
+                  </PageEntry>
                 );
               })}
             </StackContext.Provider>
           </div>
+          {/* eslint-enable react-hooks/refs */}
         </div>
       </main>
 

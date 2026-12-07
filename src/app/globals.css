@@ -205,25 +205,143 @@ html {
 }
 
 /* ==========================================================================
-   Page zoom + step slide animations (zoom navigation)
+   Page motion — ONE shared definition for every route
    --------------------------------------------------------------------------
-   Page transitions are a scale-only keyframe: the entering page
-   zooms in from 0.96 to 1, opaque throughout (no opacity fade).
-   Opacity is deliberately absent: a fading page over the kept page
-   underneath blends two pages' text at slightly different scales,
-   which reads as blur / ghosting until it settles. Scale is a
-   compositor property (no layout, no re-raster), so the zoom runs
-   cleanly even while React mounts the new page on the main thread and
-   even on low-end phones — and unlike a pure opacity fade, the scale
-   makes the transition actually visible. Fill mode is forwards, so the
-   final state holds if settling runs late — the page can never blank
-   out. will-change promotes the layer for the first zoom frame; settling
-   (300ms) removes the class, so it can't linger into a containing-block
-   trap for fixed descendants (sheets, modals).
-   Timing: page zooms run 220ms ease-out so navigation settles fast
-   without feeling rushed, but slow enough to see. The seller step slides
-   (small in-page transitions) keep their 300ms ease-out transform slides.
+   Every page change (forward, back, tab switch, two-step back, auth pages,
+   feed, chats, login) uses the same three tokens and the same keyframes, so
+   the whole app moves with one language:
+
+     enter  320ms  cubic-bezier(0.22, 1, 0.36, 1)   incoming page
+     exit   200ms  same curve                       outgoing page
+     tab    150ms  same curve                       crossfade for kept tabs
+
+   Why these numbers: the old 220ms ease-out scale had ~80% of its motion in
+   the first 80ms, which reads as a snap. This curve is just as quick off the
+   mark but takes 320ms to settle, so the page visibly glides into place.
+
+   The outgoing page is NOT hidden any more. AppShell keeps it on screen
+   (.vendi-page-leaving: absolute, pointer-events none) and fades/slides it
+   out while the incoming page fades/slides in, so there is never a blank
+   frame between pages. When its exit animation ends, AppShell swaps the
+   class for .vendi-page-hidden (display:none) straight on the element — no
+   React state, no re-render.
+
+   Only opacity and transform are animated (both run on the compositor, so
+   they stay smooth even while React is busy mounting the next page).
+
+   Every enter keyframe ends on `transform: none`, and the enter classes have
+   NO fill-mode: once the animation finishes the element simply goes back to
+   its natural style, which is identical to the last keyframe. A lingering
+   translate3d/scale would turn the page wrapper into the containing block
+   for `position: fixed` descendants (bottom sheets, toasts) and make them
+   jump. The exit keyframes use `forwards` so the page stays invisible
+   until AppShell hides it, but they run on the page being removed, never on
+   anything the user can interact with.
+
+   will-change is only set by the animation classes themselves, so it is
+   gone the moment AppShell strips them on animationend.
+
+   Direction: forward enters from the right (+20px) and the old page drifts
+   left (-8px). Back mirrors both. Tab switches crossfade with no travel.
    ========================================================================== */
+:root {
+  --vendi-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --vendi-enter-ms: 320ms;
+  --vendi-exit-ms: 200ms;
+  --vendi-tab-ms: 150ms;
+}
+
+@keyframes vendi-page-enter-forward {
+  from { opacity: 0; transform: translate3d(20px, 0, 0); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes vendi-page-enter-back {
+  from { opacity: 0; transform: translate3d(-20px, 0, 0); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes vendi-page-exit-forward {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translate3d(-8px, 0, 0); }
+}
+@keyframes vendi-page-exit-back {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translate3d(8px, 0, 0); }
+}
+@keyframes vendi-page-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes vendi-page-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+.vendi-page-enter-forward {
+  animation: vendi-page-enter-forward var(--vendi-enter-ms) var(--vendi-ease);
+  will-change: opacity;
+}
+.vendi-page-enter-back {
+  animation: vendi-page-enter-back var(--vendi-enter-ms) var(--vendi-ease);
+  will-change: opacity;
+}
+.vendi-page-fade-in {
+  animation: vendi-page-fade-in var(--vendi-tab-ms) var(--vendi-ease);
+  will-change: opacity;
+}
+.vendi-page-exit-forward {
+  animation: vendi-page-exit-forward var(--vendi-exit-ms) var(--vendi-ease) forwards;
+  will-change: opacity;
+}
+.vendi-page-exit-back {
+  animation: vendi-page-exit-back var(--vendi-exit-ms) var(--vendi-ease) forwards;
+  will-change: opacity;
+}
+.vendi-page-fade-out {
+  animation: vendi-page-fade-out var(--vendi-tab-ms) var(--vendi-ease) forwards;
+  will-change: opacity;
+}
+
+/* The page that is leaving: still painted, but out of the flow (so the
+   incoming page lays out as if it were alone) and untouchable. `top` is set
+   inline by AppShell so the old page stays exactly where the user last saw
+   it even though the shared scroller has been reset for the new page. */
+.vendi-page-leaving {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  z-index: 0;
+  pointer-events: none;
+}
+
+/* Pages that contain a `position: fixed` element (the /buy checkout bar, wallet
+   sheets, ...). While a wrapper carries a transform — including an animated
+   one — it becomes the containing block for its fixed descendants: the bar is
+   laid out against the (tall, scrolled) page instead of the screen for the
+   whole animation, then jumps into place the moment the animation ends. Those
+   pages therefore get the SAME timing and curve with the opacity half of the
+   motion only (the slide is dropped), so a fixed element never moves.
+   Only the animation NAME changes, so duration/easing/fill stay as defined
+   above. Needs :has(); where it isn't supported the page simply slides. */
+.vendi-page-enter-forward:has(.fixed),
+.vendi-page-enter-back:has(.fixed) { animation-name: vendi-page-fade-in; }
+.vendi-page-exit-forward:has(.fixed),
+.vendi-page-exit-back:has(.fixed) { animation-name: vendi-page-fade-out; }
+
+/* A kept page (depth 1) and a page whose exit has finished. */
+.vendi-page-hidden {
+  display: none !important;
+}
+
+/* Legacy names. Nothing in the shell uses these any more; they now point at
+   the shared motion so any stray reference moves like everything else. */
+.vendi-zoom-in { animation: vendi-page-enter-forward var(--vendi-enter-ms) var(--vendi-ease); will-change: opacity; }
+.vendi-shrink-in { animation: vendi-page-enter-back var(--vendi-enter-ms) var(--vendi-ease); will-change: opacity; }
+.vendi-fade-in { animation: vendi-page-fade-in var(--vendi-tab-ms) var(--vendi-ease); will-change: opacity; }
+
+/* Seller "Post Item" step slides: small in-page transitions, not page
+   navigation. Class names are used by SellerDashboard, so they stay as they
+   were (no fill, ends on translate3d(0,0,0), so nothing lingers). */
 @keyframes vendi-step-in-forward {
   from { transform: translate3d(16px, 0, 0); }
   to { transform: translate3d(0, 0, 0); }
@@ -239,43 +357,6 @@ html {
 .vendi-step-in-forward { animation: vendi-step-in-forward 300ms ease-out; }
 .vendi-step-in-back { animation: vendi-step-in-back 300ms ease-out; }
 
-/* Page zoom: forward grows out (scale 0.96→1), back
-   shrinks in (scale 1.04→1) — same 220ms ease-out, same
-   rhythm, opposite scale direction, so direction is readable by feel.
-   Opaque throughout: the kept page underneath shows only around the
-   edges while the new page grows, never through it (no ghosting/blur).
-   Applies to stack navigations and non-shell navigations (auth pages)
-   alike — /chats and /login open instantly with vendi-fade-in instead (see
-   PageTransition). Kept-tab reveals stay instant (plain div,
-   native tab behaviour); the first-mount fallback stays plain too
-   (robustness over uniformity on that rare path).
-   No `forwards` fill and no `will-change: transform` here, on purpose:
-   both leave a transform on the wrapper after the 220ms animation, and
-   any transform on an ancestor makes `fixed` descendants position
-   relative to it — that is why bottom bars used to ride up with the page
-   and snap back. The animation's end state (scale 1, opaque) is
-   identical to the natural state, so dropping the fill changes nothing
-   visually; the settle still removes the class at 300ms. */
-@keyframes vendi-zoom-in {
-  from { transform: scale(0.96); }
-  to { transform: scale(1); }
-}
-.vendi-zoom-in {
-  animation: vendi-zoom-in 220ms ease-out;
-}
-
-/* Back entrance: starts slightly larger than the screen and settles to
-   normal. Edges sit a touch off-screen for the first frames, then slide
-   into view as it shrinks — that slide is part of the motion, not a
-   clip bug. Same duration as vendi-zoom-in, reversed scale, opaque throughout. */
-@keyframes vendi-shrink-in {
-  from { transform: scale(1.04); }
-  to { transform: scale(1); }
-}
-.vendi-shrink-in {
-  animation: vendi-shrink-in 220ms ease-out;
-}
-
 /* Modal pop: starts squeezed (scale 0.85) and invisible, pops to
    slightly past full (1.02) then settles at 1 — a real pop, not a
    gentle zoom. Ends opaque (forwards), so it can never stick invisible. */
@@ -289,26 +370,34 @@ html {
   will-change: transform, opacity;
 }
 
-/* /chats entrance: no zoom — the room opens instantly with a short
-   fade (opacity 0→1, 150ms) instead. Ends opaque (forwards), so it
-   can never stick invisible. The list itself lazy-loads in the room
-   (render cap: 20 bubbles first, rest after 300ms). */
-@keyframes vendi-fade-in {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-.vendi-fade-in {
-  animation: vendi-fade-in 150ms ease-out forwards;
+/* Feed cards: skip layout/paint for cards that are far off screen.
+   Scoped to the feed route through the page wrapper's data attribute (set by
+   AppShell), so no other grid in the app is affected. `auto` in
+   contain-intrinsic-size makes the browser remember each card's real height
+   once it has been rendered, so the scrollbar and scroll position stay
+   stable. */
+[data-page-path="/"] .grid.grid-cols-2 > * {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 290px;
 }
 
 /* Reduced motion: no animation anywhere, at the CSS level as well as the JS check. */
 @media (prefers-reduced-motion: reduce) {
-  .vendi-step-in-forward,
-  .vendi-step-in-back,
+  .vendi-page-enter-forward,
+  .vendi-page-enter-back,
+  .vendi-page-fade-in,
+  .vendi-page-exit-forward,
+  .vendi-page-exit-back,
+  .vendi-page-fade-out,
   .vendi-zoom-in,
   .vendi-shrink-in,
   .vendi-fade-in,
+  .vendi-step-in-forward,
+  .vendi-step-in-back,
   .vendi-pop {
     animation: none !important;
+    will-change: auto !important;
   }
+  /* An exiting page has nothing to animate out: never leave it on screen. */
+  .vendi-page-leaving { display: none !important; }
 }

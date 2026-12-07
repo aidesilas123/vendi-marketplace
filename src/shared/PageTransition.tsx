@@ -1,10 +1,17 @@
 // src/shared/PageTransition.tsx
 "use client";
 
-import React, { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useContext, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { usePathname } from "next/navigation";
 import { isBackNavigation } from "@/shared/hooks/useScrollRestore";
 import { StackContext } from "@/shared/Navigation/StackOverlay";
+
+// Same server-safe pattern as the rest of the app: useLayoutEffect warns on the server.
+const useIsoLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+// Fallback if `animationend` never arrives (animations disabled by the OS, a
+// backgrounded WebView). Well after the 320ms enter animation; DOM only.
+const SAFETY_MS = 700;
 
 export const PageTransition = ({
   children,
@@ -20,13 +27,6 @@ export const PageTransition = ({
 }) => {
   const pathname = usePathname();
   const stackMode = useContext(StackContext);
-  // /chats opens instantly now (no zoom): the room felt glitchy under
-  // the zoom, so it renders plain with a short fade instead, in every
-  // stack mode. /login uses the same fade (no zoom) — the auth page
-  // should feel instant too. The feed ("/") uses it as well: the zoom
-  // back to a heavy feed was janky, and the fade is lighter and faster
-  // (150ms, no transform). Other pages keep the directional zoom untouched.
-  const isFadeOnly = ['/chats', '/login', '/'].includes(pagePath ?? pathname);
 
   // Back direction is decided once per pathname: isBackNavigation() reads a
   // 2.5s popstate window, so calling it on every render could flip the
@@ -42,34 +42,48 @@ export const PageTransition = ({
     []
   );
 
-  // Self-contained animation for navigations the stack can't reach: auth
-  // pages and any shell boundary all render with stack-none (AppShell
-  // returns them bare, no settle marker), so the stack branches below
-  // never fire for them. This covers them with the directional zoom
-  // (back shrinks in, forward grows out). The /chats room no longer
-  // uses this path: it is a shell page now, so it goes through the
-  // stack branches like every other page. On a pathname change
-  // that is NOT the first mount, animate, then drop the class + guard
-  // after 300ms (local settle — the stack's settle never runs for
-  // stack-none). Keyed by pathname so the animation restarts cleanly
-  // on every nav (pagePath is undefined outside the shell). First mount
-  // never animates (prev is null) — the app must not animate its first
-  // paint. Shell navigations never reach this (stackMode is
-  // enter/back/reveal there, not none), so a page can never animate
-  // twice. Same-pathname changes (query params, e.g. switching chat
-  // rooms) don't animate either — that's a content change, not a
-  // page nav.
+  // Shell navigations (feed, product, buy, chats, tab switches, back, two-step
+  // back...) are animated by AppShell on the page's wrapper, with the one shared
+  // motion in globals.css (vendi-page-*). Nothing in this component animates
+  // them: this div stays plain, so a page can never animate twice.
+  //
+  // This component only animates the navigations the stack can't reach: the
+  // auth pages (login <-> signup <-> forgot-password...), which AppShell
+  // returns bare (stack-none). It plays the SAME enter motion as the shell:
+  // 320ms, cubic-bezier(0.22, 1, 0.36, 1), forward from the right and back from
+  // the left, on a pathname change that is not the first mount. First mount
+  // never animates (the app must not animate its first paint), and
+  // same-pathname changes (query params, e.g. switching chat rooms) don't
+  // animate either: that is a content change, not a page navigation.
+  //
+  // No state and no timer-driven re-render: the class goes on straight after
+  // the layout commit (before paint, so there is no unanimated first frame),
+  // and comes off from `animationend`, with a DOM-only timer as the fallback.
+  // The enter keyframes end on `transform: none` and have no fill-mode, so
+  // nothing lingers on the element once they finish.
+  const divRef = useRef<HTMLDivElement>(null);
   const prevPathRef = useRef<string | null>(null);
-  const [shellFreeAnim, setShellFreeAnim] = useState<null | 'zoom-in' | 'shrink-in'>(null);
-  useEffect(() => {
+  useIsoLayoutEffect(() => {
     const prev = prevPathRef.current;
     prevPathRef.current = pathname;
     if (prev === null || prev === pathname) return;
-    if (stackMode !== 'stack-none') return;
-    setShellFreeAnim(isBack ? 'shrink-in' : 'zoom-in');
-    const id = setTimeout(() => setShellFreeAnim(null), 300);
-    return () => clearTimeout(id);
-  }, [pathname, stackMode, isBack]);
+    if (stackMode !== "stack-none" || shouldReduceMotion) return;
+    const el = divRef.current;
+    if (!el) return;
+    const cls = isBack ? "vendi-page-enter-back" : "vendi-page-enter-forward";
+    el.classList.add(cls);
+    const done = () => {
+      el.classList.remove(cls);
+      el.removeEventListener("animationend", onEnd);
+      window.clearTimeout(timer);
+    };
+    const onEnd = (ev: AnimationEvent) => {
+      if (ev.target === el) done();
+    };
+    el.addEventListener("animationend", onEnd);
+    const timer = window.setTimeout(done, SAFETY_MS);
+    return done;
+  }, [pathname]);
 
   // Scroll to top whenever a NEW page arrives. Back navigations skip this:
   // scroll restore owns the position there.
@@ -77,7 +91,7 @@ export const PageTransition = ({
   // (it zeroes on forward, restores the saved position on back reveal), and
   // this effect running from a kept instance would fight it.
   useLayoutEffect(() => {
-    if (stackMode !== 'stack-none') return;
+    if (stackMode !== "stack-none") return;
     if (isBack) return;
     const main = document.getElementById("main-scroll-container");
     if (main) {
@@ -94,95 +108,8 @@ export const PageTransition = ({
     return <>{children}</>;
   }
 
-  // /chats, /login and the feed: instant, no zoom — plain div with
-  // a short 150ms fade (vendi-fade-in ends opaque, forwards, so it can
-  // never stick invisible). The list itself lazy-loads in the room
-  // (render cap: 20 bubbles first, rest after 300ms). Kept-tab reveals
-  // and the first mount were already plain; this makes enter/back plain too.
-  if (isFadeOnly) {
-    return (
-      <div key={pagePath ?? pathname} className="w-full min-h-full vendi-fade-in">
-        {children}
-      </div>
-    );
-  }
-
-  // Stack-managed forward: the new page grows out (vendi-zoom-in,
-  // 220ms scale 0.96→1, opaque throughout) over the kept page, single layer. Keyed
-  // by this entry's own route, never by the global pathname, so
-  // becoming kept can't remount it. The scale transform is a containing
-  // block only until settling (300ms) removes the class, so sheets
-  // opened after settling are viewport-relative.
-  if (stackMode === 'stack-enter') {
-    return (
-      <div
-        key={pagePath ?? pathname}
-        className="w-full min-h-full vendi-zoom-in"
-        // No opacity guard: the page is opaque from the first paint
-        // (scale only, no fade), so there is nothing to hide and
-        // nothing that can stick invisible if the animation never runs.
-      >
-        {children}
-      </div>
-    );
-  }
-
-  // Stack-managed back: the page you return to shrinks in
-  // (vendi-shrink-in, 220ms scale 1.04→1, opaque throughout) — the reverse of
-  // forward's grow, same duration, same rhythm, so direction is readable
-  // by feel: forward grows toward you, back settles back to normal.
-  // No opacity guard: the page is opaque from the first paint, so
-  // settling only removes the class at 300ms (no guard to remove).
-  if (stackMode === 'stack-back') {
-    return (
-      <div
-        key={pagePath ?? pathname}
-        className="w-full min-h-full vendi-shrink-in"
-      >
-        {children}
-      </div>
-    );
-  }
-
-  // Kept-tab reveal (forward tap to a kept tab): the kept page is already
-  // painted and in place — it must NOT animate. Native tab bars switch
-  // instantly; a zoom here would read as a repeat. Back uses stack-back
-  // (above), not this branch.
-  // 'stack-settled' renders the same plain div: once the zoom finishes,
-  // AppShell settles the mode so the enter class doesn't linger on
-  // the current page.
-  if (stackMode === 'stack-reveal' || stackMode === 'stack-settled') {
-    return (
-      <div key={pagePath ?? pathname} className="w-full min-h-full">
-        {children}
-      </div>
-    );
-  }
-
-  // Self-contained animation for non-shell navigations (auth pages,
-  // shell boundaries — see the effect above): directional zoom only
-  // (back shrinks, forward grows), opaque throughout. The local 300ms
-  // timer drops the class. Safe if the timer ever fails: the page is
-  // opaque from the first paint, so it can never stick invisible
-  // (no opacity guard to get stuck on).
-  if (shellFreeAnim) {
-    const animClass = shellFreeAnim === 'shrink-in' ? 'vendi-shrink-in' : 'vendi-zoom-in';
-    return (
-      <div
-        key={pathname}
-        className={`w-full min-h-full ${animClass}`}
-      >
-        {children}
-      </div>
-    );
-  }
-
-  // Fallback: first mount (never animate the first paint) and
-  // same-page re-renders. Navigations to non-shell routes zoom via the
-  // self-contained branch above; shell routes zoom via the stack. A
-  // plain div can never stick: it is visible no matter what.
   return (
-    <div key={pagePath ?? pathname} className="w-full min-h-full">
+    <div ref={divRef} key={pagePath ?? pathname} className="w-full min-h-full">
       {children}
     </div>
   );

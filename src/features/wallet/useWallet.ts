@@ -14,7 +14,7 @@ export type Wallet = {
   id: string;
   user_id: string;
   balance: number | string;
-  /** Escrow payouts whose Monnify collection has not settled yet. NOT withdrawable. */
+  /** Escrow payouts whose collection has not settled yet. NOT withdrawable. */
   pending_balance: number | string;
   virtual_account_number: string | null;
   bank_name: string | null;
@@ -107,16 +107,10 @@ async function fetchWalletData(userId: string): Promise<WalletData> {
       console.error('[wallet] create-wallet failed:', e instanceof Error ? e.message : e);
       throw e;
     }
-  } else if (!wallet.virtual_account_number) {
-    // Row exists but the virtual account was never provisioned (e.g. created
-    // before virtual accounts existed, or Monnify was down at creation).
-    // Backfill it now — but never break the dashboard if provisioning fails.
-    try {
-      wallet = await createWalletOnce(userId);
-    } catch (e) {
-      console.warn('[wallet] virtual account backfill failed, using existing row:', e);
-    }
   }
+  // No backfill here: wallet funding is by Flutterwave checkout, so a
+  // wallet with a null virtual_account_number is normal and complete.
+  // A null virtual account number is never an error or a missing wallet.
 
   // Move any matured pending payouts into the withdrawable balance, so the
   // dashboard never shows money as pending after its settlement has landed.

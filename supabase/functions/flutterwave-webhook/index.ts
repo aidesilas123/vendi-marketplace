@@ -4,8 +4,9 @@
 // functions. This webhook NEVER moves money itself - it only verifies the
 // request came from Flutterwave, finds the checkout row, and calls the
 // right reconcile, which verifies the payment directly with Flutterwave
-// before creating an escrow, filing a verification, or sponsoring a
-// listing. The webhook payload alone is never trusted.
+// before creating an escrow, filing a verification, sponsoring a
+// listing, or crediting a wallet funding. The webhook payload alone is
+// never trusted.
 //
 // Flutterwave sends POST with a JSON body:
 //   { event: 'charge.completed', data: { id, tx_ref, amount, currency,
@@ -28,7 +29,8 @@
 // row is skipped (another run owns it; answering 200 avoids a retry
 // storm) → otherwise call the reconcile for the row's kind (fee rows go
 // to flutterwave-fee-reconcile, checkout rows to
-// flutterwave-checkout-reconcile) with the service role key → only a
+// flutterwave-checkout-reconcile, wallet-funding rows to
+// flutterwave-wallet-fund-reconcile) with the service role key → only a
 // TERMINAL reconcile outcome is treated as processed (N-M1): a
 // paid:false / not-started / still-pending answer throws so Flutterwave
 // retries the event later instead of the payment being dropped.
@@ -54,6 +56,14 @@
 // so a forged-request flood is still throttled. The limiter stays
 // fail-closed: if the limiter call errors, the bad request gets 503
 // instead of being let through.
+//
+// CHANGED 2026-12-07 (wallet funding): wallet-funding payments
+// (reference prefix FLW-WALLET-, metadata kind 'wallet_funding') are
+// routed to flutterwave-wallet-fund-reconcile, which credits the
+// wallet balance. The funding row is a type 'debit' row like the fee
+// and checkout rows, so the lookup below finds it unchanged. The
+// terminal-outcome check also accepts credited:true (a partial or
+// late funding credit is terminal once the money is in the wallet).
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
@@ -241,7 +251,9 @@ Deno.serve(async (req) => {
     // Flutterwave (a buyer could otherwise pay Flutterwave with a Monnify
     // tx_ref and underpay the fee). A filtered-out row is simply not
     // found and answered 200 below - a 404 would make Flutterwave retry
-    // a permanent mismatch forever.
+    // a permanent mismatch forever. Wallet-funding rows are type
+    // 'debit' like fee and checkout rows, so this lookup finds them
+    // unchanged - no separate lookup is needed.
     const { data: row, error: lookupError } = await supabase.from('transactions')
       .select('id, reference, status, metadata')
       .eq('reference', txRef)
@@ -268,8 +280,9 @@ Deno.serve(async (req) => {
     // have closed the checkout (user_cancelled) and then paid. Do NOT
     // answer 200 here - route the row to the reconcile with the event's
     // transaction id, and let it verify the payment and refund it (or
-    // create the escrow). Acknowledging a failed row would strand the
-    // money with Flutterwave: no escrow, no refund, no retry.
+    // create the escrow, or credit the wallet funding). Acknowledging a
+    // failed row would strand the money with Flutterwave: no escrow, no
+    // refund, no credit, no retry.
     // N-M1: a 'processing' row is owned by a run already in flight -
     // skip it (acknowledge, no reconcile call) so a duplicate webhook
     // cannot turn into a reconcile 409 → webhook 500 → retry storm.
@@ -279,19 +292,38 @@ Deno.serve(async (req) => {
 
     // 3. Hand the payment to the reconcile. The reconcile verifies the
     // payment directly with Flutterwave (by transaction id) and creates
-    // the escrow / files the verification / sponsors the listing - or
-    // refunds. It is the single writer, so this webhook never does any of
-    // that itself. A non-200 from reconcile makes this throw, so
-    // Flutterwave retries the webhook later.
+    // the escrow / files the verification / sponsors the listing /
+    // credits the wallet funding - or refunds. It is the single writer,
+    // so this webhook never does any of that itself. A non-200 from
+    // reconcile makes this throw, so Flutterwave retries the webhook
+    // later.
     //
-    // Fee payment (verification / sponsorship)? Route it to the fee
-    // reconcile, not the checkout reconcile - the fulfilment is different
-    // (file a verification / sponsor a listing, never an escrow).
-    const feeKind = row.metadata?.kind;
-    const feeFn = feeKind === 'verification' || feeKind === 'sponsorship'
-      ? 'flutterwave-fee-reconcile'
-      : 'flutterwave-checkout-reconcile';
-    const reconcileRes = await fetch(`${supabaseUrl}/functions/v1/${feeFn}`, {
+    // Route by the row's kind (checked first) and, for wallet funding,
+    // by the FLW-WALLET- reference prefix as well, so a funding row
+    // whose metadata kind was ever written inconsistently still reaches
+    // the funding reconcile instead of the checkout reconcile (which
+    // would 400 on it and retry forever):
+    //   - kind 'wallet_funding' or reference FLW-WALLET-* ->
+    //     flutterwave-wallet-fund-reconcile (credits the wallet).
+    //   - kind 'verification' / 'sponsorship' ->
+    //     flutterwave-fee-reconcile (files a verification / sponsors a
+    //     listing, never an escrow).
+    //   - anything else -> flutterwave-checkout-reconcile (escrow).
+    const kind = row.metadata?.kind;
+    const isWalletFunding =
+      kind === 'wallet_funding' || String(row.reference ?? '').startsWith('FLW-WALLET-');
+    const isFee = kind === 'verification' || kind === 'sponsorship';
+    const reconcileFn = isWalletFunding
+      ? 'flutterwave-wallet-fund-reconcile'
+      : isFee
+        ? 'flutterwave-fee-reconcile'
+        : 'flutterwave-checkout-reconcile';
+    const processedLabel = isWalletFunding
+      ? 'Wallet funding processed'
+      : isFee
+        ? 'Fee processed'
+        : 'Checkout processed';
+    const reconcileRes = await fetch(`${supabaseUrl}/functions/v1/${reconcileFn}`, {
       method: 'POST',
       headers: { 'Authorization': `Bearer ${supabaseKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -302,14 +334,16 @@ Deno.serve(async (req) => {
     });
     if (!reconcileRes.ok) {
       const text = await reconcileRes.text().catch(() => '');
-      throw new Error(`${feeFn} failed (${reconcileRes.status}): ${text.slice(0, 200)}`);
+      throw new Error(`${reconcileFn} failed (${reconcileRes.status}): ${text.slice(0, 200)}`);
     }
     // N-M1: only a TERMINAL reconcile outcome counts as processed. The
     // reconciles answer 200 for non-terminal states too (paid:false
     // with paymentStatus pending / not_started) - treating any 2xx as
     // done used to make this webhook log "processed" and stop retrying
     // a payment that was never settled. A non-terminal outcome throws
-    // so Flutterwave retries the event later.
+    // so Flutterwave retries the event later. credited:true is terminal
+    // too: a partial or late funding credit has put the money in the
+    // wallet, so there is nothing left to retry for.
     const reconcileBody = await reconcileRes.json().catch(() => ({}));
     const terminal =
       reconcileBody?.refunded === true ||
@@ -317,13 +351,14 @@ Deno.serve(async (req) => {
       reconcileBody?.dead === true ||
       reconcileBody?.success === true ||
       reconcileBody?.already === true ||
-      reconcileBody?.paid === true;
+      reconcileBody?.paid === true ||
+      reconcileBody?.credited === true;
     if (!terminal) {
       console.error('Reconcile outcome not terminal for', row.reference, ':', JSON.stringify(reconcileBody).slice(0, 300));
-      throw new Error(`${feeFn} outcome not terminal for ${row.reference}: ${JSON.stringify(reconcileBody).slice(0, 200)}`);
+      throw new Error(`${reconcileFn} outcome not terminal for ${row.reference}: ${JSON.stringify(reconcileBody).slice(0, 200)}`);
     }
-    console.log(`${feeFn} processed for`, row.reference);
-    return ok(feeKind === 'verification' || feeKind === 'sponsorship' ? 'Fee processed' : 'Checkout processed');
+    console.log(`${reconcileFn} processed for`, row.reference);
+    return ok(processedLabel);
   } catch (error) {
     console.error('Webhook Error:', error);
     return new Response('Internal Server Error', { status: 500 });
