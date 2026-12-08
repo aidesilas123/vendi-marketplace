@@ -33,7 +33,8 @@ import { showGlobalToast } from '@/shared/Toast/Toast';
 import { useWallet } from './useWallet';
 import { callEdge, friendlyError } from './walletApi';
 import { formatNaira, type WalletTx } from './txUtils';
-import { TransactionList, TransactionListSkeleton } from './TransactionList';
+import { TransactionList } from './TransactionList';
+import { WalletSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import AllTransactionsPage from './AllTransactionsPage';
 import WithdrawPage from './WithdrawPage';
 import TransactionReceiptPage from './TransactionReceipt';
@@ -544,6 +545,14 @@ export default function WalletDashboard() {
   const hasError = !wallet && !showSkeleton && Boolean(error);
   const fundAmountNumber = Number(fundAmount.replace(/\D/g, '') || 0);
 
+  // Single skeleton: while the wallet loads, render the same full
+  // WalletSkeleton the navigation shows (RouteSkeleton), instead of the
+  // real header/actions plus a plain pulse block. Two different loading
+  // looks in a row read as a double skeleton. showSkeleton is only true
+  // while there is no wallet data yet (first load), so this never hides
+  // the actions on a refresh.
+  if (showSkeleton) return <WalletSkeleton />;
+
   return (
     <>
       <PullToRefresh onRefresh={refresh} className="h-[100dvh]" contentClassName="text-gray-900 dark:text-white">
@@ -556,9 +565,7 @@ export default function WalletDashboard() {
           </header>
 
           {/* ------------------------------ Balance ------------------------------ */}
-          {showSkeleton ? (
-            <div className="h-48 animate-pulse rounded-3xl bg-orange-50 dark:bg-orange-500/10" />
-          ) : hasError ? (
+          {hasError ? (
             <div className="rounded-3xl bg-orange-50 px-6 py-12 text-center dark:bg-orange-500/10">
               <p className="text-base font-bold">We couldn&apos;t load your wallet</p>
               <p className="mt-2 text-sm text-gray-500 dark:text-gray-400">Check your connection and try again.</p>
@@ -668,9 +675,7 @@ export default function WalletDashboard() {
               </button>
             </div>
             <div className="mt-2">
-              {showSkeleton ? (
-                <TransactionListSkeleton />
-              ) : hasError ? (
+              {hasError ? (
                 <p className="text-center py-6 text-xs text-gray-400">Could not load transactions</p>
               ) : (
                 <TransactionList txs={transactions} limit={3} onSelect={openReceipt} />

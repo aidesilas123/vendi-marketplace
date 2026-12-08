@@ -85,7 +85,7 @@ import { Avatar } from '@/shared/Avatar';
 import { Badge } from '@/shared/Badge';
 import IonIcon from '@/shared/Icon/Icon';
 import { PullSpinner } from '@/shared/Loaders/PullSpinner';
-import { ChatBubblesSkeleton, ChatRoomSkeleton } from '@/shared/Skeleton/RouteSkeleton';
+import { ChatRoomSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { PullToRefresh, type PullToRefreshHandle } from '@/shared/PullToRefresh/PullToRefresh';
 import dynamic from 'next/dynamic';
 
@@ -3218,6 +3218,14 @@ function DealRoomChat() {
   // the 6rem nav clearance on /chats for the same reason). -mx cancels
   // the shell's px so the room stays edge-to-edge like the messages
   // inbox.
+  // Single skeleton while the room opens: render the same full
+  // ChatRoomSkeleton the navigation shows (DealRoomSkeleton), instead of
+  // the real header/composer plus a bubbles-only skeleton. Two different
+  // loading looks in a row read as a double skeleton. This only fires
+  // while the room is opening with no messages yet; once the first
+  // message renders, the real room shows.
+  if (isOpening && messages.length === 0) return <DealRoomSkeleton />;
+
   return (
     <div className="relative flex flex-col w-full h-[calc(100dvh-var(--sat)-var(--sab))] bg-[#e5ddd5] dark:bg-[#121212] overflow-hidden">
       {/* Background wallpaper with faded Vendi logos pattern */}
@@ -3454,13 +3462,6 @@ function DealRoomChat() {
         bgClassName="bg-transparent"
         contentClassName="px-3 sm:px-4 py-6 space-y-4 scrollbar-hide relative"
       >
-        {/* TOP LOADER — while the conversation is still loading and there
-            is nothing to show yet, bubble skeleton shapes sit at the TOP
-            of the feed (under the header), not in the centre. They
-            disappear the moment the first message renders. Bubbles only:
-            the room header and composer stay mounted outside the feed,
-            so the full ChatRoomSkeleton would duplicate them here. */}
-        {isOpening && messages.length === 0 && <ChatBubblesSkeleton />}
         {/* Security notice + escrow warning: brand-new chats only.
             Hidden the moment any message exists in the conversation.
             Admin threads have no escrow, so the warning never shows there. */}

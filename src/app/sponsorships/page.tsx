@@ -13,7 +13,7 @@ import { supabase } from '@/lib/supabase';
 import { naira } from '@/lib/pricing';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 import { payWithFlutterwave } from '@/lib/flutterwave';
-import { SponsorshipListSkeleton } from '@/shared/Skeleton/RouteSkeleton';
+import { SponsorshipsSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { Modal } from '@/shared/Modal/Modal';
 import { PinPadModal } from '@/shared/Checkout/PinPadModal';
 import { IonIcon } from '@/shared/Icon/Icon';
@@ -393,6 +393,13 @@ export default function SponsorshipsPage() {
   // cannot be switched mid-payment.
   const methodBusy = sponsoringId !== null || pinOpen || confirmListing !== null;
 
+  // Single skeleton: while the listings load, render the same full
+  // SponsorshipsSkeleton the navigation shows (RouteSkeleton), instead of
+  // the real header/fee/pay controls plus a list-only skeleton. Two
+  // different loading looks in a row read as a double skeleton.
+  // listingsLoading is only true on the first load (no cached data).
+  if (listingsLoading) return <SponsorshipsSkeleton />;
+
   return (
     <div className="w-full min-h-screen bg-background text-foreground pb-safe">
       <div className="px-4 pt-4 pb-8 max-w-2xl mx-auto">
@@ -457,9 +464,7 @@ export default function SponsorshipsPage() {
           The gateway fee is charged on top — paying from your wallet has no gateway fee. Tap Sponsor on a listing below to pay with the method chosen here.
         </p>
 
-        {listingsLoading ? (
-          <SponsorshipListSkeleton />
-        ) : error ? (
+        {error ? (
           <div className="text-center py-16">
             <p className="text-sm font-bold mb-4">Could not load your listings.</p>
             <button

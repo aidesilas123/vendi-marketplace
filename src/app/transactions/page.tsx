@@ -13,7 +13,7 @@ import { BuyerProductCard } from '@/shared/Card/BuyerProductCard';
 import { TransactionCard } from '@/shared/Card/TransactionCard';
 import { EmptyState } from '@/shared/EmptyState/EmptyState';
 import { PullSpinner } from '@/shared/Loaders/PullSpinner';
-import { TransactionsRowsSkeleton } from '@/shared/Skeleton/RouteSkeleton';
+import { TransactionsSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { useRubberBand } from '@/shared/hooks/useRubberBand';
 import { effectiveTxStatus } from '@/lib/txStatus';
 
@@ -339,6 +339,14 @@ export default function TransactionsPage() {
 
   if (!mounted) return null;
 
+  // Single skeleton: while the data loads, render the same full
+  // TransactionsSkeleton the navigation shows (RouteSkeleton), instead of
+  // the real header/pills plus a rows-only skeleton. Two different loading
+  // looks in a row read as a double skeleton; one shape from navigation
+  // through load fixes it. isLoading is only true on the first load (no
+  // cached data), so this never hides the header on a tab switch.
+  if (isLoading) return <TransactionsSkeleton />;
+
   const offset = isDragging ? pullDistance : isRefreshing ? REFRESH_HOLD : 0;
   const pullProgress = Math.min(pullDistance / PULL_THRESHOLD, 1);
 
@@ -424,11 +432,6 @@ export default function TransactionsPage() {
         <div 
           className={`max-w-2xl mx-auto w-full transition-opacity duration-200 ease-out ${isSwitchingTab ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
         >
-          {isLoading ? (
-            <div className="pt-3">
-              <TransactionsRowsSkeleton />
-            </div>
-          ) : (
             <div 
               key={activeTab} 
               className={`animate-in fade-in duration-300 ease-out ${
@@ -483,7 +486,6 @@ export default function TransactionsPage() {
                 </div>
               )}
             </div>
-          )}
         </div>
 
         </div>

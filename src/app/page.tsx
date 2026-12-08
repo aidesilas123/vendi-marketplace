@@ -12,7 +12,7 @@ import { Searchbar } from '@/shared/Searchbar/Searchbar';
 import { Dropdown } from '@/shared/Dropdown';
 import { EmptyState } from '@/shared/EmptyState';
 import { PullSpinner } from '@/shared/Loaders/PullSpinner';
-import { FeedGridSkeleton } from '@/shared/Skeleton/RouteSkeleton';
+import { FeedSkeleton, FeedGridSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import IonIcon from '@/shared/Icon/Icon';
 import { searchOutline, cameraOutline, cloudOfflineOutline, timeOutline, trendingUpOutline, shieldCheckmarkOutline, closeOutline } from 'ionicons/icons';
 import { VanIcon } from '@/shared/Icon/VanIcon';
@@ -721,6 +721,15 @@ export default function HomeFeed() {
   // and the restore would land at the top instead of where you were.
   const { saveScroll } = useScrollRestore(feedRef, 'feed', !isLoading || visualResults !== null);
 
+  // Tracks whether the feed has ever shown real content. The first load
+  // (nothing shown yet) renders the full FeedSkeleton so the navigation
+  // skeleton and the page skeleton are one shape; a later reload while
+  // filtering keeps the real search/pills and only the grid skeleton.
+  const hasShownContentRef = useRef(false);
+  useEffect(() => {
+    if (!isLoading && products.length > 0) hasShownContentRef.current = true;
+  }, [isLoading, products.length]);
+
   useEffect(() => registerBackHandler(() => {
     const main = document.getElementById('main-scroll-container');
     if (main && main.scrollTop > 400) {
@@ -952,6 +961,16 @@ export default function HomeFeed() {
     setAppliedMinPrice(parse(minPriceInput));
     setAppliedMaxPrice(parse(maxPriceInput));
   };
+
+  // Single skeleton on first load: render the same full FeedSkeleton the
+  // navigation shows (RouteSkeleton), instead of the real search/pills
+  // plus a grid-only skeleton. Two different loading looks in a row read
+  // as a double skeleton. Once content has shown, a reload (filtering)
+  // keeps the real search/pills and only the grid skeleton, so typing
+  // and the active filter are never hidden mid-search.
+  if (isLoading && !feedError && !hasShownContentRef.current && visualResults === null) {
+    return <FeedSkeleton />;
+  }
 
   return (
     <div

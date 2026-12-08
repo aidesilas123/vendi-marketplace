@@ -86,6 +86,41 @@ type StackTransition = {
 };
 
 const entryKey = (e: { id: number; pathname: string }) => `${e.pathname}#${e.id}`;
+
+// How many recently visited pages stay mounted (forward cache). The page you
+// came from plus the previously kept ones, most recent first. When a new page
+// arrives and the list is already full, the oldest is dropped (unmounted), so
+// nothing stays mounted forever. Raising this costs memory (each kept page
+// holds its DOM); 3 covers the usual feed / product / wallet / messages cycle.
+const KEEP_DEPTH = 3;
+
+// A page's identity for reuse: pathname plus its query string, so two
+// different products (/product?id=A vs /product?id=B) are different entries
+// and never get mixed up. The pathname alone would match the wrong product.
+const routeKeyOfEntry = (e: KeptEntry): string => {
+  const q = e.route.search ? e.route.search.toString() : '';
+  return q ? `${e.pathname}?${q}` : e.pathname;
+};
+const routeKeyOfTarget = (pathname: string, search: RouteSnapshot['search']): string => {
+  const q = search ? search.toString() : '';
+  return q ? `${pathname}?${q}` : pathname;
+};
+
+// Most-recent-first list, deduped by route key, capped at `max`. The first
+// occurrence wins (it is the most recent); the rest are dropped.
+const keepRecent = (entries: KeptEntry[], max: number): KeptEntry[] => {
+  const seen = new Set<string>();
+  const out: KeptEntry[] = [];
+  for (const e of entries) {
+    const k = routeKeyOfEntry(e);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(e);
+    if (out.length >= max) break;
+  }
+  return out;
+};
+
 const isDashboardPath = (p: string | null | undefined) => p === '/' || p === '' || p === '/index';
 
 // Shared motion (see globals.css). The two floors keep React work out of the
@@ -754,41 +789,57 @@ export const AppShell = ({ children }: AppShellProps) => {
     const toPath = pathname ?? '';
     const freshEntry = (): KeptEntry => ({ id: ++idCounterRef.current, pathname: toPath, element: children, route: liveRoute });
     if (fromEntry && showShell) {
-      const keptMatch = stackEntriesRef.current.find((e) => e.pathname === pathname);
+      const targetKey = routeKeyOfTarget(toPath, liveRoute.search);
+      const keptMatch = stackEntriesRef.current.find((e) => routeKeyOfEntry(e) === targetKey);
       const back = isBackNavigation(pathname);
       const motion: PageMotion = back ? 'back' : keptMatch ? 'tab' : 'forward';
       let fresh = false;
       if (keptMatch && back) {
         // Back to a kept page: it is already mounted and painted, so it just
         // slides in from the left while the page being left slides out to the
-        // right. The page being left is dropped after its exit.
+        // right. The page being left stays mounted (kept) instead of being
+        // dropped, and the other kept pages stay too (up to 3 total), so a
+        // forward revisit to any of them is instant as well.
         stackMode = 'stack-back';
-        renderKept = [];
-        renderLeaving = fromEntry;
+        renderKept = keepRecent(
+          [fromEntry, ...stackEntriesRef.current.filter((e) => routeKeyOfEntry(e) !== targetKey)],
+          KEEP_DEPTH
+        );
+        renderLeaving = null;
         renderCurrent = keptMatch;
       } else if (keptMatch) {
-        // Forward tap back to a kept tab: crossfade (150ms), scroll restored.
-        // The outgoing page is kept for the way back.
+        // Forward tap back to a kept page: crossfade (150ms), scroll restored.
+        // The outgoing page is kept for the way back, and the other kept
+        // pages stay too (up to 3 total).
         stackMode = 'stack-reveal';
-        renderKept = [fromEntry];
+        renderKept = keepRecent(
+          [fromEntry, ...stackEntriesRef.current.filter((e) => routeKeyOfEntry(e) !== targetKey)],
+          KEEP_DEPTH
+        );
         renderLeaving = null;
         renderCurrent = keptMatch;
       } else if (back) {
         // Back to a page that isn't kept (two-step back, or back to feed after
         // a longer chain dropped it): fresh mount, same back motion, so every
         // back navigation moves alike. Scroll restores from the last saved
-        // position for this route (or top if never visited).
+        // position for this route (or top if never visited). The page being
+        // left is kept (up to 3 total) instead of dropped, so a forward
+        // revisit to it is instant.
         stackMode = 'stack-back';
-        renderKept = [];
-        renderLeaving = fromEntry;
+        renderKept = keepRecent([fromEntry, ...stackEntriesRef.current], KEEP_DEPTH);
+        renderLeaving = null;
         renderCurrent = freshEntry();
         fresh = true;
       } else {
-        // Forward to a new page: keep `from` (depth 1) for the way back; it
-        // stays visible while it slides out, then is hidden by the browser's
-        // animationend (see settleWrapper).
+        // Forward to a new page: keep the 3 most recently visited pages (the
+        // page we came from plus the previously kept ones), so a forward
+        // revisit to any of them reuses the mounted instance instead of
+        // mounting fresh. The oldest is dropped when a 4th arrives, so
+        // nothing stays mounted forever. The outgoing page stays visible
+        // while it slides out, then is hidden by the browser's animationend
+        // (see settleWrapper).
         stackMode = 'stack-enter';
-        renderKept = [fromEntry];
+        renderKept = keepRecent([fromEntry, ...stackEntriesRef.current], KEEP_DEPTH);
         renderLeaving = null;
         renderCurrent = freshEntry();
         fresh = true;

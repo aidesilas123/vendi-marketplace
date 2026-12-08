@@ -16,7 +16,7 @@ import { ImageUploader } from '@/shared/ImageUploader/ImageUploader';
 import { ProductCard } from '@/shared/Card/ProductCard';
 import { Badge } from '@/shared/Badge/Badge';
 import { PullSpinner } from '@/shared/Loaders/PullSpinner';
-import { SellerGridSkeleton } from '@/shared/Skeleton/RouteSkeleton';
+import { SellerSkeleton, SellerGridSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 import { submitProductAction } from './actions';
 import { supabase } from '@/lib/supabase';
@@ -632,6 +632,16 @@ export default function SellerDashboard() {
   // Spinner only when this tab has nothing cached yet
   const isLoadingProducts =
     activeTab !== 'Post Item' && userId !== null && listings === undefined && !listingsError;
+
+  // Tracks whether any listings tab has ever shown content. The first
+  // load (nothing shown yet) renders the full SellerSkeleton so the
+  // navigation skeleton and the page skeleton are one shape; switching
+  // to a tab that hasn't loaded yet keeps the real header/tabs/KPIs and
+  // only the grid skeleton.
+  const hasShownListingsRef = useRef(false);
+  useEffect(() => {
+    if (listings !== undefined) hasShownListingsRef.current = true;
+  }, [listings]);
 
   // After any write: quietly refetch every listings tab that has been opened
   const refreshListings = () =>
@@ -1280,6 +1290,15 @@ export default function SellerDashboard() {
   /* --------------------------------- render ------------------------------------ */
 
   const pendingCopy = pendingAction ? CONFIRM_COPY[pendingAction.type] : null;
+
+  // Single skeleton on first load: render the same full SellerSkeleton
+  // the navigation shows (RouteSkeleton), instead of the real header,
+  // tabs and KPIs plus a grid-only skeleton. Two different loading looks
+  // in a row read as a double skeleton.
+  if (isLoadingProducts && !hasShownListingsRef.current) {
+    return <SellerSkeleton />;
+  }
+
   return (
     <div className="w-full pb-10">
 

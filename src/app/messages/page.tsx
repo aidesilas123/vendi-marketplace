@@ -12,7 +12,7 @@ import { getCachedInbox, putCachedInbox } from '@/lib/localCache';
 import { Avatar } from '@/shared/Avatar';
 import IonIcon from '@/shared/Icon/Icon';
 import { PullSpinner } from '@/shared/Loaders/PullSpinner';
-import { MessagesRowsSkeleton } from '@/shared/Skeleton/RouteSkeleton';
+import { MessagesSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 import { useSessionUserId } from '@/features/wallet/useWallet';
 import { Badge } from '@/shared/Badge/Badge';
@@ -827,6 +827,14 @@ export default function MessagesList() {
     setViewingImages([image]);
   }, []);
 
+  // Single skeleton: while the inbox loads, render the same full
+  // MessagesSkeleton the navigation shows (RouteSkeleton), instead of the
+  // real header/search/pills plus a rows-only skeleton. Two different
+  // loading looks in a row read as a double skeleton. isLoading is only
+  // true on the first load (no cached inbox); filtering is local, so this
+  // never hides the header while the user is filtering.
+  if (userId === undefined || isLoading) return <MessagesSkeleton />;
+
   // No pt-safe on the root: the app shell already pads the status bar.
   return (
     <div className="min-h-screen bg-gray-50 dark:bg-background text-gray-900 dark:text-white pb-24 -mx-4 md:-mx-8">
@@ -896,14 +904,7 @@ export default function MessagesList() {
           </div>,
           document.body
         )}
-        {userId === undefined || isLoading ? (
-          <>
-            {/* Rows only: the sticky header (title, search, filter pills)
-                stays visible above, so the full MessagesSkeleton would
-                duplicate its search/pills. */}
-            <MessagesRowsSkeleton />
-          </>
-        ) : error && !chats ? (
+        {error && !chats ? (
           <div className="flex flex-col items-center justify-center pt-24 px-6 text-center">
             <p className="text-[15px] font-semibold text-gray-900 dark:text-white">
               Couldn't load chats
