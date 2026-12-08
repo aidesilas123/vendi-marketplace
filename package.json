@@ -1,7 +1,7 @@
 {
   "_path": "package.json",
   "name": "campus-marketplace",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "private": true,
   "scripts": {
     "dev": "next dev",
@@ -29,8 +29,6 @@
     "@capgo/capacitor-social-login": "^8.5.0",
     "@capgo/capacitor-updater": "^8.54.2",
     "@google/generative-ai": "^0.24.1",
-    "@ionic/react": "^8.8.11",
-    "@ionic/react-router": "^8.8.11",
     "@supabase/supabase-js": "^2.108.2",
     "capacitor-voice-recorder": "^7.0.6",
     "ionicons": "^8.0.13",

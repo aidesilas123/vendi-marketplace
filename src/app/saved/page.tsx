@@ -6,9 +6,9 @@ import useSWR from 'swr';
 import { supabase } from '@/lib/supabase';
 import { EmptyState } from '@/shared/EmptyState';
 import { BuyerProductCard } from '@/shared/Card/BuyerProductCard';
-import { IonIcon } from '@ionic/react';
+import IonIcon from '@/shared/Icon/Icon';
 import { chevronBackOutline, bookmarkOutline } from 'ionicons/icons';
-import { SavedSkeleton } from '@/shared/Skeleton/RouteSkeleton';
+import { PullSpinner } from '@/shared/Loaders/PullSpinner';
 import { useScrollRestore } from '@/shared/hooks/useScrollRestore';
 import { Toast, useToast } from '@/shared/Toast/Toast';
 import { useSavedIds } from '@/shared/hooks/useSavedIds';
@@ -152,8 +152,9 @@ export default function SavedItemsPage() {
 
   if (isLoading) {
     return (
-      <div className="w-full min-h-screen bg-background">
-        <SavedSkeleton />
+      <div className="w-full min-h-screen bg-background flex flex-col items-center justify-center gap-4">
+        <PullSpinner spinning size={36} />
+        <p className="text-sm font-medium text-muted-foreground">Loading saved items…</p>
       </div>
     );
   }

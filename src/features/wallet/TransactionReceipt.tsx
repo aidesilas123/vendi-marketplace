@@ -10,7 +10,7 @@
 // The shared image is drawn by receiptImage.ts so it always looks the same, in either theme.
 
 import React, { useState } from 'react';
-import { IonIcon } from '@ionic/react';
+import IonIcon from '@/shared/Icon/Icon';
 import { checkmarkOutline, closeOutline, timeOutline, shareSocialOutline } from 'ionicons/icons';
 import { FullScreenPage } from './FullScreenPage';
 import { shareReceiptImage } from './receiptImage';

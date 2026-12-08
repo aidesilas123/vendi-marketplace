@@ -17,7 +17,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { IonIcon } from '@ionic/react';
+import IonIcon from '@/shared/Icon/Icon';
 import {
   eyeOutline,
   eyeOffOutline,
@@ -33,8 +33,7 @@ import { showGlobalToast } from '@/shared/Toast/Toast';
 import { useWallet } from './useWallet';
 import { callEdge, friendlyError } from './walletApi';
 import { formatNaira, type WalletTx } from './txUtils';
-import { TransactionList } from './TransactionList';
-import { WalletBalanceSkeleton, WalletTxSkeleton } from '@/shared/Skeleton/RouteSkeleton';
+import { TransactionList, TransactionListSkeleton } from './TransactionList';
 import AllTransactionsPage from './AllTransactionsPage';
 import WithdrawPage from './WithdrawPage';
 import TransactionReceiptPage from './TransactionReceipt';
@@ -558,7 +557,7 @@ export default function WalletDashboard() {
 
           {/* ------------------------------ Balance ------------------------------ */}
           {showSkeleton ? (
-            <WalletBalanceSkeleton />
+            <div className="h-48 animate-pulse rounded-3xl bg-orange-50 dark:bg-orange-500/10" />
           ) : hasError ? (
             <div className="rounded-3xl bg-orange-50 px-6 py-12 text-center dark:bg-orange-500/10">
               <p className="text-base font-bold">We couldn&apos;t load your wallet</p>
@@ -670,7 +669,7 @@ export default function WalletDashboard() {
             </div>
             <div className="mt-2">
               {showSkeleton ? (
-                <WalletTxSkeleton />
+                <TransactionListSkeleton />
               ) : hasError ? (
                 <p className="text-center py-6 text-xs text-gray-400">Could not load transactions</p>
               ) : (

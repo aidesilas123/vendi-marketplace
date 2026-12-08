@@ -1,7 +1,7 @@
 // src/shared/Checkout/PinPadModal.tsx
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { IonIcon } from '@ionic/react';
+import IonIcon from '@/shared/Icon/Icon';
 import { closeOutline, backspaceOutline } from 'ionicons/icons';
 
 interface PinPadModalProps {

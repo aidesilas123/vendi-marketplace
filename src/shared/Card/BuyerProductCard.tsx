@@ -7,7 +7,7 @@ import { useRouter } from 'next/navigation';
 import { Avatar } from '@/shared/Avatar';
 import { Badge } from '@/shared/Badge';
 import { Skeleton } from '@/shared/Skeleton/Skeleton';
-import { IonIcon } from '@ionic/react';
+import IonIcon from '@/shared/Icon/Icon';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
 import { calcFees, naira } from '@/lib/pricing';
 import { getUniversityShortName, normalizeUniversityId } from '@/constants/universities';

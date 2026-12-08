@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useRef, DragEvent as ReactDragEvent } from 'react';
-import { IonIcon } from '@ionic/react';
+import IonIcon from '@/shared/Icon/Icon';
 import { cloudUploadOutline, closeCircle, star } from 'ionicons/icons';
 import { Skeleton } from '@/shared/Skeleton/Skeleton';
 import { uploadMedia } from '@/lib/uploadMedia';

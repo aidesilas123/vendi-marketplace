@@ -21,7 +21,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { IonIcon } from '@ionic/react';
+import IonIcon from '@/shared/Icon/Icon';
 import { checkmarkCircle, alertCircle, informationCircle } from 'ionicons/icons';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
 

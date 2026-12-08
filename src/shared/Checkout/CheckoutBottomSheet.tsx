@@ -1,7 +1,7 @@
 // src/shared/Checkout/CheckoutBottomSheet.tsx
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { IonIcon } from '@ionic/react';
+import IonIcon from '@/shared/Icon/Icon';
 import { closeOutline, shieldCheckmarkOutline } from 'ionicons/icons';
 
 interface CheckoutBottomSheetProps {

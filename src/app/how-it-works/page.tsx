@@ -5,7 +5,7 @@ import React, { useState, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { safeBack } from '@/shared/safeBack';
 import { Button } from '@/shared/Button';
-import { IonIcon } from '@ionic/react';
+import IonIcon from '@/shared/Icon/Icon';
 import {
   chevronBackOutline,
   searchOutline,

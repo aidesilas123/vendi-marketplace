@@ -1,23 +1,20 @@
 // src/app/layout.tsx
 import type { Metadata } from "next";
-import IonicProvider from "./providers";
+import AppProviders from "./providers";
 import { NetworkListener } from "@/shared/Modal/NetworkListener";
-import { AppShell } from "@/shared/Navigation/AppShell"; 
+import { AppShell } from "@/shared/Navigation/AppShell";
 import { StatusBarManager } from "@/shared/StatusBarManager";
 import { HardwareBackButton } from "@/shared/HardwareBackButton";
 import { PageTransition } from "@/shared/PageTransition";
 import { GlobalToastHost } from "@/shared/Toast/Toast";
 
-// 1. Core Ionic styles for web components (optional typography.css removed to prevent overriding Tailwind utility classes)
-import '@ionic/react/css/core.css';
-import '@ionic/react/css/structure.css';
-
 import "./globals.css";
 import type { Viewport } from "next";
-import { CapacitorUpdater } from '@capgo/capacitor-updater';
 
-// Confirm this bundle started successfully so Capgo can keep it instead of rolling back to the previous bundle.
-CapacitorUpdater.notifyAppReady();
+// NOTE: no static CapacitorUpdater import here. The updater SDK is loaded on
+// demand in AppShell (dynamic import) so it stays out of the first chunk;
+// a static import here used to pull it into the initial load. Capgo still
+// gets its ready signal from AppShell after mount.
 
 export const viewport: Viewport = {
   width: "device-width",
@@ -46,12 +43,12 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <HardwareBackButton />
         <StatusBarManager />
         <NetworkListener />
-        <IonicProvider>
+        <AppProviders>
           {/* We wrap the entire application in the AppShell here */}
           <AppShell>
             <PageTransition>{children}</PageTransition>
           </AppShell>
-        </IonicProvider>
+        </AppProviders>
         {/* One toast host for the whole app. It portals to <body>, so it stays pinned to the
             bottom of the screen and survives route changes (e.g. toast, then navigate). */}
         <GlobalToastHost />

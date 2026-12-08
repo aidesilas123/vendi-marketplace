@@ -1,7 +1,8 @@
 "use client";
+// src/features/auth/AuthScreen.tsx
 
 import { useState } from 'react';
-import { IonContent, IonSpinner, IonIcon } from '@ionic/react';
+import IonIcon from '../../shared/Icon/Icon';
 import { moonOutline, sunnyOutline } from 'ionicons/icons';
 import { supabase } from '../../lib/supabase';
 import { useInstitutions } from '../../shared/hooks/useInstitutions';
@@ -82,7 +83,7 @@ export default function AuthScreen() {
   const inputClasses = "w-full bg-white dark:bg-[#171717] border border-gray-200 dark:border-gray-800 text-gray-900 dark:text-white px-5 py-4 rounded-2xl outline-none focus:border-orange-500 transition-colors shadow-sm";
 
   return (
-    <IonContent className="bg-gray-50 dark:bg-background">
+    <div className="bg-gray-50 dark:bg-background">
       <div className="relative flex flex-col justify-center items-center min-h-full px-6 py-12 bg-gray-50 dark:bg-background transition-colors duration-300">
         
         {/* Theme Toggle Button */}
@@ -142,7 +143,7 @@ export default function AuthScreen() {
           </div>
 
           <button type="submit" disabled={loading} className="w-full bg-orange-500 hover:bg-orange-600 text-white font-black text-xl py-5 rounded-[2rem] mt-8 transition-all shadow-xl flex justify-center items-center disabled:opacity-70">
-            {loading ? <IonSpinner name="crescent" color="light" /> : (isLogin ? 'Sign In' : 'Create Account')}
+            {loading ? <span className="inline-block h-6 w-6 animate-spin rounded-full border-2 border-white/40 border-t-white" aria-hidden="true" /> : (isLogin ? 'Sign In' : 'Create Account')}
           </button>
         </form>
 
@@ -150,6 +151,6 @@ export default function AuthScreen() {
           {isLogin ? "Don't have an account? Sign Up" : "Already have an account? Sign In"}
         </button>
       </div>
-    </IonContent>
+    </div>
   );
 }

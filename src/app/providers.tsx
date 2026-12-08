@@ -1,6 +1,6 @@
 "use client";
+// src/app/providers.tsx
 
-import { setupIonicReact } from '@ionic/react';
 import { useEffect } from 'react';
 import { ThemeProvider } from 'next-themes';
 import { SWRConfig } from 'swr';
@@ -31,11 +31,7 @@ function ReconnectRevalidator() {
   return null;
 }
 
-export default function IonicProvider({ children }: { children: React.ReactNode }) {
-  useEffect(() => {
-    setupIonicReact({ mode: 'md' });
-  }, []);
-
+export default function AppProviders({ children }: { children: React.ReactNode }) {
   return (
     <SWRConfig
       value={{

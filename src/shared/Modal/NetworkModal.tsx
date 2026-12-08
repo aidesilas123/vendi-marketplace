@@ -2,7 +2,7 @@
 "use client";
 
 import React, { useState, useEffect } from 'react';
-import { IonIcon } from '@ionic/react';
+import IonIcon from '@/shared/Icon/Icon';
 import { cloudOfflineOutline, refreshOutline } from 'ionicons/icons';
 import { Modal } from './Modal';
 import { Button } from '../Button/Button';

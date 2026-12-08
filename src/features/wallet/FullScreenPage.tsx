@@ -12,7 +12,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { IonIcon } from '@ionic/react';
+import IonIcon from '@/shared/Icon/Icon';
 import { arrowBackOutline } from 'ionicons/icons';
 import { PullToRefresh } from '@/shared/PullToRefresh/PullToRefresh';
 

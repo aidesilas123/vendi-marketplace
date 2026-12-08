@@ -4,7 +4,7 @@
 // Flat rows: no card background, no borders. Font sizes and row spacing are the constants below.
 
 import React from 'react';
-import { IonIcon } from '@ionic/react';
+import IonIcon from '@/shared/Icon/Icon';
 import { arrowDownOutline, arrowUpOutline, receiptOutline } from 'ionicons/icons';
 import {
   formatNaira,

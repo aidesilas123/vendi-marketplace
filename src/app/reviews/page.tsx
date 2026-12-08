@@ -7,14 +7,14 @@ import useSWR from 'swr';
 import { supabase } from '@/lib/supabase';
 import { Avatar } from '@/shared/Avatar';
 import { EmptyState } from '@/shared/EmptyState';
-import { IonIcon } from '@ionic/react';
+import IonIcon from '@/shared/Icon/Icon';
 import {
   chevronBackOutline,
   star,
   starHalfOutline,
   chatbubblesOutline
 } from 'ionicons/icons';
-import { ReviewsSkeleton } from '@/shared/Skeleton/RouteSkeleton';
+import { PullSpinner } from '@/shared/Loaders/PullSpinner';
 import { safeBack } from '@/shared/safeBack';
 
 type Review = {
@@ -130,8 +130,9 @@ export default function MyReviewsPage() {
 
   if (isLoading) {
     return (
-      <div className="w-full min-h-screen bg-background">
-        <ReviewsSkeleton />
+      <div className="w-full min-h-screen bg-background flex flex-col items-center justify-center gap-4">
+        <PullSpinner spinning size={36} />
+        <p className="text-sm font-medium text-muted-foreground">Loading reviews…</p>
       </div>
     );
   }

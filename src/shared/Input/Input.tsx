@@ -1,5 +1,5 @@
 import React from 'react';
-import { IonIcon } from '@ionic/react';
+import IonIcon from '@/shared/Icon/Icon';
 
 interface InputProps extends React.InputHTMLAttributes<HTMLInputElement> {
   label?: string;

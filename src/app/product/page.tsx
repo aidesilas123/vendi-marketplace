@@ -16,13 +16,12 @@ import { BuyerProductCard } from '@/shared/Card/BuyerProductCard';
 import { Avatar } from '@/shared/Avatar';
 import { Badge } from '@/shared/Badge';
 import { Skeleton } from '@/shared/Skeleton/Skeleton';
-import { ProductSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { Button } from '@/shared/Button';
 import { ImageViewer } from '@/shared/ImageViewer/ImageViewer';
 import { EscrowBreakdown } from '@/shared/Checkout/EscrowBreakdown';
 import { Toast, useToast } from '@/shared/Toast/Toast';
 import { useScrollRestore } from '@/shared/hooks/useScrollRestore';
-import { IonIcon } from '@ionic/react';
+import IonIcon from '@/shared/Icon/Icon';
 import {
   chevronBackOutline, shareOutline, eyeOutline, bookmarkOutline, bookmark, shieldCheckmarkOutline, star, starOutline,
   schoolOutline, locationOutline, timeOutline, sendOutline, expandOutline, imageOutline, flagOutline,
@@ -1005,7 +1004,33 @@ export default function ProductDetails() {
   } else if (isLoading || !product) {
     content = (
       <div className="mx-auto w-full max-w-2xl px-4 pt-10 md:px-0 pb-10">
-        <ProductSkeleton />
+        {/* Image & Title */}
+        <Skeleton className="mb-6 aspect-[4/3] w-full rounded-3xl" />
+        <Skeleton className="mb-3 h-8 w-3/4 rounded-full" />
+        <Skeleton className="mb-6 h-10 w-1/3 rounded-full" />
+
+        {/* Badges */}
+        <div className="mb-6 flex gap-4 border-b border-gray-100 pb-5 dark:border-gray-800">
+          <Skeleton className="h-4 w-20 rounded-full" />
+          <Skeleton className="h-4 w-24 rounded-full" />
+          <Skeleton className="h-4 w-20 rounded-full" />
+        </div>
+
+        {/* Description */}
+        <Skeleton className="mb-8 h-32 w-full rounded-2xl" />
+
+        {/* Seller Skeleton */}
+        <div className="border-t border-gray-100 py-6 dark:border-gray-800">
+          <Skeleton className="mb-4 h-3 w-24 rounded-full" />
+          <div className="mb-6 flex items-center gap-3">
+            <Skeleton className="h-12 w-12 rounded-full" />
+            <div className="flex flex-col gap-2">
+              <Skeleton className="h-4 w-32 rounded-full" />
+              <Skeleton className="h-3 w-24 rounded-full" />
+            </div>
+          </div>
+          <Skeleton className="h-20 w-full rounded-2xl" />
+        </div>
       </div>
     );
   } else {
