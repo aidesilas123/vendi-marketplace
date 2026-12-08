@@ -9,7 +9,7 @@ import { useInstitutions } from '@/shared/hooks/useInstitutions';
 import { BuyerProductCard } from '@/shared/Card/BuyerProductCard';
 import { ProductCard } from '@/shared/Card/ProductCard';
 import { Badge } from '@/shared/Badge';
-import { Skeleton } from '@/shared/Skeleton/Skeleton';
+import { ProfileSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { Button } from '@/shared/Button';
 import { Modal } from '@/shared/Modal/Modal';
 import { Toast, useToast } from '@/shared/Toast/Toast';
@@ -219,64 +219,20 @@ export default function ProfilePage() {
     }
   };
 
-  /* --- Redirect spinner --- */
+  /* --- Redirect: same skeleton as the loading branch --- */
   if (isRedirecting) {
     return (
-      <div className="min-h-screen w-full bg-background flex items-center justify-center">
-        <div className="flex flex-col items-center">
-          <div className="w-12 h-12 border-4 border-muted border-t-orange-500 rounded-full animate-spin mb-4"></div>
-          <p className="text-muted-foreground font-bold text-sm uppercase tracking-widest animate-pulse">
-            Loading Profile...
-          </p>
-        </div>
+      <div className="w-full min-h-screen bg-background">
+        <ProfileSkeleton />
       </div>
     );
   }
 
-  /* --- Vivid granular skeleton mirroring the real layout --- */
+  /* --- Skeleton mirroring the real layout --- */
   if (isLoading) {
     return (
       <div className="w-full min-h-screen bg-background">
-        <div className="sticky top-0 z-50 w-full bg-background">
-          <div className="flex items-center justify-between px-4 py-3">
-            <Skeleton className="w-10 h-10 rounded-full" />
-            <Skeleton className="w-28 h-4 rounded-full" />
-            <Skeleton className="w-10 h-10 rounded-full" />
-          </div>
-        </div>
-        <div className="max-w-2xl mx-auto w-full px-4 pt-6 flex flex-col items-center gap-4">
-          <Skeleton className="w-24 h-24 rounded-full" />
-          <Skeleton className="w-44 h-7 rounded-full" />
-          <Skeleton className="w-28 h-4 rounded-full" />
-          <Skeleton className="w-52 h-4 rounded-full" />
-          <Skeleton className="w-36 h-4 rounded-full" />
-          <div className="w-full space-y-2 pt-2">
-            <Skeleton className="w-16 h-3 rounded-full" />
-            <Skeleton className="w-full h-4 rounded-full" />
-            <Skeleton className="w-3/4 h-4 rounded-full" />
-          </div>
-          <div className="w-full flex gap-3">
-            <Skeleton className="h-10 flex-1 rounded-full" />
-            <Skeleton className="h-10 flex-1 rounded-full" />
-          </div>
-          <div className="w-full flex justify-between py-4">
-            {[0, 1, 2, 3, 4].map(i => (
-              <div key={i} className="flex-1 flex flex-col items-center gap-2">
-                <Skeleton className="w-12 h-3 rounded-full" />
-                <Skeleton className="w-8 h-6 rounded-full" />
-              </div>
-            ))}
-          </div>
-          <div className="w-full flex gap-2">
-            <Skeleton className="w-28 h-9 rounded-full" />
-            <Skeleton className="w-28 h-9 rounded-full" />
-          </div>
-          <div className="w-full grid grid-cols-2 gap-3 pb-10">
-            {[0, 1, 2, 3].map(i => (
-              <Skeleton key={i} className="w-full aspect-square rounded-3xl" />
-            ))}
-          </div>
-        </div>
+        <ProfileSkeleton />
       </div>
     );
   }

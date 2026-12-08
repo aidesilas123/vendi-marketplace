@@ -25,7 +25,7 @@ import { Skeleton } from '@/shared/Skeleton/Skeleton';
 import IonIcon from '@/shared/Icon/Icon';
 import { DisputeStatus } from './DisputeStatus';
 import { showGlobalToast } from '@/shared/Toast/Toast';
-import { PullSpinner } from '@/shared/Loaders/PullSpinner';
+import { DisputeSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import {
   chevronBackOutline,
   shieldCheckmarkOutline,
@@ -441,9 +441,8 @@ export default function DisputePage() {
 
   if (isLoading || detail === undefined) {
     return (
-      <div className="w-full min-h-screen bg-background flex flex-col items-center justify-center gap-4">
-        <PullSpinner spinning size={36} />
-        <p className="text-sm font-medium text-muted-foreground">Loading dispute…</p>
+      <div className="w-full min-h-screen bg-background">
+        <DisputeSkeleton />
       </div>
     );
   }

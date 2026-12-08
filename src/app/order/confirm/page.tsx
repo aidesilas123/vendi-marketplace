@@ -9,7 +9,7 @@ import useSWR from 'swr';
 import { keys, fetchAuthUser, refreshAfterOrderWrite } from '@/lib/swr-orders';
 import { supabase } from '@/lib/supabase';
 import { Button } from '@/shared/Button';
-import { Skeleton } from '@/shared/Skeleton/Skeleton';
+import { OrderConfirmSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import IonIcon from '@/shared/Icon/Icon';
 import { chevronBackOutline, shieldCheckmarkOutline, timeOutline, chatbubbleEllipsesOutline } from 'ionicons/icons';
 
@@ -140,19 +140,8 @@ export default function ConfirmReceiptPage() {
 
   if (showSkeleton) {
     return (
-      <div className="w-full min-h-screen bg-gray-50 dark:bg-background pb-32 animate-pulse">
-        <header className="sticky top-0 left-0 right-0 z-50 w-full bg-gray-50 dark:bg-background">
-          <div className="flex w-full items-center px-3 h-12">
-            <Skeleton className="w-8 h-8 !rounded-full" />
-            <Skeleton className="w-32 h-3 ml-3 !rounded-md" />
-          </div>
-        </header>
-        <div className="max-w-2xl mx-auto px-4 mt-8 space-y-8 flex flex-col items-center">
-          <Skeleton className="w-20 h-20 !rounded-full" />
-          <Skeleton className="w-3/4 h-6 !rounded-md" />
-          <Skeleton className="w-full h-24 !rounded-2xl" />
-          <Skeleton className="w-full h-16 !rounded-2xl mt-4" />
-        </div>
+      <div className="w-full min-h-screen bg-gray-50 dark:bg-background">
+        <OrderConfirmSkeleton />
       </div>
     );
   }

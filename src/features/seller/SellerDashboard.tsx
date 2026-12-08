@@ -16,6 +16,7 @@ import { ImageUploader } from '@/shared/ImageUploader/ImageUploader';
 import { ProductCard } from '@/shared/Card/ProductCard';
 import { Badge } from '@/shared/Badge/Badge';
 import { PullSpinner } from '@/shared/Loaders/PullSpinner';
+import { SellerGridSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 import { submitProductAction } from './actions';
 import { supabase } from '@/lib/supabase';
@@ -1909,9 +1910,14 @@ export default function SellerDashboard() {
               </div>
             )}
             {isLoadingProducts ? (
-              <div className="flex items-center justify-center py-20 animate-in fade-in">
-                <PullSpinner spinning size={32} />
-              </div>
+              <>
+                {/* Grid only: the sticky header, tabs row and KPI overview
+                    stay visible above, so the full SellerSkeleton would
+                    duplicate them. */}
+                <div className="animate-in fade-in">
+                  <SellerGridSkeleton />
+                </div>
+              </>
             ) : listingsError && listings === undefined ? (
               <div className="flex flex-col items-center justify-center py-20 text-center gap-4 animate-in fade-in">
                 <p className="text-gray-500">We couldn&apos;t load your listings.</p>

@@ -11,7 +11,7 @@ import {
   lockClosedOutline,
   imageOutline,
 } from 'ionicons/icons';
-import { PullSpinner } from '@/shared/Loaders/PullSpinner';
+import { DisputesSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { useScrollRestore } from '@/shared/hooks/useScrollRestore';
 import { safeBack } from '@/shared/safeBack';
 
@@ -211,9 +211,8 @@ export default function DisputesPage() {
 
   if (isLoading) {
     return (
-      <div className="w-full min-h-screen bg-background flex flex-col items-center justify-center gap-4">
-        <PullSpinner spinning size={36} />
-        <p className="text-sm font-medium text-muted-foreground">Loading disputes…</p>
+      <div className="w-full min-h-screen bg-background">
+        <DisputesSkeleton />
       </div>
     );
   }

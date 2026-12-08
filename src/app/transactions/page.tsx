@@ -13,6 +13,7 @@ import { BuyerProductCard } from '@/shared/Card/BuyerProductCard';
 import { TransactionCard } from '@/shared/Card/TransactionCard';
 import { EmptyState } from '@/shared/EmptyState/EmptyState';
 import { PullSpinner } from '@/shared/Loaders/PullSpinner';
+import { TransactionsRowsSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { useRubberBand } from '@/shared/hooks/useRubberBand';
 import { effectiveTxStatus } from '@/lib/txStatus';
 
@@ -424,9 +425,8 @@ export default function TransactionsPage() {
           className={`max-w-2xl mx-auto w-full transition-opacity duration-200 ease-out ${isSwitchingTab ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
         >
           {isLoading ? (
-            <div className="flex flex-col items-center justify-center pt-24 gap-3">
-              <PullSpinner spinning size={32} />
-              <p className="text-sm font-medium text-gray-400">Loading activity…</p>
+            <div className="pt-3">
+              <TransactionsRowsSkeleton />
             </div>
           ) : (
             <div 

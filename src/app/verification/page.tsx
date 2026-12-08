@@ -13,6 +13,7 @@ import { PullSpinner } from '@/shared/Loaders/PullSpinner';
 import { ImageViewer } from '@/shared/ImageViewer/ImageViewer';
 import { GalleryPicker } from '@/app/chats/components/GalleryPicker';
 import { Skeleton } from '@/shared/Skeleton/Skeleton';
+import { VerificationSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { registerBackHandler } from '@/shared/HardwareBackButton';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 import { uploadMedia } from '@/lib/uploadMedia';
@@ -714,12 +715,11 @@ export default function VerificationPage() {
     await submitWithWallet(completedPin);
   };
 
-  /* ---------------- Loading: shared spinner, no white flash ---------------- */
+  /* ---------------- Loading: shared skeleton, no white flash ---------------- */
   if (isLoading) {
     return (
-      <div className="w-full min-h-screen bg-background flex flex-col items-center justify-center gap-4">
-        <PullSpinner spinning size={36} />
-        <p className="text-sm font-medium text-muted-foreground">Loading verification…</p>
+      <div className="w-full min-h-screen bg-background">
+        <VerificationSkeleton />
       </div>
     );
   }

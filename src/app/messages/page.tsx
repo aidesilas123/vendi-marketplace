@@ -12,6 +12,7 @@ import { getCachedInbox, putCachedInbox } from '@/lib/localCache';
 import { Avatar } from '@/shared/Avatar';
 import IonIcon from '@/shared/Icon/Icon';
 import { PullSpinner } from '@/shared/Loaders/PullSpinner';
+import { MessagesRowsSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 import { useSessionUserId } from '@/features/wallet/useWallet';
 import { Badge } from '@/shared/Badge/Badge';
@@ -896,10 +897,12 @@ export default function MessagesList() {
           document.body
         )}
         {userId === undefined || isLoading ? (
-          <div className="flex flex-col items-center justify-center pt-24 gap-3">
-            <PullSpinner spinning size={32} />
-            <p className="text-sm font-medium text-gray-400">Loading chats…</p>
-          </div>
+          <>
+            {/* Rows only: the sticky header (title, search, filter pills)
+                stays visible above, so the full MessagesSkeleton would
+                duplicate its search/pills. */}
+            <MessagesRowsSkeleton />
+          </>
         ) : error && !chats ? (
           <div className="flex flex-col items-center justify-center pt-24 px-6 text-center">
             <p className="text-[15px] font-semibold text-gray-900 dark:text-white">

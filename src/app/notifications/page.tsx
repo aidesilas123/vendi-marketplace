@@ -7,7 +7,7 @@ import useSWR, { mutate as globalMutate } from 'swr';
 import { supabase } from '@/lib/supabase';
 import { safeBack } from '@/shared/safeBack';
 import { PullToRefresh } from '@/shared/PullToRefresh/PullToRefresh';
-import { PullSpinner } from '@/shared/Loaders/PullSpinner';
+import { NotificationsSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { useToast, Toast } from '@/shared/Toast/Toast';
 import IonIcon from '@/shared/Icon/Icon';
 import {
@@ -135,9 +135,8 @@ export default function NotificationsPage() {
 
   if (isLoading || data === undefined) {
     return (
-      <div className="min-h-screen bg-gray-50 dark:bg-background flex flex-col items-center justify-center gap-3">
-        <PullSpinner spinning size={36} />
-        <p className="text-sm font-bold text-gray-500">Loading notifications…</p>
+      <div className="min-h-screen bg-gray-50 dark:bg-background">
+        <NotificationsSkeleton />
       </div>
     );
   }

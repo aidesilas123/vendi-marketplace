@@ -5,6 +5,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { supabase } from '@/lib/supabase';
+import { ResetPasswordSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { Button } from '@/shared/Button';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 import IonIcon from '@/shared/Icon/Icon';
@@ -98,7 +99,7 @@ export default function ResetPasswordPage() {
 
       <div className="max-w-md w-full m-auto flex flex-col pb-20">
         {checking ? (
-          <p className="text-center text-sm font-bold text-gray-500 py-20">Checking your reset link...</p>
+          <ResetPasswordSkeleton />
         ) : !hasSession ? (
           <div className="text-center">
             <IonIcon icon={alertCircleOutline} className="text-6xl text-red-500 mb-6 mx-auto" />

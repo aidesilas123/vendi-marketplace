@@ -7,6 +7,7 @@ import { useTheme } from 'next-themes';
 import useSWR from 'swr';
 import { supabase } from '@/lib/supabase';
 import { safeBack } from '@/shared/safeBack';
+import { SettingsSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { Button } from '@/shared/Button';
 import { Modal } from '@/shared/Modal/Modal';
 import { ToggleSwitch } from '@/shared/ToggleSwitch';
@@ -141,7 +142,7 @@ export default function SettingsPage() {
     setShowCacheModal(true);
   };
 
-  if (!mounted) return null;
+  if (!mounted) return <SettingsSkeleton />;
 
   const sectionTitle =
     'text-[12px] font-black text-gray-500 dark:text-gray-400 uppercase tracking-widest px-2 mb-2 mt-10 first:mt-2';

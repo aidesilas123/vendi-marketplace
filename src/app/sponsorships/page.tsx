@@ -13,7 +13,7 @@ import { supabase } from '@/lib/supabase';
 import { naira } from '@/lib/pricing';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 import { payWithFlutterwave } from '@/lib/flutterwave';
-import { PullSpinner } from '@/shared/Loaders/PullSpinner';
+import { SponsorshipListSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { Modal } from '@/shared/Modal/Modal';
 import { PinPadModal } from '@/shared/Checkout/PinPadModal';
 import { IonIcon } from '@/shared/Icon/Icon';
@@ -458,10 +458,7 @@ export default function SponsorshipsPage() {
         </p>
 
         {listingsLoading ? (
-          <div className="flex flex-col items-center justify-center gap-4 py-16">
-            <PullSpinner spinning size={36} />
-            <p className="text-sm font-medium text-muted-foreground">Loading your listings…</p>
-          </div>
+          <SponsorshipListSkeleton />
         ) : error ? (
           <div className="text-center py-16">
             <p className="text-sm font-bold mb-4">Could not load your listings.</p>

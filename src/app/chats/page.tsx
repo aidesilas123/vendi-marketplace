@@ -13,9 +13,10 @@
      deletes write through `updateMessages()` (mutate with revalidate:false).
      Temp→saved transitions drop the temp and append the saved row with an
      id-dedup guard against the realtime INSERT echo.
-  2. PULLSPINNER LOADING OVERLAY
-     While the session or history is loading, a full-screen overlay shows
-     the shared PullSpinner ("Loading chat…") — same spinner as the inbox.
+  2. SKELETON LOADING STATE
+     While the session or history is loading, bubble skeleton shapes show
+     at the top of the feed; the Suspense fallback renders the shared
+     ChatRoomSkeleton — same skeleton as the in-room opening state.
   3. SECURITY NOTICE — BRAND-NEW CHATS ONLY
      The "Security Notice" pill + escrow warning now render only when
      `messages.length === 0` (and history finished loading). Any message
@@ -84,6 +85,7 @@ import { Avatar } from '@/shared/Avatar';
 import { Badge } from '@/shared/Badge';
 import IonIcon from '@/shared/Icon/Icon';
 import { PullSpinner } from '@/shared/Loaders/PullSpinner';
+import { ChatBubblesSkeleton, ChatRoomSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { PullToRefresh, type PullToRefreshHandle } from '@/shared/PullToRefresh/PullToRefresh';
 import dynamic from 'next/dynamic';
 
@@ -1479,7 +1481,7 @@ function DealRoomChat() {
     return () => clearTimeout(id);
   }, [txRef]);
 
-  // Open loader: when a chat is opened, show "Loading chat..." once
+  // Open loader: when a chat is opened, show bubble skeleton shapes once
   // while the conversation loads. On a slow network the messages take
   // seconds to arrive, and without this the room shows the empty
   // (Security Notice) state, which reads as a failed load. SWR's
@@ -3452,16 +3454,13 @@ function DealRoomChat() {
         bgClassName="bg-transparent"
         contentClassName="px-3 sm:px-4 py-6 space-y-4 scrollbar-hide relative"
       >
-        {/* TOP LOADER — back by request: while the conversation is still
-            loading and there is nothing to show yet, a small loader sits
-            at the TOP of the feed (under the header), not in the centre.
-            It disappears the moment the first message renders. */}
-        {isOpening && messages.length === 0 && (
-          <div className="flex items-center justify-center gap-2 pt-4 pb-2">
-            <PullSpinner spinning size={20} />
-            <span className="text-xs font-bold text-gray-500 dark:text-gray-400">Loading chat...</span>
-          </div>
-        )}
+        {/* TOP LOADER — while the conversation is still loading and there
+            is nothing to show yet, bubble skeleton shapes sit at the TOP
+            of the feed (under the header), not in the centre. They
+            disappear the moment the first message renders. Bubbles only:
+            the room header and composer stay mounted outside the feed,
+            so the full ChatRoomSkeleton would duplicate them here. */}
+        {isOpening && messages.length === 0 && <ChatBubblesSkeleton />}
         {/* Security notice + escrow warning: brand-new chats only.
             Hidden the moment any message exists in the conversation.
             Admin threads have no escrow, so the warning never shows there. */}
@@ -3628,6 +3627,10 @@ function DealRoomChat() {
 }
 
 function DealRoomSkeleton() {
+  // Same shared skeleton the room shows while opening, so the Suspense
+  // fallback and the in-room loading state are one shape. The chat
+  // background + watermark stay; ChatRoomSkeleton's own header replaces
+  // the hand-rolled pulse header that was here.
   return (
     <div className="relative flex flex-col w-full h-[calc(100dvh-var(--sat)-var(--sab))] bg-[#e5ddd5] dark:bg-[#121212] overflow-hidden">
       <div
@@ -3638,31 +3641,8 @@ function DealRoomSkeleton() {
           backgroundSize: '110px 110px',
         }}
       />
-      <div className="flex-shrink-0 w-full bg-white dark:bg-black border-b border-gray-200 dark:border-gray-800/60 shadow-sm z-50">
-        <div className="flex items-center justify-between px-2 pt-1 pb-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <div className="!p-2 -ml-1 text-gray-900 dark:text-white flex-shrink-0">
-              <IonIcon icon={chevronBackOutline} className="text-3xl" />
-            </div>
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="h-12 w-12 shrink-0 rounded-full bg-black/10 dark:bg-white/10 animate-pulse" />
-              <div className="flex flex-col justify-center min-w-0">
-                <div className="h-5 w-28 rounded bg-black/10 dark:bg-white/10 animate-pulse" />
-                <div className="h-4 w-20 rounded bg-black/10 dark:bg-white/10 animate-pulse" />
-              </div>
-            </div>
-          </div>
-          <div className="flex items-center gap-0.5 flex-shrink-0">
-            <div className="h-11 w-11 shrink-0 rounded-full bg-black/10 dark:bg-white/10 animate-pulse" />
-            <div className="h-12 w-12 shrink-0 rounded-full bg-black/10 dark:bg-white/10 animate-pulse" />
-          </div>
-        </div>
-      </div>
-      <div className="flex-1 relative z-10">
-        <div className="flex items-center justify-center gap-2 pt-6">
-          <PullSpinner spinning size={20} />
-          <span className="text-xs font-bold text-gray-500 dark:text-gray-400">Loading chat...</span>
-        </div>
+      <div className="relative z-10 min-h-0 flex-1">
+        <ChatRoomSkeleton />
       </div>
     </div>
   );

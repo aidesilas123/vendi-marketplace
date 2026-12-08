@@ -4,7 +4,7 @@
 import React, { useState, useEffect, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
-import { VendiLoader } from '@/shared/VendiLoader';
+import { AuthCallbackSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 
 function CallbackForm() {
   const router = useRouter();
@@ -74,7 +74,7 @@ function CallbackForm() {
 
   return (
     <div className="min-h-screen bg-white dark:bg-background flex flex-col items-center justify-center gap-4 px-6">
-      <VendiLoader label={message} />
+      <AuthCallbackSkeleton />
       <p className="text-sm font-bold text-gray-500 text-center">{message}</p>
     </div>
   );

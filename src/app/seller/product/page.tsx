@@ -26,7 +26,7 @@ import {
   arrowForwardOutline,
 } from 'ionicons/icons';
 import { submitReviewAction } from '@/features/seller/actions';
-import { PullSpinner } from '@/shared/Loaders/PullSpinner';
+import { SellerProductSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 import { safeBack } from '@/shared/safeBack';
 import { ImageViewer } from '@/shared/ImageViewer/ImageViewer';
@@ -330,9 +330,8 @@ export default function SellerProductDetails() {
 
   if (isLoading) {
     return (
-      <div className="min-h-screen bg-gray-50 dark:bg-background flex flex-col items-center justify-center gap-3">
-        <PullSpinner spinning />
-        <p className="text-sm font-bold text-gray-500 dark:text-gray-400">Loading listing…</p>
+      <div className="min-h-screen bg-gray-50 dark:bg-background">
+        <SellerProductSkeleton />
       </div>
     );
   }

@@ -17,6 +17,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import useSWR from "swr";
 import { supabase } from "@/lib/supabase";
 import { Button } from "@/shared/Button";
+import { Skeleton } from "@/shared/Skeleton/Skeleton";
 
 const CONFETTI_COLORS = [
   "#f97316",
@@ -177,10 +178,7 @@ export default function BuySuccessPage() {
 
         {/* What was bought. */}
         {isLoading ? (
-          <div
-            className="mt-6 h-20 animate-pulse rounded-2xl bg-gray-100 dark:bg-gray-800"
-            style={{ animation: "vendi-rise 0.4s ease-out 0.65s both" }}
-          />
+          <Skeleton className="mt-6 h-20 rounded-2xl" />
         ) : itemTitle || amountPaid > 0 ? (
           <div
             className="mt-6 rounded-2xl bg-orange-50 p-4 dark:bg-orange-900/20"

@@ -12,7 +12,7 @@ import { getUniversityShortName, normalizeUniversityId } from '@/constants/unive
 import { useInstitutions } from '@/shared/hooks/useInstitutions';
 import { Avatar } from '@/shared/Avatar';
 import { Badge } from '@/shared/Badge';
-import { Skeleton } from '@/shared/Skeleton/Skeleton';
+import { OrderSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { Button } from '@/shared/Button';
 import { ImageViewer } from '@/shared/ImageViewer/ImageViewer';
 import { Toast, useToast } from '@/shared/Toast/Toast';
@@ -366,30 +366,8 @@ export default function OrderDetails() {
 
   if (showSkeleton) {
     return (
-      <div className="w-full min-h-screen bg-gray-50 dark:bg-background pb-32 animate-pulse">
-        {/* No pt-safe: the app shell already pads the status bar */}
-        <div className="w-full bg-gray-50 dark:bg-background">
-          <div className="flex items-center justify-between px-3 py-1.5">
-            <div className="flex items-center gap-2">
-              <Skeleton className="w-7 h-7 !rounded-full" />
-              <div className="space-y-1.5">
-                <Skeleton className="w-24 h-3 !rounded-md" />
-                <Skeleton className="w-16 h-2 !rounded-md" />
-              </div>
-            </div>
-            <Skeleton className="w-20 h-4 !rounded-full" />
-          </div>
-        </div>
-
-        <div className="max-w-2xl mx-auto px-4 mt-2 space-y-6">
-          <Skeleton className="w-full aspect-[4/3] !rounded-3xl" />
-          <div className="space-y-3 px-1">
-            <Skeleton className="w-3/4 h-6 !rounded-xl" />
-            <Skeleton className="w-1/3 h-7 !rounded-xl" />
-            <Skeleton className="w-full h-10 !rounded-2xl mt-4" />
-          </div>
-          <Skeleton className="w-full h-24 !rounded-2xl" />
-        </div>
+      <div className="w-full min-h-screen bg-gray-50 dark:bg-background">
+        <OrderSkeleton />
       </div>
     );
   }

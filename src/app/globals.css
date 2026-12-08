@@ -401,3 +401,32 @@ html {
   /* An exiting page has nothing to animate out: never leave it on screen. */
   .vendi-page-leaving { display: none !important; }
 }
+
+/* Skeleton visibility: a shimmer sweep over every Skeleton block, so a
+   loading page reads as "loading" at a glance instead of a static grey
+   box. The sweep is a soft white gradient travelling left to right.
+   Disabled under prefers-reduced-motion (the pulse stays). */
+@keyframes vendi-shimmer {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+.vendi-skeleton {
+  position: relative;
+  overflow: hidden;
+}
+.vendi-skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.45), transparent);
+  animation: vendi-shimmer 1.6s infinite;
+  transform: translateX(-100%);
+}
+.dark .vendi-skeleton::after {
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.18), transparent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .vendi-skeleton::after {
+    animation: none !important;
+  }
+}

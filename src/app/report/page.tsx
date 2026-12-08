@@ -5,7 +5,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import useSWR from 'swr';
 import { supabase } from '@/lib/supabase';
 import { Button } from '@/shared/Button';
-import { Skeleton } from '@/shared/Skeleton/Skeleton';
+import { ReportSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { Toast, useToast } from '@/shared/Toast/Toast';
 import { safeBack } from '@/shared/safeBack';
 import { IonIcon } from '@/shared/Icon/Icon';
@@ -129,39 +129,9 @@ export default function ReportPage() {
     }
   };
 
-  /* --- Vivid granular skeleton --- */
+  /* --- Shared skeleton: same shape as the page, incl. section headers and the optional username input --- */
   if (!authChecked) {
-    return (
-      <div className="min-h-screen bg-background flex flex-col">
-        <div className="sticky top-0 z-50 w-full bg-background">
-          <div className="flex items-center gap-3 px-4 py-3">
-            <Skeleton className="w-10 h-10 rounded-full" />
-            <div className="space-y-1.5">
-              <Skeleton className="w-28 h-5 rounded-full" />
-              <Skeleton className="w-20 h-3 rounded-full" />
-            </div>
-          </div>
-        </div>
-        <div className="max-w-xl mx-auto px-4 py-6 space-y-6 w-full">
-          <Skeleton className="w-full h-20 rounded-3xl" />
-          <div className="space-y-2">
-            <Skeleton className="w-36 h-4 rounded-full mb-3 ml-2" />
-            {[0, 1, 2, 3].map(i => (
-              <div key={i} className="flex items-start gap-4 p-4">
-                <Skeleton className="w-[22px] h-[22px] rounded-full shrink-0" />
-                <div className="flex-1 space-y-2">
-                  <Skeleton className="w-2/5 h-5 rounded-full" />
-                  <Skeleton className="w-4/5 h-4 rounded-full" />
-                </div>
-              </div>
-            ))}
-          </div>
-          <Skeleton className="w-44 h-4 rounded-full ml-2" />
-          <Skeleton className="w-full h-36 rounded-3xl" />
-          <Skeleton className="w-full h-14 rounded-full" />
-        </div>
-      </div>
-    );
+    return <ReportSkeleton />;
   }
 
   return (

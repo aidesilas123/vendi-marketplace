@@ -7,7 +7,7 @@ import { useSearchParams, useRouter } from 'next/navigation';
 import useSWR, { mutate as globalMutate } from 'swr';
 import { supabase } from '@/lib/supabase';
 import { safeBack } from '@/shared/safeBack';
-import { PullSpinner } from '@/shared/Loaders/PullSpinner';
+import { NotificationDetailSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { IonIcon } from '@/shared/Icon/Icon';
 import { Button } from '@/shared/Button';
 import { UNREAD_KEY } from '@/shared/hooks/useUnreadNotifications';
@@ -133,9 +133,8 @@ export default function NotificationDetailPage() {
 
   if (isLoading || (!notif && !error)) {
     return (
-      <div className="min-h-screen bg-gray-50 dark:bg-background flex flex-col items-center justify-center gap-3">
-        <PullSpinner spinning size={36} />
-        <p className="text-sm font-bold text-gray-500">Loading notification…</p>
+      <div className="min-h-screen bg-gray-50 dark:bg-background">
+        <NotificationDetailSkeleton />
       </div>
     );
   }

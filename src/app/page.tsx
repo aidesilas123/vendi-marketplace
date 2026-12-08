@@ -12,7 +12,7 @@ import { Searchbar } from '@/shared/Searchbar/Searchbar';
 import { Dropdown } from '@/shared/Dropdown';
 import { EmptyState } from '@/shared/EmptyState';
 import { PullSpinner } from '@/shared/Loaders/PullSpinner';
-import { Skeleton } from '@/shared/Skeleton/Skeleton';
+import { FeedGridSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import IonIcon from '@/shared/Icon/Icon';
 import { searchOutline, cameraOutline, cloudOfflineOutline, timeOutline, trendingUpOutline, shieldCheckmarkOutline, closeOutline } from 'ionicons/icons';
 import { VanIcon } from '@/shared/Icon/VanIcon';
@@ -1367,33 +1367,8 @@ export default function HomeFeed() {
           style={{ opacity: isFiltering ? 0 : 1, transition: 'opacity 0.2s ease-out' }}
         >
           {isLoading && !feedError ? (
-            <div onClickCapture={saveScroll} className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4 md:gap-5 lg:gap-6">
-              {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((i) => (
-                <div key={i} className="rounded-2xl p-2.5 flex flex-col h-full gap-2">
-                  <div className="flex justify-between items-center mb-0.5">
-                    <div className="flex items-center gap-1.5">
-                      <Skeleton className="w-6 h-6 rounded-full" />
-                      <Skeleton className="w-16 h-2.5 rounded-full" />
-                    </div>
-                    <Skeleton className="w-5 h-5 rounded-md" />
-                  </div>
-                  <Skeleton className="w-full aspect-square rounded-xl" />
-                  <div className="mt-1 flex flex-col gap-1.5">
-                    <Skeleton className="w-full h-3 rounded-full" />
-                    <Skeleton className="w-2/3 h-5 rounded-full" />
-                  </div>
-                  <div className="mt-auto pt-2 flex flex-col gap-2">
-                    <div className="flex justify-between border-b border-gray-100 dark:border-gray-800 pb-2">
-                      <Skeleton className="w-12 h-2 rounded-full" />
-                      <Skeleton className="w-10 h-2 rounded-full" />
-                    </div>
-                    <div className="flex justify-between">
-                      <Skeleton className="w-8 h-2.5 rounded-full" />
-                      <Skeleton className="w-8 h-2.5 rounded-full" />
-                    </div>
-                  </div>
-                </div>
-              ))}
+            <div onClickCapture={saveScroll}>
+              <FeedGridSkeleton />
             </div>
           ) : feedError && products.length === 0 ? (
             <div className="pt-10">
