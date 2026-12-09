@@ -220,14 +220,18 @@ html {
    mark but takes 320ms to settle, so the page visibly glides into place.
 
    The outgoing page is NOT hidden any more. AppShell keeps it on screen
-   (.vendi-page-leaving: absolute, pointer-events none) and fades/slides it
-   out while the incoming page fades/slides in, so there is never a blank
-   frame between pages. When its exit animation ends, AppShell swaps the
-   class for .vendi-page-hidden (display:none) straight on the element — no
-   React state, no re-render.
+   (.vendi-page-leaving: absolute, pointer-events none) and slides it
+   out while the incoming page slides in, so there is never a blank
+   frame between pages. The exit lasts as long as the enter (320ms), so the
+   outgoing page is hidden exactly when the incoming one arrives — never
+   a strip of background between them. When its exit animation ends,
+   AppShell swaps the class for .vendi-page-hidden (display:none) straight
+   on the element — no React state, no re-render.
 
-   Only opacity and transform are animated (both run on the compositor, so
-   they stay smooth even while React is busy mounting the next page).
+   Only transform is animated for page enter/exit (it runs on the compositor, so
+   it stays smooth even while React is busy mounting the next page). Opacity
+   is still animated for tab switches and for pages with a fixed descendant,
+   which use the fade keyframes below.
 
    Every enter keyframe ends on `transform: none`, and the enter classes have
    NO fill-mode: once the animation finishes the element simply goes back to
@@ -241,31 +245,35 @@ html {
    will-change is only set by the animation classes themselves, so it is
    gone the moment AppShell strips them on animationend.
 
-   Direction: forward enters from the right (+20px) and the old page drifts
-   left (-8px). Back mirrors both. Tab switches crossfade with no travel.
+   Direction: forward enters from fully off screen right (100vw) and the old
+   page slides left with it (-30% parallax). Back mirrors both. The slide
+   itself carries the transition, so there is no opacity on enter/exit: the
+   incoming page is opaque from its first frame, and its skeleton slides in
+   with it from the right instead of painting over the page underneath.
+   Tab switches crossfade with no travel.
    ========================================================================== */
 :root {
   --vendi-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --vendi-enter-ms: 320ms;
-  --vendi-exit-ms: 200ms;
+  --vendi-exit-ms: 320ms;
   --vendi-tab-ms: 150ms;
 }
 
 @keyframes vendi-page-enter-forward {
-  from { opacity: 0; transform: translate3d(20px, 0, 0); }
-  to { opacity: 1; transform: none; }
+  from { transform: translate3d(100vw, 0, 0); }
+  to { transform: none; }
 }
 @keyframes vendi-page-enter-back {
-  from { opacity: 0; transform: translate3d(-20px, 0, 0); }
-  to { opacity: 1; transform: none; }
+  from { transform: translate3d(-100vw, 0, 0); }
+  to { transform: none; }
 }
 @keyframes vendi-page-exit-forward {
-  from { opacity: 1; transform: none; }
-  to { opacity: 0; transform: translate3d(-8px, 0, 0); }
+  from { transform: none; }
+  to { transform: translate3d(-30%, 0, 0); }
 }
 @keyframes vendi-page-exit-back {
-  from { opacity: 1; transform: none; }
-  to { opacity: 0; transform: translate3d(8px, 0, 0); }
+  from { transform: none; }
+  to { transform: translate3d(30%, 0, 0); }
 }
 @keyframes vendi-page-fade-in {
   from { opacity: 0; }
@@ -278,11 +286,11 @@ html {
 
 .vendi-page-enter-forward {
   animation: vendi-page-enter-forward var(--vendi-enter-ms) var(--vendi-ease);
-  will-change: opacity;
+  will-change: transform;
 }
 .vendi-page-enter-back {
   animation: vendi-page-enter-back var(--vendi-enter-ms) var(--vendi-ease);
-  will-change: opacity;
+  will-change: transform;
 }
 .vendi-page-fade-in {
   animation: vendi-page-fade-in var(--vendi-tab-ms) var(--vendi-ease);
@@ -290,15 +298,23 @@ html {
 }
 .vendi-page-exit-forward {
   animation: vendi-page-exit-forward var(--vendi-exit-ms) var(--vendi-ease) forwards;
-  will-change: opacity;
+  will-change: transform;
 }
 .vendi-page-exit-back {
   animation: vendi-page-exit-back var(--vendi-exit-ms) var(--vendi-ease) forwards;
-  will-change: opacity;
+  will-change: transform;
 }
 .vendi-page-fade-out {
   animation: vendi-page-fade-out var(--vendi-tab-ms) var(--vendi-ease) forwards;
   will-change: opacity;
+}
+
+/* The app header (AppShell, feed only). It is an overlay over main's top
+   edge, so it never takes layout space; only its opacity changes (150ms,
+   matching the tab crossfade), so it fades instead of popping when the
+   user enters or leaves the feed. Opacity is set inline by AppShell. */
+.vendi-app-header {
+  transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* The page that is leaving: still painted, but out of the flow (so the
@@ -314,15 +330,20 @@ html {
   pointer-events: none;
 }
 
-/* Pages that contain a `position: fixed` element (the /buy checkout bar, wallet
-   sheets, ...). While a wrapper carries a transform — including an animated
-   one — it becomes the containing block for its fixed descendants: the bar is
-   laid out against the (tall, scrolled) page instead of the screen for the
-   whole animation, then jumps into place the moment the animation ends. Those
-   pages therefore get the SAME timing and curve with the opacity half of the
-   motion only (the slide is dropped), so a fixed element never moves.
-   Only the animation NAME changes, so duration/easing/fill stay as defined
-   above. Needs :has(); where it isn't supported the page simply slides. */
+/* Pages that contain a `position: fixed` element. While a wrapper carries a
+   transform — including an animated one — it becomes the containing block
+   for its fixed descendants: the element is laid out against the (tall,
+   scrolled) page instead of the screen for the whole animation, then jumps
+   into place the moment the animation ends. With a full 100vw slide that
+   jump would be the whole screen wide. Those pages therefore get the SAME
+   timing and curve with the opacity half of the motion only (the slide is
+   dropped), so a fixed element never moves. Only the animation NAME
+   changes, so duration/easing/fill stay as defined above. Needs :has();
+   where it isn't supported the page simply slides. In practice this rarely
+   triggers at enter time: a fresh page shows only its RouteSkeleton while
+   it slides (no fixed elements), and the real page mounts after the slide;
+   the bottom bars and sheets are portaled to <body>, so they are never
+   descendants of the wrapper. */
 .vendi-page-enter-forward:has(.fixed),
 .vendi-page-enter-back:has(.fixed) { animation-name: vendi-page-fade-in; }
 .vendi-page-exit-forward:has(.fixed),
@@ -335,8 +356,8 @@ html {
 
 /* Legacy names. Nothing in the shell uses these any more; they now point at
    the shared motion so any stray reference moves like everything else. */
-.vendi-zoom-in { animation: vendi-page-enter-forward var(--vendi-enter-ms) var(--vendi-ease); will-change: opacity; }
-.vendi-shrink-in { animation: vendi-page-enter-back var(--vendi-enter-ms) var(--vendi-ease); will-change: opacity; }
+.vendi-zoom-in { animation: vendi-page-enter-forward var(--vendi-enter-ms) var(--vendi-ease); will-change: transform; }
+.vendi-shrink-in { animation: vendi-page-enter-back var(--vendi-enter-ms) var(--vendi-ease); will-change: transform; }
 .vendi-fade-in { animation: vendi-page-fade-in var(--vendi-tab-ms) var(--vendi-ease); will-change: opacity; }
 
 /* Seller "Post Item" step slides: small in-page transitions, not page
@@ -400,6 +421,8 @@ html {
   }
   /* An exiting page has nothing to animate out: never leave it on screen. */
   .vendi-page-leaving { display: none !important; }
+  /* The app header fades in/out: snap it instead. */
+  .vendi-app-header { transition: none !important; }
 }
 
 /* Skeleton visibility: a shimmer sweep over every Skeleton block, so a

@@ -1197,12 +1197,32 @@ const LAYOUTS: Record<string, () => React.ReactElement> = {
   '/auth/callback': AuthCallbackSkeleton,
 };
 
+// Container each page's own loading branch wraps its skeleton in. RouteSkeleton
+// must use the SAME container, or the navigation skeleton renders wider than
+// the page's own skeleton and the handoff snaps from big to small. Only
+// /product and /buy constrain their skeleton to a narrow centered column
+// (product: max-w-2xl, buy: max-w-xl, both with extra top padding); every
+// other page renders its skeleton bare (full width of the page wrapper), so
+// they need no container here. The class strings are copied exactly from
+// each page's loading branch, so the two phases are pixel-identical.
+const CONTAINERS: Record<string, string> = {
+  '/product': 'mx-auto w-full max-w-2xl px-4 pt-10 md:px-0 pb-10',
+  '/buy': 'w-full max-w-xl mx-auto p-4 space-y-6 pt-10',
+};
+
 export const RouteSkeleton = ({ path }: { path: string }) => {
   const Layout = LAYOUTS[path] ?? GenericSkeleton;
+  const container = CONTAINERS[path];
   return (
     <div aria-hidden="true" data-route-skeleton="">
       <div className="min-h-[calc(100dvh-8rem)]">
-        <Layout />
+        {container ? (
+          <div className={container}>
+            <Layout />
+          </div>
+        ) : (
+          <Layout />
+        )}
       </div>
     </div>
   );

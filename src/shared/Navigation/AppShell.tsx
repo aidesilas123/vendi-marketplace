@@ -76,7 +76,9 @@ type StackTransition = {
   // The page that is current now.
   currentId: number;
   // Inline `top` that keeps the outgoing page exactly where the user last saw
-  // it, even though main's scroll position and the header have changed (below).
+  // it, even though main's scroll position has changed for the incoming page.
+  // Main's top edge itself never moves (the app header is an overlay), so no
+  // header compensation is needed here.
   leavingTop: string;
   // The incoming page is freshly mounted: show its skeleton during the slide.
   defer: boolean;
@@ -122,8 +124,6 @@ const keepRecent = (entries: KeptEntry[], max: number): KeptEntry[] => {
   return out;
 };
 
-const isDashboardPath = (p: string | null | undefined) => p === '/' || p === '' || p === '/index';
-
 // A real bottom-nav tab switch is a navigation where BOTH ends are tab
 // routes (Feed, Orders, Chats, Wallet, plus the floating Seller button).
 // Only those get the 150ms crossfade; every other forward navigation —
@@ -139,9 +139,6 @@ const DEFER_FLOOR_MS = 360;
 // outgoing page would otherwise stay on screen. This fires well after every
 // animation is over, edits classes directly, and never touches React state.
 const SAFETY_MS = 700;
-// Header.tsx renders `h-12` = 3rem. It only exists on the feed, so it moves
-// main's top edge by exactly this much on every navigation to/from the feed.
-const HEADER_REM = 3;
 
 const ENTER_CLASS: Record<PageMotion, string> = {
   forward: 'vendi-page-enter-forward',
@@ -882,16 +879,16 @@ export const AppShell = ({ children }: AppShellProps) => {
       const mainTarget = motion === 'forward' ? 0 : savedScrollRef.current[toPath] ?? 0;
       // The outgoing page leaves the flow (position:absolute) so the incoming
       // one lays out alone. To stay exactly where the user last saw it, it is
-      // offset by how far main's scroll moves, plus the header (3rem, feed
-      // only) that appears or disappears and moves main's top edge with it.
-      const headerShift = (isDashboardPath(from) ? HEADER_REM : 0) - (isDashboardPath(toPath) ? HEADER_REM : 0);
+      // offset by how far main's scroll moves. There is no header term any
+      // more: the app header is an overlay (see below), so main's top edge
+      // never moves on any navigation and nothing else shifts the page.
       const reduce = reduceMotionRef.current;
       transition = {
         motion,
         animate: !reduce,
         leavingId: fromEntry.id,
         currentId: renderCurrent.id,
-        leavingTop: `calc(${mainTarget - mainTopRef.current}px + ${headerShift}rem)`,
+        leavingTop: `calc(${mainTarget - mainTopRef.current}px)`,
         defer: fresh && !reduce,
         dropLeaving: renderLeaving !== null,
         mainTarget,
@@ -972,19 +969,40 @@ export const AppShell = ({ children }: AppShellProps) => {
   return (
     <div className="fixed inset-0 w-full h-full bg-gray-50 dark:bg-background text-gray-900 dark:text-white flex flex-col font-sans antialiased overflow-hidden pt-safe">
       
-      {isDashboard && (
-        <div className="flex-shrink-0 z-40">
-          <Header 
-            onOpenSidebar={() => setIsSidebarOpen(true)} 
-            user={user} 
-            unreadNotifications={unread} 
-            onOpenNotifications={() => router.push('/notifications')}
-            onRefreshData={async () => {
-              window.dispatchEvent(new Event('refresh-feed'));
-            }}
-          />
-        </div>
-      )}
+      {/* App header (feed only). It is an OVERLAY, not a flex sibling: it is
+          absolutely positioned over main's top edge (top = the safe-area
+          inset, so it sits exactly where the old in-flow header sat), so it
+          never takes layout space and main is full height on every route.
+          Mounting, unmounting, or fading it can never move main or the page
+          inside it — that is what the old flex header got wrong: it took
+          3rem of layout space on the feed, so leaving the feed moved main's
+          top edge up 48px in the same commit as the navigation, and the
+          incoming page slid in 48px higher than the outgoing one (a
+          diagonal). Now the slide is purely horizontal. The wrapper stays
+          mounted and only its opacity changes (150ms, matching the tab
+          crossfade), so the header fades instead of popping; off the feed
+          it is transparent and untouchable. Under reduced motion the fade
+          snaps (see .vendi-app-header in globals.css). */}
+      <div
+        className="vendi-app-header absolute left-0 right-0 z-40 overflow-hidden"
+        style={{
+          top: 'var(--sat)',
+          height: '3rem',
+          opacity: isDashboard ? 1 : 0,
+          pointerEvents: isDashboard ? 'auto' : 'none',
+        }}
+        aria-hidden={!isDashboard}
+      >
+        <Header 
+          onOpenSidebar={() => setIsSidebarOpen(true)} 
+          user={user} 
+          unreadNotifications={unread} 
+          onOpenNotifications={() => router.push('/notifications')}
+          onRefreshData={async () => {
+            window.dispatchEvent(new Event('refresh-feed'));
+          }}
+        />
+      </div>
 
       <Sidebar isOpen={isSidebarOpen} onClose={() => setIsSidebarOpen(false)} user={user} />
 

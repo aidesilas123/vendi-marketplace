@@ -1,1 +1,1 @@
-npx -y @capgo/cli@latest bundle upload --bundle 0.1.11 --channel production --api-host https://exkclpvilosqexwucmba.supabase.co/functions/v1
+npx -y @capgo/cli@latest bundle upload --bundle 0.1.12 --channel production --api-host https://exkclpvilosqexwucmba.supabase.co/functions/v1

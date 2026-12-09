@@ -975,12 +975,15 @@ export default function HomeFeed() {
   return (
     <div
       ref={feedRef}
-      className="relative flex flex-col min-h-full pb-24 selection:bg-orange-500/30"
+      className="relative flex flex-col min-h-full pt-12 pb-24 selection:bg-orange-500/30"
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
       onTouchCancel={handleTouchEnd}
     >
+      {/* Top padding (pt-12) = the app header's height. The header is an
+          overlay over main's top edge (AppShell), so the feed starts below
+          it instead of hiding behind it. */}
       {/* PULL SPINNER: a floating badge, directly styled via ref. It is
           sticky with zero height, so it never takes layout space and never
           pushes the page down: it sticks to the top of the scroller (just
@@ -989,7 +992,7 @@ export default function HomeFeed() {
           where the scroller's overflow clips it. */}
       <div
         ref={spinnerBadgeRef}
-        className="sticky top-0 z-40 flex justify-center pointer-events-none"
+        className="sticky top-12 z-40 flex justify-center pointer-events-none"
         style={{
           height: 0,
           transform: `translateY(${BADGE_HIDDEN}px)`,
@@ -1008,7 +1011,7 @@ export default function HomeFeed() {
       <div>
         {/* STICKY HEADER AREA */}
         <div
-          className="sticky top-0 z-30 bg-gray-50 dark:bg-background shadow-sm border-b border-gray-200 dark:border-gray-800 mb-3 -mx-4 md:-mx-8"
+          className="sticky top-12 z-30 bg-gray-50 dark:bg-background shadow-sm border-b border-gray-200 dark:border-gray-800 mb-3 -mx-4 md:-mx-8"
           style={{
             transform: showSearch ? 'translateY(0)' : `translateY(-${SEARCH_ROW_HEIGHT}px)`,
             transition: 'transform 0.22s cubic-bezier(0.22, 1, 0.36, 1)',
