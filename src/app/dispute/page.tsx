@@ -16,6 +16,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import { useSearchParams, useRouter } from 'next/navigation';
 import useSWR, { mutate as globalMutate } from 'swr';
 import { supabase } from '@/lib/supabase';
@@ -146,6 +147,7 @@ function RaiseDisputeForm({
   detail: DisputeDetail;
   onRaised: () => void;
 }) {
+  const isCurrentPage = useIsCurrentPage();
   const router = useRouter();
   const { transaction, product, seller } = detail;
   const md = (transaction?.metadata ?? {}) as any;
@@ -371,7 +373,7 @@ function RaiseDisputeForm({
           behave like `absolute`) and by the rubber-band bounce, so it
           rides up with the content and snaps back. Outside the page it
           stays pinned to the viewport. */}
-      {mounted && createPortal(
+      {isCurrentPage && mounted && createPortal(
         <div className="fixed bottom-0 left-0 right-0 z-[90] bg-gray-50 dark:bg-background border-t border-gray-200 dark:border-gray-800 p-4 pt-3 pb-[max(1rem,var(--sab))]">
           <div className="max-w-2xl mx-auto">
             <Button

@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 
 interface VendiLoaderProps {
   size?: number;
@@ -23,6 +24,7 @@ export const VendiLoader = ({
   color = '#f97316',
   label = 'Loading page',
 }: VendiLoaderProps) => {
+  const isCurrentPage = useIsCurrentPage();
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
 
@@ -113,7 +115,7 @@ export const VendiLoader = ({
     );
 
   if (fullScreen) {
-    if (!mounted) return null;
+    if (!mounted || !isCurrentPage) return null;
     return createPortal(
       <div className="fixed inset-0 z-[45] flex items-center justify-center pointer-events-none">
         {spinner}

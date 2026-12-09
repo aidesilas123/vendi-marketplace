@@ -21,6 +21,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import IonIcon from '@/shared/Icon/Icon';
 import { checkmarkCircle, alertCircle, informationCircle } from 'ionicons/icons';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
@@ -68,10 +69,11 @@ const STYLES: Record<ToastType, { box: string; icon: string }> = {
 };
 
 export function Toast({ show, message, type, onClose }: ToastState & { onClose?: () => void }) {
+  const isCurrentPage = useIsCurrentPage();
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
 
-  if (!mounted) return null;
+  if (!mounted || !isCurrentPage) return null;
 
   const style = STYLES[type];
 

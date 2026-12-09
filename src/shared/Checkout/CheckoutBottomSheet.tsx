@@ -1,6 +1,7 @@
 // src/shared/Checkout/CheckoutBottomSheet.tsx
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import IonIcon from '@/shared/Icon/Icon';
 import { closeOutline, shieldCheckmarkOutline } from 'ionicons/icons';
 
@@ -37,6 +38,7 @@ export const CheckoutBottomSheet = ({
   isOpen, onClose, product, itemPrice, buyerFee, totalCharge, isPromo, wallet, hasEnoughFunds, onConfirmPayment, onTopUp,
   gatewayFee, gatewayVat, gatewayTotal, onlinePending, onlineProcessing, onPayOnline
 }: CheckoutBottomSheetProps) => {
+  const isCurrentPage = useIsCurrentPage();
   const [dragY, setDragY] = useState(0);
   const startY = useRef<number | null>(null);
   // Portaled (see the return below): without this, the sheet's `fixed`
@@ -94,7 +96,7 @@ export const CheckoutBottomSheet = ({
   // Portaled to <body> so `fixed inset-0` is truly viewport-relative: the
   // panel reaches the screen bottom and slides over the Confirm & Pay bar
   // instead of stopping short of it inside a transformed page wrapper.
-  if (!mounted) return null;
+  if (!mounted || !isCurrentPage) return null;
   return createPortal(
     <div
       className={`fixed inset-0 z-[200] transition-all duration-300 ${

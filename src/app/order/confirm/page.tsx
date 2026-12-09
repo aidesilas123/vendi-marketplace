@@ -3,6 +3,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { safeBack } from '@/shared/safeBack';
 import useSWR from 'swr';
@@ -48,6 +49,7 @@ function windowLabel(endsAtIso: string): { left: string; ends: string } {
 }
 
 export default function ConfirmReceiptPage() {
+  const isCurrentPage = useIsCurrentPage();
   const params = useSearchParams();
   const txRef = params.get('ref');
   const router = useRouter();
@@ -353,7 +355,7 @@ export default function ConfirmReceiptPage() {
           behave like `absolute`) and by the rubber-band bounce, so it
           rides up with the content and snaps back. Outside the page it
           stays pinned to the viewport. */}
-      {mounted && createPortal(
+      {isCurrentPage && mounted && createPortal(
         <div className="fixed bottom-0 left-0 right-0 z-[90] bg-gray-50 dark:bg-background border-t border-gray-200 dark:border-gray-800 p-4 pt-3 pb-[max(1rem,var(--sab))]">
           <div className="max-w-2xl mx-auto flex gap-3">
             <Button onClick={() => router.back()} className="flex-1 !bg-gray-200 dark:!bg-gray-800 !text-gray-900 dark:!text-white !py-3.5 !rounded-full text-xs font-bold active:scale-[0.98]">

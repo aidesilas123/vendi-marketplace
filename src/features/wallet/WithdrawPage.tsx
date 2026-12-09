@@ -13,6 +13,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import useSWR from 'swr';
 import IonIcon from '@/shared/Icon/Icon';
 import {
@@ -112,6 +113,7 @@ function BankPicker({
   onClose: () => void;
   onRetry: () => void;
 }) {
+  const isCurrentPage = useIsCurrentPage();
   const [query, setQuery] = useState('');
 
   const filtered = useMemo(() => {
@@ -119,7 +121,7 @@ function BankPicker({
     return (banks ?? []).filter((b) => b.name.toLowerCase().includes(q));
   }, [banks, query]);
 
-  if (typeof document === 'undefined') return null;
+  if (typeof document === 'undefined' || !isCurrentPage) return null;
 
   return createPortal(
     <div className="fixed inset-0 z-[130] flex animate-fade-in flex-col bg-gray-50 text-gray-900 dark:bg-background dark:text-white">
@@ -202,6 +204,7 @@ export default function WithdrawPage({
   /** Called right after a successful request so the dashboard can refresh balance + history. */
   onCompleted: () => void;
 }) {
+  const isCurrentPage = useIsCurrentPage();
   const balance = Number(wallet.balance || 0);
 
   const [step, setStep] = useState<Step>('form');
@@ -696,6 +699,7 @@ export default function WithdrawPage({
       )}
 
       {processing &&
+        isCurrentPage &&
         typeof document !== 'undefined' &&
         createPortal(
           <div role="alertdialog" aria-modal="true" aria-label="Processing withdrawal" className="fixed inset-0 z-[200] flex flex-col items-center justify-center bg-black/50 p-4 backdrop-blur-md">

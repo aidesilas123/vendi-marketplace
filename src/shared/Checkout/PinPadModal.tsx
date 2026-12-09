@@ -1,6 +1,7 @@
 // src/shared/Checkout/PinPadModal.tsx
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import IonIcon from '@/shared/Icon/Icon';
 import { closeOutline, backspaceOutline } from 'ionicons/icons';
 
@@ -21,6 +22,7 @@ const EASE = 'cubic-bezier(0.4, 0, 0.2, 1)';
 const SLIDE = `transform 300ms ${EASE}, translate 300ms ${EASE}`;
 
 export const PinPadModal = ({ isOpen, onClose, pinMode, pin, totalCharge, onPinPress, onBackspace }: PinPadModalProps) => {
+  const isCurrentPage = useIsCurrentPage();
   // Mounted guard for the portal (below): portals need document, so the
   // modal renders only after mount, matching the server render of nothing.
   const [mounted, setMounted] = useState(false);
@@ -50,7 +52,7 @@ export const PinPadModal = ({ isOpen, onClose, pinMode, pin, totalCharge, onPinP
         ? 'Confirm Your PIN'
         : 'Enter Transaction PIN';
 
-  if (!mounted) return null;
+  if (!mounted || !isCurrentPage) return null;
   // Portaled to <body> so the modal always covers everything (the portaled
   // buy bar, the bottom nav, and any transformed page wrapper): in-page
   // `fixed` gets trapped short of the viewport and loses to portaled bars

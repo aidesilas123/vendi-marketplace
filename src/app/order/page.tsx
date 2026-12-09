@@ -3,6 +3,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { safeBack } from '@/shared/safeBack';
 import useSWR, { mutate as globalMutate } from 'swr';
@@ -118,6 +119,7 @@ const fetchOrder = async (ref: string): Promise<OrderBundle | null> => {
 };
 
 export default function OrderDetails() {
+  const isCurrentPage = useIsCurrentPage();
   const searchParams = useSearchParams();
   const txRef = searchParams.get('ref') || searchParams.get('id');
   const router = useRouter();
@@ -857,7 +859,7 @@ export default function OrderDetails() {
           rubber-band wrapper gets a CSS transform during overscroll, and a
           transformed ancestor hijacks `fixed` positioning — that is why
           the bar used to ride up with the page. Safe-area padding is unchanged. */}
-      {mounted && !isSeller && status === 'pending' && !isFeeTx && createPortal(
+      {isCurrentPage && mounted && !isSeller && status === 'pending' && !isFeeTx && createPortal(
         <div className="fixed bottom-0 left-0 right-0 z-[90] bg-gray-50 dark:bg-background p-4 pt-3 pb-[max(1rem,var(--sab))]">
           <div className="max-w-2xl mx-auto space-y-3">
             {inspectionEndsAt ? (

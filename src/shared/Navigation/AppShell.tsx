@@ -9,6 +9,7 @@ import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import { isBackNavigation } from '@/shared/hooks/useScrollRestore';
 import { StackContext } from './StackOverlay';
+import { IsCurrentPageContext } from './IsCurrentPageContext';
 import { setPageHidden, setActivePage } from './PageSWRScope';
 import { PageEntry } from './PageEntry';
 import type { EntryHandlers } from './PageEntry';
@@ -122,6 +123,12 @@ const keepRecent = (entries: KeptEntry[], max: number): KeptEntry[] => {
 };
 
 const isDashboardPath = (p: string | null | undefined) => p === '/' || p === '' || p === '/index';
+
+// A real bottom-nav tab switch is a navigation where BOTH ends are tab
+// routes (Feed, Orders, Chats, Wallet, plus the floating Seller button).
+// Only those get the 150ms crossfade; every other forward navigation —
+// including a forward tap back to a kept non-tab page — slides.
+const isTabRoute = (p: string | null | undefined) => p === '/' || p === '/transactions' || p === '/messages' || p === '/wallet' || p === '/seller';
 
 // Shared motion (see globals.css). The two floors keep React work out of the
 // first 350ms of a navigation: neither the deferred mount nor the deferred drop
@@ -792,7 +799,13 @@ export const AppShell = ({ children }: AppShellProps) => {
       const targetKey = routeKeyOfTarget(toPath, liveRoute.search);
       const keptMatch = stackEntriesRef.current.find((e) => routeKeyOfEntry(e) === targetKey);
       const back = isBackNavigation(pathname);
-      const motion: PageMotion = back ? 'back' : keptMatch ? 'tab' : 'forward';
+      // A kept page only crossfades on a real tab switch (tab -> tab). A
+      // forward tap back to a kept page slides exactly like a fresh forward
+      // navigation — the old 'keptMatch ? tab' rule crossfaded most forward
+      // taps and let the outgoing feed's header/pills overlap the incoming
+      // page during the fade (the reported "tabs flash").
+      const isTabSwitch = !!keptMatch && isTabRoute(toPath) && isTabRoute(from);
+      const motion: PageMotion = back ? 'back' : isTabSwitch ? 'tab' : 'forward';
       let fresh = false;
       if (keptMatch && back) {
         // Back to a kept page: it is already mounted and painted, so it just
@@ -807,11 +820,26 @@ export const AppShell = ({ children }: AppShellProps) => {
         );
         renderLeaving = null;
         renderCurrent = keptMatch;
-      } else if (keptMatch) {
-        // Forward tap back to a kept page: crossfade (150ms), scroll restored.
+      } else if (keptMatch && isTabSwitch) {
+        // Real tab switch (tab -> tab): crossfade (150ms), scroll restored.
         // The outgoing page is kept for the way back, and the other kept
         // pages stay too (up to 3 total).
         stackMode = 'stack-reveal';
+        renderKept = keepRecent(
+          [fromEntry, ...stackEntriesRef.current.filter((e) => routeKeyOfEntry(e) !== targetKey)],
+          KEEP_DEPTH
+        );
+        renderLeaving = null;
+        renderCurrent = keptMatch;
+      } else if (keptMatch) {
+        // Forward tap back to a kept page that is NOT a tab switch: slide
+        // exactly like a fresh forward navigation (stack-enter, motion
+        // 'forward', scroll to top — see the motion/scroll handling below),
+        // but REUSE the already-mounted instance instead of mounting fresh
+        // (fresh stays false, so no RouteSkeleton). The outgoing page is
+        // kept for the way back, and the other kept pages stay too
+        // (up to 3 total).
+        stackMode = 'stack-enter';
         renderKept = keepRecent(
           [fromEntry, ...stackEntriesRef.current.filter((e) => routeKeyOfEntry(e) !== targetKey)],
           KEEP_DEPTH
@@ -984,6 +1012,7 @@ export const AppShell = ({ children }: AppShellProps) => {
               {renderEntries.map(({ entry: e, role }) => {
                 const key = entryKey(e);
                 return (
+                  <IsCurrentPageContext.Provider key={key} value={role === 'current'}>
                   <PageEntry
                     key={key}
                     entryKey={key}
@@ -1002,6 +1031,7 @@ export const AppShell = ({ children }: AppShellProps) => {
                         : e.element}
                     </FrozenRoute>
                   </PageEntry>
+                  </IsCurrentPageContext.Provider>
                 );
               })}
             </StackContext.Provider>

@@ -3,6 +3,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import useSWR, { useSWRConfig } from 'swr';
 import { useRouter } from 'next/navigation';
 import { IonIcon } from '@/shared/Icon/Icon';
@@ -481,6 +482,7 @@ const AmountInput = ({
 /* -------------------------------------------------------------------------- */
 
 export default function SellerDashboard() {
+  const isCurrentPage = useIsCurrentPage();
   const router = useRouter();
   // Mounted guard for the portaled overlays (submitting spinner): createPortal
   // needs document.body, which does not exist during server rendering.
@@ -1438,7 +1440,7 @@ export default function SellerDashboard() {
           to document.body at z-200: the in-page fixed z-60 version sat UNDER
           the sticky header (also z-60, later in the DOM), so the header
           showed on top of the loading screen while the rest blurred below. */}
-      {isSubmitting && mounted && createPortal(
+      {isCurrentPage && isSubmitting && mounted && createPortal(
         <div
           className="fixed inset-0 z-[200] flex items-center justify-center bg-black/10 backdrop-blur-[3px]"
           role="status"

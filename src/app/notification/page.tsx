@@ -3,6 +3,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import { useSearchParams, useRouter } from 'next/navigation';
 import useSWR, { mutate as globalMutate } from 'swr';
 import { supabase } from '@/lib/supabase';
@@ -100,6 +101,7 @@ function FactRow({ label, value }: { label: string; value: string }) {
 }
 
 export default function NotificationDetailPage() {
+  const isCurrentPage = useIsCurrentPage();
   const searchParams = useSearchParams();
   const id = searchParams.get('id');
   const router = useRouter();
@@ -224,7 +226,7 @@ export default function NotificationDetailPage() {
           a fixed bar inside the page gets hijacked by the page-transition
           zoom and the rubber-band bounce, so it rides up with the content
           and snaps back. Outside the page it stays pinned. */}
-      {!!notif.route && type !== 'announcement' && mounted && createPortal(
+      {isCurrentPage && !!notif.route && type !== 'announcement' && mounted && createPortal(
         <div className="fixed bottom-0 left-0 right-0 z-[90] bg-gray-50 dark:bg-background p-4 pt-3 pb-[max(1rem,var(--sab))]">
           <div className="max-w-2xl mx-auto">
             <Button

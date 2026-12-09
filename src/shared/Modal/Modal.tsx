@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import { IonIcon } from '@/shared/Icon/Icon';
 import { closeOutline } from 'ionicons/icons';
 
@@ -20,6 +21,7 @@ export const Modal = ({
   children, 
   maxWidth = "max-w-md" 
 }: ModalProps) => {
+  const isCurrentPage = useIsCurrentPage();
   // Portaled to document.body (mounted guard): an in-page fixed modal loses
   // to any sticky/fixed header that shares its z-index (SellerDashboard's
   // sticky header is z-60 and sat on top of this z-50 modal). Backdrop z-200,
@@ -45,7 +47,7 @@ export const Modal = ({
     };
   }, [isOpen, onClose]);
 
-  if (!isOpen || !mounted) return null;
+  if (!isOpen || !mounted || !isCurrentPage) return null;
 
   return createPortal(
     <>

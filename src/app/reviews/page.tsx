@@ -14,7 +14,7 @@ import {
   starHalfOutline,
   chatbubblesOutline
 } from 'ionicons/icons';
-import { PullSpinner } from '@/shared/Loaders/PullSpinner';
+import { ReviewsSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { safeBack } from '@/shared/safeBack';
 
 type Review = {
@@ -130,9 +130,8 @@ export default function MyReviewsPage() {
 
   if (isLoading) {
     return (
-      <div className="w-full min-h-screen bg-background flex flex-col items-center justify-center gap-4">
-        <PullSpinner spinning size={36} />
-        <p className="text-sm font-medium text-muted-foreground">Loading reviews…</p>
+      <div className="w-full min-h-screen bg-background">
+        <ReviewsSkeleton />
       </div>
     );
   }

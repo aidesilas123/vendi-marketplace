@@ -3,6 +3,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import { useRouter } from 'next/navigation';
 import useSWR, { mutate as globalMutate } from 'swr';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
@@ -507,6 +508,7 @@ const ChatRow = React.memo(function ChatRow({ chat, userId, activity, onOpen, on
 });
 
 export default function MessagesList() {
+  const isCurrentPage = useIsCurrentPage();
   const router = useRouter();
   // undefined = session still checking, null = signed out, string = signed in
   const userId = useSessionUserId();
@@ -886,7 +888,7 @@ export default function MessagesList() {
         {/* Refresh spinner: portaled to the viewport top so it draws down
             from the top of the page, over the header — never under it, and
             the list itself never moves. */}
-        {mounted && createPortal(
+        {isCurrentPage && mounted && createPortal(
           <div
             ref={stripRef}
             className="fixed inset-x-0 top-0 z-[70] overflow-hidden flex items-center justify-center pointer-events-none"

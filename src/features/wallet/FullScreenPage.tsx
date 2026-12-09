@@ -12,6 +12,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import IonIcon from '@/shared/Icon/Icon';
 import { arrowBackOutline } from 'ionicons/icons';
 import { PullToRefresh } from '@/shared/PullToRefresh/PullToRefresh';
@@ -43,6 +44,7 @@ export function FullScreenPage({
   onRefresh,
   zIndex = 100,
 }: Props) {
+  const isCurrentPage = useIsCurrentPage();
   const [entered, setEntered] = useState(false);
   const [mounted, setMounted] = useState(false);
   const closingRef = useRef(false);
@@ -70,7 +72,7 @@ export function FullScreenPage({
   // a transformed ancestor traps in-page `fixed` and lets the bottom nav,
   // which lives outside that transform, show through underneath the page.
   // (Same rule as the bottom sheets: portal it, or the nav wins.)
-  if (!mounted || typeof document === 'undefined') return null;
+  if (!mounted || typeof document === 'undefined' || !isCurrentPage) return null;
   return createPortal(
     <div
       className={`fixed inset-0 flex flex-col bg-gray-50 text-gray-900 transition-transform duration-300 ease-out dark:bg-background dark:text-white ${

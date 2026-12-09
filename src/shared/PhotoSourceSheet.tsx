@@ -12,6 +12,7 @@
 
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import { IonIcon } from '@/shared/Icon/Icon';
 import { cameraOutline, imageOutline } from 'ionicons/icons';
 
@@ -25,9 +26,10 @@ type Props = {
 };
 
 export function PhotoSourceSheet({ isOpen, onClose, onTakePhoto, onChooseGallery }: Props) {
+  const isCurrentPage = useIsCurrentPage();
   const [mounted, setMounted] = useState(false);
   useEffect(() => { setMounted(true); }, []);
-  if (!isOpen || !mounted) return null;
+  if (!isOpen || !mounted || !isCurrentPage) return null;
 
   return createPortal(
     <div className="fixed inset-0 z-[200]">

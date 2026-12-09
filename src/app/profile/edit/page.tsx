@@ -8,7 +8,7 @@ import { supabase } from '@/lib/supabase';
 import { Button } from '@/shared/Button';
 import { Modal } from '@/shared/Modal/Modal';
 import { Toast, useToast } from '@/shared/Toast/Toast';
-import { PullSpinner } from '@/shared/Loaders/PullSpinner';
+import { ProfileEditSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { GalleryPicker } from '@/app/chats/components/GalleryPicker';
 import { safeBack } from '@/shared/safeBack';
 import IonIcon from '@/shared/Icon/Icon';
@@ -312,8 +312,8 @@ export default function EditProfilePage() {
 
   if (isLoading) {
     return (
-      <div className="min-h-screen w-full bg-background flex items-center justify-center">
-        <PullSpinner spinning size={44} />
+      <div className="min-h-screen w-full bg-background">
+        <ProfileEditSkeleton />
       </div>
     );
   }

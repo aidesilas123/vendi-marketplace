@@ -13,6 +13,7 @@
 import type { CSSProperties } from "react";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
+import { useIsCurrentPage } from "@/shared/Navigation/IsCurrentPageContext";
 import { useRouter, useSearchParams } from "next/navigation";
 import useSWR from "swr";
 import { supabase } from "@/lib/supabase";
@@ -60,6 +61,7 @@ const fetchSuccessOrder = async (ref: string) => {
 };
 
 export default function BuySuccessPage() {
+  const isCurrentPage = useIsCurrentPage();
   const router = useRouter();
   const searchParams = useSearchParams();
   const ref = searchParams.get("ref") ?? "";
@@ -225,7 +227,7 @@ export default function BuySuccessPage() {
           the buy and order pages. They used to sit in the page flow, so
           they scrolled up with the content (and the rubber-band bounce
           made them snap back). Pinned outside the page, they stay put. */}
-      {mounted && createPortal(
+      {isCurrentPage && mounted && createPortal(
         <div className="fixed bottom-0 left-0 right-0 z-[90] bg-white dark:bg-black border-t border-gray-200 dark:border-gray-800 p-4 pt-3 pb-[max(1rem,var(--sab))]">
           <div
             className="mx-auto w-full max-w-sm space-y-3"

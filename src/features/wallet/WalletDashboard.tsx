@@ -16,6 +16,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import { useRouter, useSearchParams } from 'next/navigation';
 import IonIcon from '@/shared/Icon/Icon';
 import {
@@ -88,6 +89,7 @@ function ClientIcon({ icon, className }: { icon: string; className?: string }) {
 }
 
 export default function WalletDashboard() {
+  const isCurrentPage = useIsCurrentPage();
   const router = useRouter();
   const { wallet, transactions, error, isLoading, isValidating, isRetrying, userId, refresh } = useWallet();
 
@@ -690,7 +692,7 @@ export default function WalletDashboard() {
           nav, and any transformed page wrapper): in-page `fixed` gets
           trapped short of the viewport and loses to portaled bars, the
           same failure the buy sheet and PIN modal had. */}
-      {sheetMounted && createPortal(
+      {isCurrentPage && sheetMounted && createPortal(
         <>
       <div
         role="button"
