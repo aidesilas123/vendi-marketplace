@@ -93,9 +93,22 @@ Deno.serve(async (req) => {
 
     // Flutterwave branch: POST /v3/accounts/resolve with the secret key as
     // a Bearer token (no login call). Returns data.account_name.
+    //
+    // TEST MODE LIMIT (why a correct real account fails here): with a
+    // test key (FLWSECK_TEST-...) Flutterwave only resolves its own
+    // documented test accounts (Access Bank 044, 0690000031-0690000041).
+    // A real account number — including a correct OPay number sent with
+    // OPay's own Flutterwave code 999992 from the live bank list — is
+    // refused with Flutterwave's "invalid account" error, even though
+    // the number and the code are both right. That is a test-mode limit,
+    // not a wrong number and not a wrong bank code: the same request
+    // resolves real accounts once the live key is deployed. The failure
+    // branch below says so plainly instead of passing Flutterwave's raw
+    // message on as if the user mistyped something.
     if (provider === 'flutterwave') {
       const secretKey = Deno.env.get('FLUTTERWAVE_SECRET_KEY')?.trim();
       if (!secretKey) throw new HttpError('Account verification is not configured', 500);
+      const isTestKey = secretKey.startsWith('FLWSECK_TEST-');
 
       const res = await fetch(`${FLUTTERWAVE_BASE}/v3/accounts/resolve`, {
         method: 'POST',
@@ -110,6 +123,16 @@ Deno.serve(async (req) => {
         const msg = String(data?.message ?? '');
         if (res.status >= 500) {
           throw new HttpError('Account verification is temporarily unavailable. Please try again.', 503);
+        }
+        // Test mode (see above): a real account can never resolve here,
+        // however correct it is. Tell the user that — and give them the
+        // documented test account to prove the flow — instead of the raw
+        // "invalid account" message, which reads as their mistake.
+        if (isTestKey) {
+          throw new HttpError(
+            'Test mode: Flutterwave can only verify its own test accounts right now, so your real account cannot be verified yet. To test this step, use Access Bank (044) with 0690000032. Your real account will verify once the app is live.',
+            422,
+          );
         }
         throw new HttpError(msg || 'We could not verify this account. Check the bank and account number.', 422);
       }

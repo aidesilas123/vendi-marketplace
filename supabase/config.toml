@@ -920,3 +920,36 @@ entrypoint = "./functions/flutterwave-wallet-fund-reconcile/index.ts"
 # Specifies static files to be bundled with the function. Supports glob patterns.
 # For example, if you want to serve static HTML pages in your function:
 # static_files = [ "./functions/flutterwave-wallet-fund-reconcile/*.html" ]
+
+[functions.flutterwave-virtual-account-create]
+enabled = true
+verify_jwt = true
+import_map = "./functions/flutterwave-virtual-account-create/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/flutterwave-virtual-account-create/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/flutterwave-virtual-account-create/*.html" ]
+
+[functions.flutterwave-virtual-account-reconcile]
+enabled = true
+verify_jwt = true
+import_map = "./functions/flutterwave-virtual-account-reconcile/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/flutterwave-virtual-account-reconcile/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/flutterwave-virtual-account-reconcile/*.html" ]
+
+[functions.save-payout-bank]
+enabled = true
+verify_jwt = true
+import_map = "./functions/save-payout-bank/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/save-payout-bank/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/save-payout-bank/*.html" ]

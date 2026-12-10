@@ -19,8 +19,30 @@ export type Wallet = {
   virtual_account_number: string | null;
   bank_name: string | null;
   account_name: string | null;
+  /** Our FLW-VA-... tx_ref for the permanent Flutterwave virtual
+   *  account (the webhook routing key). Null until the user requests
+   *  an account number from the wallet page. */
+  virtual_account_ref: string | null;
   pin_set: boolean | null;
+  /** The user's own bank account for payouts and withdrawals, saved by
+   *  wallet setup (save-payout-bank). Null until setup saves it. */
+  payout_bank_code: string | null;
+  payout_bank_name: string | null;
+  payout_account_number: string | null;
+  payout_account_name: string | null;
 };
+
+/** The wallet is set up when it has a permanent account number, a PIN,
+ *  and a saved payout bank account. Setup is only required to pay with
+ *  the wallet or receive money, never to browse. A wallet that only
+ *  misses one piece still counts as not set up, so the wizard opens on
+ *  the missing step. */
+export function isWalletSetUp(wallet: Wallet | null | undefined): boolean {
+  if (!wallet) return false;
+  return (
+    !!wallet.virtual_account_number && wallet.pin_set === true && !!wallet.payout_account_number
+  );
+}
 
 export type Bank = { code: string; name: string };
 
@@ -108,9 +130,12 @@ async function fetchWalletData(userId: string): Promise<WalletData> {
       throw e;
     }
   }
-  // No backfill here: wallet funding is by Flutterwave checkout, so a
-  // wallet with a null virtual_account_number is normal and complete.
-  // A null virtual account number is never an error or a missing wallet.
+  // No backfill here: a wallet with a null virtual_account_number only
+  // means the user has not run wallet setup yet (the wallet page offers
+  // it). A null virtual account number is never an error or a missing wallet.
+  // It only means the user has not asked for a permanent account number
+  // yet (the wallet page offers it — creating one needs the user's BVN
+  // or NIN, so it can never be automatic here).
 
   // Move any matured pending payouts into the withdrawable balance, so the
   // dashboard never shows money as pending after its settlement has landed.

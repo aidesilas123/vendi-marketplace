@@ -1,7 +1,7 @@
 "use client";
 // src/shared/Navigation/AppShell.tsx
 
-import React, { useState, useEffect, useRef, useLayoutEffect } from 'react';
+import React, { useState, useEffect, useRef, useLayoutEffect, useMemo } from 'react';
 import dynamic from 'next/dynamic';
 import { usePathname, useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
@@ -16,7 +16,7 @@ import type { EntryHandlers } from './PageEntry';
 import { FrozenRoute, useRouteSnapshot } from './FrozenRoute';
 import type { RouteSnapshot } from './FrozenRoute';
 import type { StackMode } from './StackOverlay';
-import { Header } from './Header';
+import { AppHeaderContext } from './AppHeaderContext';
 import { BottomNav } from './BottomNav';
 import EmailVerificationGate from './EmailVerificationGate';
 import { useRubberBand } from '@/shared/hooks/useRubberBand';
@@ -77,8 +77,9 @@ type StackTransition = {
   currentId: number;
   // Inline `top` that keeps the outgoing page exactly where the user last saw
   // it, even though main's scroll position has changed for the incoming page.
-  // Main's top edge itself never moves (the app header is an overlay), so no
-  // header compensation is needed here.
+  // Main's top edge itself never moves: there is no AppShell header any more
+  // (the header lives inside the feed page), so no header compensation is
+  // needed here.
   leavingTop: string;
   // The incoming page is freshly mounted: show its skeleton during the slide.
   defer: boolean;
@@ -194,6 +195,23 @@ export const AppShell = ({ children }: AppShellProps) => {
   const { unread } = useUnreadNotifications();
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [user, setUser] = useState<{ id?: string; name: string; email: string; avatarUrl?: string; emailConfirmed: boolean } | null>(null);
+
+  // The app Header lives inside the feed page (like the transactions page's
+  // header), so it slides with the feed instead of vanishing the moment the
+  // user leaves the feed. The feed page cannot call AppShell's setState, so
+  // the Header's inputs travel through context. The Sidebar stays in
+  // AppShell (a fixed overlay, not part of any page); only the trigger to
+  // open it is passed down. Memoised so the provider value only changes
+  // when the user or the unread count changes.
+  const headerValue = useMemo(() => ({
+    user: user ? { name: user.name, avatarUrl: user.avatarUrl } : null,
+    unreadNotifications: unread,
+    onOpenSidebar: () => setIsSidebarOpen(true),
+    onOpenNotifications: () => router.push('/notifications'),
+    onRefreshData: async () => {
+      window.dispatchEvent(new Event('refresh-feed'));
+    },
+  }), [user, unread, router]);
 
   const isAuthPage = pathname === '/login' || pathname === '/signup' || pathname === '/forgot-password' || pathname === '/reset-password' || pathname === '/auth/callback' || pathname === '/complete-profile';
   // /chats uses the same shell mechanism as every other page now: no
@@ -359,10 +377,22 @@ export const AppShell = ({ children }: AppShellProps) => {
   // back on the next launch. Native only; a no-op on web.
   // Dynamic import: the updater SDK is not needed for first paint, so it
   // stays out of the initial chunk and loads in parallel after mount.
+  // Splash: hide the launch splash as soon as the JS app is ready, instead
+  // of waiting for Capgo's update check (sendReadyToJs). On a slow
+  // connection the check held the splash up ~4.5s after the bundle was
+  // ready, and the feed showed through the fading splash (first-launch
+  // flash). Capgo's autoSplashscreen stays on as the fallback, so the
+  // splash still hides even if this call fails. capacitor.config.ts is
+  // untouched: autoUpdate stays 'atBackground'.
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
     import('@capgo/capacitor-updater')
       .then(({ CapacitorUpdater }) => CapacitorUpdater.notifyAppReady())
+      .then(() =>
+        import('@capacitor/splash-screen')
+          .then(({ SplashScreen }) => SplashScreen.hide())
+          .catch(() => { /* non-fatal: Capgo auto-hide is the fallback */ }),
+      )
       .catch(() => { /* non-fatal */ });
   }, []);
 
@@ -943,11 +973,18 @@ export const AppShell = ({ children }: AppShellProps) => {
   // directly without React ever putting the animation classes back.
   const classFor = (e: KeptEntry, role: EntryRole): string => {
     const pad = e.pathname === '/chats' ? 'w-full px-0' : 'w-full px-4 md:px-8';
+    // Every page is opaque (the app background). Without this the incoming
+    // page is transparent during the slide, so the outgoing page shows
+    // through it: the slide reads as a fade, and the route skeleton's blocks
+    // look painted on the page underneath instead of sliding in with the
+    // page. The colour matches the shell root exactly, so nothing changes
+    // when there is no transition.
+    const bg = 'bg-gray-50 dark:bg-background';
     if (role === 'current') {
       const enter = transition?.animate && transition.currentId === e.id ? ` ${ENTER_CLASS[transition.motion]}` : '';
-      return `${pad} relative z-10${enter}`;
+      return `${pad} relative z-10 ${bg}${enter}`;
     }
-    if (role === 'leaving' && transition) return `${pad} z-0 vendi-page-leaving ${EXIT_CLASS[transition.motion]}`;
+    if (role === 'leaving' && transition) return `${pad} z-0 vendi-page-leaving ${bg} ${EXIT_CLASS[transition.motion]}`;
     return `${pad} relative z-0 vendi-page-hidden`;
   };
   /* eslint-enable react-hooks/refs */
@@ -964,46 +1001,14 @@ export const AppShell = ({ children }: AppShellProps) => {
     return <EmailVerificationGate email={user.email} />;
   }
 
-  const isDashboard = pathname === '/' || pathname === '' || pathname === '/index';
-
   return (
     <div className="fixed inset-0 w-full h-full bg-gray-50 dark:bg-background text-gray-900 dark:text-white flex flex-col font-sans antialiased overflow-hidden pt-safe">
-      
-      {/* App header (feed only). It is an OVERLAY, not a flex sibling: it is
-          absolutely positioned over main's top edge (top = the safe-area
-          inset, so it sits exactly where the old in-flow header sat), so it
-          never takes layout space and main is full height on every route.
-          Mounting, unmounting, or fading it can never move main or the page
-          inside it — that is what the old flex header got wrong: it took
-          3rem of layout space on the feed, so leaving the feed moved main's
-          top edge up 48px in the same commit as the navigation, and the
-          incoming page slid in 48px higher than the outgoing one (a
-          diagonal). Now the slide is purely horizontal. The wrapper stays
-          mounted and only its opacity changes (150ms, matching the tab
-          crossfade), so the header fades instead of popping; off the feed
-          it is transparent and untouchable. Under reduced motion the fade
-          snaps (see .vendi-app-header in globals.css). */}
-      <div
-        className="vendi-app-header absolute left-0 right-0 z-40 overflow-hidden"
-        style={{
-          top: 'var(--sat)',
-          height: '3rem',
-          opacity: isDashboard ? 1 : 0,
-          pointerEvents: isDashboard ? 'auto' : 'none',
-        }}
-        aria-hidden={!isDashboard}
-      >
-        <Header 
-          onOpenSidebar={() => setIsSidebarOpen(true)} 
-          user={user} 
-          unreadNotifications={unread} 
-          onOpenNotifications={() => router.push('/notifications')}
-          onRefreshData={async () => {
-            window.dispatchEvent(new Event('refresh-feed'));
-          }}
-        />
-      </div>
-
+      {/* No AppShell header any more. The app Header lives inside the feed
+          page (like the transactions page's header), so it slides with the
+          feed instead of vanishing the moment the user leaves the feed.
+          Its callbacks reach the feed through AppHeaderContext (see below);
+          the Sidebar stays here because it is a fixed overlay, not part of
+          any page. */}
       <Sidebar isOpen={isSidebarOpen} onClose={() => setIsSidebarOpen(false)} user={user} />
 
       {/* Content clearance = nav height + bottom inset, so the last row never
@@ -1011,6 +1016,9 @@ export const AppShell = ({ children }: AppShellProps) => {
           gesture-nav phones keep the tighter spacing. /chats is the one
           exception: its nav slides down while the room is open, so it
           needs only the bottom inset — the room fills the rest. */}
+      {/* The feed page renders the app Header (in-page, like the transactions
+          page's header). Its callbacks come from this provider. */}
+      <AppHeaderContext.Provider value={headerValue}>
       <main
         id="main-scroll-container"
         className={`flex-1 w-full ${pathname === '/chats' ? 'overflow-hidden' : 'overflow-y-auto overflow-x-clip overscroll-y-contain'} relative`}
@@ -1057,6 +1065,7 @@ export const AppShell = ({ children }: AppShellProps) => {
           {/* eslint-enable react-hooks/refs */}
         </div>
       </main>
+      </AppHeaderContext.Provider>
 
       <div className="absolute bottom-0 left-0 right-0 w-full z-50 pointer-events-none">
         <div className="pointer-events-auto">

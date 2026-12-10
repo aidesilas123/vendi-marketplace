@@ -11,7 +11,9 @@ import { supabase } from '@/lib/supabase';
 import { usePlatformSettings } from '@/shared/hooks/usePlatformSettings';
 import { notify } from '@/lib/notify';
 import { calcFees, naira } from '@/lib/pricing';
-import { loadFlutterwaveScript, payWithFlutterwave } from '@/lib/flutterwave';
+import { loadFlutterwaveScript, payWithFlutterwave, closeFlutterwaveCheckout } from '@/lib/flutterwave';
+import { isWalletSetUp } from '@/features/wallet/useWallet';
+import { registerBackHandler } from '@/shared/HardwareBackButton';
 import { Skeleton } from '@/shared/Skeleton/Skeleton';
 import { BuySkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { Avatar } from '@/shared/Avatar';
@@ -96,6 +98,45 @@ async function fetchWallet(userId: string) {
   return await res.json();
 }
 
+// Flutterwave's own loading UI: its v3 script shows a full-screen spinner
+// (#rve_spinner_container_0999) and injects the checkout iframe
+// (#flwpugpaidid) only AFTER an async upgrade-check fetch resolves, so
+// between FlutterwaveCheckout() being called and either node appearing the
+// screen is bare. Resolves the moment either node is in the DOM — that is
+// the handoff point where Flutterwave has taken over the screen — or after
+// the timeout, so a checkout that never loads can never leave a loading
+// overlay stuck up forever. Never rejects.
+function waitForFlutterwaveCheckoutUi(timeoutMs = 20000): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof document === 'undefined' || !document.body) {
+      resolve();
+      return;
+    }
+    const found = () =>
+      !!document.getElementById('rve_spinner_container_0999') ||
+      !!document.getElementById('flwpugpaidid');
+    if (found()) {
+      resolve();
+      return;
+    }
+    let done = false;
+    let observer: MutationObserver | null = null;
+    let timer: number | undefined; // window.setTimeout returns a number
+    const finish = () => {
+      if (done) return;
+      done = true;
+      observer?.disconnect();
+      if (timer !== undefined) window.clearTimeout(timer);
+      resolve();
+    };
+    observer = new MutationObserver(() => {
+      if (found()) finish();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    timer = window.setTimeout(finish, timeoutMs);
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /*  Page                                                              */
 /* ------------------------------------------------------------------ */
@@ -119,19 +160,100 @@ export default function BuyPage() {
 
   const [isProcessingTx, setIsProcessingTx] = useState(false);
 
+  // Blurred overlay while the Flutterwave checkout is opening (see
+  // handlePayOnlineFlutterwave): the "Securing Payment..." overlay covers
+  // the script load + server initialize, this one covers the gap after
+  // that — from the sheet sliding down until Flutterwave's own loading UI
+  // appears. False the rest of the time.
+  const [isOpeningCheckout, setIsOpeningCheckout] = useState(false);
+
+  // True from the moment the Flutterwave checkout starts opening until
+  // its modal closes (paid, closed, or back-closed). While true, the
+  // hardware back button closes the checkout instead of leaving the
+  // buy page (see the effect below).
+  const [isFlwCheckoutOpen, setIsFlwCheckoutOpen] = useState(false);
+
+  // System back button: while the Flutterwave checkout is open, back
+  // closes the checkout and stays on the buy page — it must NOT navigate
+  // away mid-payment. Gated on isCurrentPage (same as the checkout
+  // sheet's handler) so it never swallows back presses on a kept page,
+  // and the effect cleanup unregisters it the moment the checkout
+  // closes, so back works normally again. closeFlutterwaveCheckout()
+  // resolves the checkout promise as cancelled, so the normal reconcile
+  // below still runs with cancelled=true, exactly as if the buyer had
+  // tapped Flutterwave's own close button.
+  useEffect(() => {
+    if (!isFlwCheckoutOpen || !isCurrentPage) return;
+    return registerBackHandler(() => {
+      closeFlutterwaveCheckout();
+      return true;
+    });
+  }, [isFlwCheckoutOpen, isCurrentPage]);
+
   // Modal & Pin State
   const [activeModal, setActiveModal] = useState<'none' | 'checkout' | 'pin'>('none');
   // Client-only mount flag for the portaled bottom bar (avoids SSR mismatch).
   const [barMounted, setBarMounted] = useState(false);
   useEffect(() => { setBarMounted(true); }, []);
   const [pin, setPin] = useState('');
-  const [pinMode, setPinMode] = useState<'create' | 'confirm' | 'verify'>('create');
-  const [tempPin, setTempPin] = useState('');
+  // PIN creation never happens on this page: the PIN is set only in the
+  // wallet setup wizard (which needs the email OTP for a first-time set).
+  // This sheet only ever verifies the existing PIN — see processPin.
 
-  // A payment started from this page but not yet reconciled (the buyer is
-  // in the browser, or came back before it finished). Tapping the online
-  // button again checks THIS payment instead of starting a new one, so the
-  // buyer can never be charged twice for the same order. The reference
+  // Flutterwave warning modal: shown before the Flutterwave checkout
+  // opens, so the buyer can still choose the cheaper wallet path. It is
+  // not a block: "Continue with Flutterwave" carries on as before.
+  const [flwWarningOpen, setFlwWarningOpen] = useState(false);
+
+  // Where wallet setup sends the buyer back to: this same checkout,
+  // with the offer kept when one was negotiated.
+  const setupReturnTo = productId
+    ? `/buy?id=${encodeURIComponent(productId)}${offerQuery ? `&offer=${encodeURIComponent(offerQuery)}` : ''}`
+    : null;
+  const goToWalletSetup = () => {
+    if (!setupReturnTo) {
+      router.push('/wallet?setup=1');
+      return;
+    }
+    router.push(`/wallet?setup=1&return=${encodeURIComponent(setupReturnTo)}`);
+  };
+
+  // "Pay with wallet instead" from the Flutterwave warning: setup first
+  // when the wallet is not set up, the PIN flow when it is set up and
+  // funded, the wallet page to fund it when it is set up but short.
+  const payWithWalletInstead = () => {
+    setFlwWarningOpen(false);
+    if (!isWalletSetUp(wallet)) {
+      goToWalletSetup();
+      return;
+    }
+    if (hasEnoughFunds) {
+      handleProceedToPin();
+      return;
+    }
+    router.push('/wallet');
+  };
+
+  // System back button: while the Flutterwave warning is open, back
+  // closes the warning instead of leaving the buy page. Registered after
+  // the sheet's handler, so it runs first (most recent first).
+  useEffect(() => {
+    if (!flwWarningOpen || !isCurrentPage) return;
+    return registerBackHandler(() => {
+      setFlwWarningOpen(false);
+      return true;
+    });
+  }, [flwWarningOpen, isCurrentPage]);
+
+  // Escape closes the Flutterwave warning too.
+  useEffect(() => {
+    if (!flwWarningOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFlwWarningOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [flwWarningOpen]);
   // always carries the FLW- prefix (Flutterwave is the only online provider).
   const [onlinePendingRef, setOnlinePendingRef] = useState<string | null>(null);
 
@@ -323,15 +445,20 @@ export default function BuyPage() {
 
   /* --------------------------------- actions ---------------------------------- */
 
+  // Wallet pay: the wallet must be set up first (account number, PIN,
+  // payout bank) — PIN creation never happens here. A wallet that is not
+  // set up goes to the setup wizard and back to this checkout; a set up
+  // wallet opens the PIN pad to verify the existing PIN.
   const handleProceedToPin = () => {
+    if (!isWalletSetUp(wallet)) {
+      goToWalletSetup();
+      return;
+    }
     if (!hasEnoughFunds) {
       router.push('/wallet');
       return;
     }
-    const hasPinSet = wallet?.pin_set === true;
-    setPinMode(hasPinSet ? 'verify' : 'create');
     setPin('');
-    setTempPin('');
     setActiveModal('pin');
   };
 
@@ -346,13 +473,17 @@ export default function BuyPage() {
     if (!product || isProcessingTx) return;
 
     // A payment is already running for this order — check it instead of
-    // starting (and charging) a second one.
+    // starting (and charging) a second one. The warning is only for a
+    // NEW payment, so a re-check skips it.
     if (onlinePendingRef) {
       await reconcileOnlinePayment(onlinePendingRef);
       return;
     }
 
-    await handlePayOnlineFlutterwave();
+    // First show the warning modal: the buyer may not know the wallet
+    // path is cheaper. The modal's Continue button calls the Flutterwave
+    // flow below; nothing here starts a payment yet.
+    setFlwWarningOpen(true);
   };
 
   // Online payment with Flutterwave (direct escrow), Inline modal: the
@@ -407,11 +538,29 @@ export default function BuyPage() {
       if (!paymentReference || !gatewayTotal) throw new Error('Could not start the online payment');
 
       setOnlinePendingRef(paymentReference);
+      // Swap overlays: the "Securing Payment..." overlay covered the
+      // script load + server initialize. From here until Flutterwave's own
+      // loading UI appears, nothing covers the screen — FlutterwaveCheckout
+      // first does an async upgrade-check fetch, and only then shows its
+      // own spinner and injects the checkout iframe, which itself starts
+      // hidden (opacity 0) until the hosted page signals ready. On a slow
+      // connection that gap is seconds of idle screen. Keep a blurred
+      // overlay up across it; the watcher below drops it the moment
+      // Flutterwave's spinner/iframe appears, or after the timeout, so it
+      // can never stick if the checkout fails to load.
       setIsProcessingTx(false);
+      setIsOpeningCheckout(true);
       // Slide the sheet down: the Flutterwave modal opens over the buy page.
       // Reopening the sheet shows "Check my Flutterwave payment" for this
       // same payment.
       setActiveModal('none');
+      // The checkout is opening from here until payWithFlutterwave
+      // resolves: back closes it instead of leaving the page.
+      setIsFlwCheckoutOpen(true);
+
+      // Fire-and-forget: hide the opening overlay the moment Flutterwave
+      // takes over the screen. Never blocks the modal, and never rejects.
+      void waitForFlutterwaveCheckoutUi().then(() => setIsOpeningCheckout(false));
 
       const result = await payWithFlutterwave({
         publicKey,
@@ -420,6 +569,11 @@ export default function BuyPage() {
         customerName,
         customerEmail,
       });
+      // Modal closed (or the checkout failed to open) — the opening
+      // overlay is done either way; reconcile shows the processing overlay
+      // itself. Back works normally again from here.
+      setIsFlwCheckoutOpen(false);
+      setIsOpeningCheckout(false);
       // Modal closed — a payment may have started, now check it. A paid
       // payment that was closed before completing still counts — the
       // reconcile finds out.
@@ -430,6 +584,8 @@ export default function BuyPage() {
       } else {
         showToast(error.message || 'Could not start the online payment', 'error');
       }
+      setIsFlwCheckoutOpen(false);
+      setIsOpeningCheckout(false);
       setIsProcessingTx(false);
     }
   };
@@ -511,7 +667,7 @@ export default function BuyPage() {
 
           // Escrow hold -> buyer (same words as the wallet path).
           // Skipped when the server amounts could not be resolved — the
-          // buyer is still taken to the order page, which reads the
+          // buyer is still taken to the success page, which reads the
           // server's numbers; no local fallback is ever shown.
           if (userId && totalChargePaid != null) {
             void notify({
@@ -531,7 +687,10 @@ export default function BuyPage() {
           }
 
           globalMutate(['product', product.id]);
-          router.push(`/order?ref=${data.reference}`);
+          // Success screen first: replace this page with /buy/success
+          // (it reads the order by ?ref= and offers View order), so back
+          // never returns to the now-sold buy page.
+          router.replace(`/buy/success?ref=${data.reference}`);
           return;
         }
 
@@ -606,50 +765,22 @@ export default function BuyPage() {
     }
   };
 
+  // Verify only. The PIN is checked once, at the charge: process-escrow
+  // verifies it on the server before it debits anything. A separate
+  // verify call here would check the same PIN twice — and burn two failed
+  // attempts on one wrong entry. A wrong PIN still comes back as
+  // 'Incorrect PIN' from the charge. PIN creation never happens here: a
+  // wallet without a PIN is not set up, so the buyer is sent to the
+  // wallet setup wizard before this sheet can open.
   const processPin = async (completedPin: string) => {
-    if (pinMode === 'create') {
-      setTempPin(completedPin);
+    setIsProcessingTx(true);
+    try {
+      const paid = await executeEscrowPayment(completedPin);
+      if (!paid) setPin('');
+    } catch (error: any) {
+      showToast(error.message, 'error');
       setPin('');
-      setPinMode('confirm');
-    }
-    else if (pinMode === 'confirm') {
-      if (completedPin === tempPin) {
-        setIsProcessingTx(true);
-        try {
-          const { data: { session } } = await supabase.auth.getSession();
-          const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/manage-pin`, {
-            method: 'POST',
-            headers: { 'Authorization': `Bearer ${session?.access_token}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'set', pin: completedPin })
-          });
-          if (!res.ok) throw new Error('Failed to set PIN');
-          // Mark the cached wallet as having a PIN without refetching it
-          mutateWallet((prev: any) => (prev ? { ...prev, pin_set: true } : prev), { revalidate: false });
-          await executeEscrowPayment(completedPin);
-        } catch (error: any) {
-          showToast(error.message, 'error');
-          setPin(''); setTempPin(''); setPinMode('create');
-        } finally { setIsProcessingTx(false); }
-      } else {
-        showToast('PINs do not match.', 'error');
-        setPin(''); setTempPin(''); setPinMode('create');
-      }
-    }
-    else if (pinMode === 'verify') {
-      // The PIN is checked once, at the charge: process-escrow verifies it
-      // on the server before it debits anything. A separate verify call
-      // here would check the same PIN twice - and burn two failed attempts
-      // on one wrong entry. A wrong PIN still comes back as
-      // 'Incorrect PIN' from the charge.
-      setIsProcessingTx(true);
-      try {
-        const paid = await executeEscrowPayment(completedPin);
-        if (!paid) setPin('');
-      } catch (error: any) {
-        showToast(error.message, 'error');
-        setPin('');
-      } finally { setIsProcessingTx(false); }
-    }
+    } finally { setIsProcessingTx(false); }
   };
 
   // Wallet escrow: the PIN the user just entered is sent with the charge —
@@ -954,12 +1085,44 @@ export default function BuyPage() {
     <>
       <Toast {...toast} onClose={hideToast} />
 
-      {isProcessingTx && (
-        <div className="fixed inset-0 z-[200] flex flex-col items-center justify-center p-4 bg-black/60 backdrop-blur-md animate-in fade-in">
+      {/* Payment processing: blurred loading overlay while the PIN is being
+          verified / the escrow payment is processing. Portaled to <body> at
+          z-220 — the same loader as the Flutterwave opening overlay below
+          (same blurred overlay + spinner, same z, same isCurrentPage gate).
+          It MUST be portaled at z-220: the old in-page overlay sat at z-200
+          while the PIN sheet (PinPadModal) stays open during verification —
+          its panel is portaled at z-210, so it painted over the loader and
+          the loader was invisible behind the sheet. z-220 sits above the
+          PIN panel (z-210) and the checkout sheet panel (z-210), and the
+          portal escapes the transformed page wrappers that trap in-page
+          `fixed`. Gated by isCurrentPage like the other buy-page portaled
+          elements, so it never leaks onto another page. The PIN sheet stays
+          mounted underneath (activeModal is still 'pin' while processing);
+          this overlay covers it until verification/payment finishes. */}
+      {isCurrentPage && isProcessingTx && createPortal(
+        <div className="fixed inset-0 z-[220] flex flex-col items-center justify-center p-4 bg-black/60 backdrop-blur-md animate-in fade-in">
           <div className="w-16 h-16 border-4 border-orange-500 border-t-transparent rounded-full animate-spin mb-6 shadow-[0_0_20px_rgba(249,115,22,0.6)]"></div>
           <p className="text-white font-black text-xl animate-pulse tracking-wide">Securing Payment...</p>
           <p className="text-gray-300 text-sm mt-2">Please do not close this app.</p>
-        </div>
+        </div>,
+        document.body
+      )}
+
+      {/* Checkout opening: blurred loading overlay while Flutterwave's own
+          UI loads. Portaled to <body> at z-220 (above the checkout sheet's
+          z-200) and gated by isCurrentPage, like the other buy-page
+          portaled elements, so it never leaks onto another page. Same
+          blurred style as the processing overlay above. Hidden the moment
+          Flutterwave shows its spinner/iframe, or after the watcher
+          timeout — never by the modal closing, so a failed checkout load
+          leaves the buyer on a usable page with the error visible. */}
+      {isCurrentPage && isOpeningCheckout && createPortal(
+        <div className="fixed inset-0 z-[220] flex flex-col items-center justify-center p-4 bg-black/60 backdrop-blur-md animate-in fade-in">
+          <div className="w-16 h-16 border-4 border-orange-500 border-t-transparent rounded-full animate-spin mb-6 shadow-[0_0_20px_rgba(249,115,22,0.6)]"></div>
+          <p className="text-white font-black text-xl animate-pulse tracking-wide">Opening Flutterwave...</p>
+          <p className="text-gray-300 text-sm mt-2">Please do not close this app.</p>
+        </div>,
+        document.body
       )}
 
       {/* Rubber-band wrapper: stays mounted in every state so the bounce always has its element */}
@@ -991,6 +1154,55 @@ export default function BuyPage() {
         document.body
       )}
 
+      {/* Flutterwave warning: paying from the wallet costs less and the
+          seller can withdraw once the deal is done; paying with
+          Flutterwave costs more in fees and can be slower. Portaled to
+          <body> at z-220 (above the checkout sheet's z-210 panel) and
+          gated by isCurrentPage, like the other buy-page portaled
+          elements, so it never leaks onto another page. Dismissing it
+          starts no payment. */}
+      {isCurrentPage && flwWarningOpen && createPortal(
+        <>
+          <div
+            className="fixed inset-0 z-[220] bg-black/60 backdrop-blur-sm"
+            onClick={() => setFlwWarningOpen(false)}
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Paying with Flutterwave costs more"
+            className="fixed inset-x-0 bottom-0 z-[230] rounded-t-3xl bg-white text-gray-900 dark:bg-[#171717] dark:text-white"
+          >
+            <div className="mx-auto max-w-md px-6 pb-[calc(var(--sab)+40px)] pt-3">
+              <div className="mx-auto mb-7 h-1.5 w-12 rounded-full bg-gray-300 dark:bg-gray-700" />
+              <h3 className="text-xl font-black">Paying with Flutterwave costs more</h3>
+              <p className="mt-3 text-sm leading-relaxed text-gray-500 dark:text-gray-400">
+                Paying from your wallet costs less and the seller can withdraw once the deal is done. Paying with
+                Flutterwave costs more in fees and can be slower.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setFlwWarningOpen(false);
+                  void handlePayOnlineFlutterwave();
+                }}
+                className="mt-8 h-12! min-h-12! w-full rounded-full! border-0! bg-orange-500! px-8! py-0! text-sm! font-bold! text-white! shadow-none!"
+              >
+                Continue with Flutterwave
+              </button>
+              <button
+                type="button"
+                onClick={payWithWalletInstead}
+                className="mt-3 h-12! min-h-12! w-full rounded-full! bg-transparent! px-8! py-0! text-sm! font-bold! text-gray-500! shadow-none! dark:text-gray-400!"
+              >
+                Pay with wallet instead
+              </button>
+            </div>
+          </div>
+        </>,
+        document.body
+      )}
+
       {ready && (
         <>
           {/* Extracted Modals */}
@@ -1004,8 +1216,10 @@ export default function BuyPage() {
             isPromo={fees.isPromo}
             wallet={wallet}
             hasEnoughFunds={hasEnoughFunds}
+            walletSetUp={isWalletSetUp(wallet)}
+            onSetupWallet={goToWalletSetup}
             onConfirmPayment={handleProceedToPin}
-            onTopUp={() => router.push('/wallet?topup=1')}
+            onTopUp={() => router.push('/wallet')}
             gatewayFee={gatewayFee}
             gatewayVat={gatewayVat}
             gatewayTotal={gatewayTotal}
@@ -1016,8 +1230,7 @@ export default function BuyPage() {
 
           <PinPadModal
             isOpen={activeModal === 'pin'}
-            onClose={() => { setActiveModal('checkout'); setPin(''); setTempPin(''); }}
-            pinMode={pinMode}
+            onClose={() => { setActiveModal('checkout'); setPin(''); }}
             pin={pin}
             totalCharge={totalCharge}
             onPinPress={handlePinPress}

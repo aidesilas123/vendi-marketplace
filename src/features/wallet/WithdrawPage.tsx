@@ -14,6 +14,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
+import { registerBackHandler } from '@/shared/HardwareBackButton';
 import useSWR from 'swr';
 import IonIcon from '@/shared/Icon/Icon';
 import {
@@ -43,16 +44,17 @@ type PinMode = 'create' | 'confirm' | 'verify';
 
 // `!` beats the app's global <button>/<input> styles (padding, height, borders, background)
 const FLAT_BTN = 'bg-transparent! border-0! shadow-none! p-0!';
-// Orange outline for the bank + account number fields
-const ORANGE_BORDER = 'border-2! border-solid! border-orange-500!';
-const ORANGE_FOCUS = 'focus:ring-4 focus:ring-orange-500/20';
+// The orange border is gone from every input box on this page: only the
+// grey input area is left, with no border and no focus ring either.
+// (The bank picker's search bar was the last orange border; it is
+// removed below, and the ORANGE_BORDER constant is gone with it.)
 const CHIP = 'rounded-full! px-3.5! py-2.5! text-[13px]! font-semibold! shadow-none! border-0! disabled:opacity-40';
 
 /* -------------------------------------------------------------------------- */
 /*  PIN keypad                                                                 */
 /* -------------------------------------------------------------------------- */
 
-function PinPad({
+export function PinPad({
   pin,
   onDigit,
   onBackspace,
@@ -96,7 +98,7 @@ function PinPad({
 /*  Bank picker (portal, so it is independent of the page's scroll/gestures)   */
 /* -------------------------------------------------------------------------- */
 
-function BankPicker({
+export function BankPicker({
   banks,
   loading,
   error,
@@ -121,6 +123,24 @@ function BankPicker({
     return (banks ?? []).filter((b) => b.name.toLowerCase().includes(q));
   }, [banks, query]);
 
+  // System back button: while the picker is open, back closes the picker
+  // instead of leaving the withdraw page (or stepping back in the setup
+  // wizard, which also uses this picker). The Fix 5 pattern from
+  // CheckoutBottomSheet: register only while open + isCurrentPage, and
+  // the effect cleanup unregisters on close, so back navigates normally
+  // again. Returning true consumes the press. This handler is registered
+  // after the page/wizard handlers (the picker mounts on top of them),
+  // and HardwareBackButton runs the most recently registered handler
+  // first — so the picker, not the page underneath, gets the press.
+  // (The picker only renders while open, so "open" is just "mounted".)
+  useEffect(() => {
+    if (!isCurrentPage) return;
+    return registerBackHandler(() => {
+      onClose();
+      return true;
+    });
+  }, [isCurrentPage, onClose]);
+
   if (typeof document === 'undefined' || !isCurrentPage) return null;
 
   return createPortal(
@@ -138,7 +158,7 @@ function BankPicker({
       </div>
 
       <div className="shrink-0 px-5 pb-4">
-        <div className={`flex items-center gap-3 rounded-2xl bg-gray-200/60 px-4 dark:bg-white/10 ${ORANGE_BORDER}`}>
+        <div className="flex items-center gap-3 rounded-2xl bg-gray-200/60 px-4 dark:bg-white/10">
           <IonIcon icon={searchOutline} className="text-lg text-gray-500" />
           <input
             type="text"
@@ -212,7 +232,6 @@ export default function WithdrawPage({
   const [bank, setBank] = useState<Bank | null>(null);
   const [accountNumber, setAccountNumber] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
-
   const [pin, setPin] = useState('');
   const [pinMode, setPinMode] = useState<PinMode>(wallet.pin_set ? 'verify' : 'create');
   const [tempPin, setTempPin] = useState('');
@@ -250,6 +269,26 @@ export default function WithdrawPage({
   }, [amount, accountNumber, bank]);
 
   const { data: banks, error: banksError, isLoading: banksLoading, mutate: reloadBanks } = useBanks();
+
+  // Prefill the recipient from the bank account saved in wallet setup, so
+  // a user who already gave their account does not type it again. Once
+  // only, and only while the user has not picked anything yet: a later
+  // edit by the user is never clobbered.
+  const payoutPrefilledRef = useRef(false);
+  useEffect(() => {
+    if (payoutPrefilledRef.current || !banks?.length) return;
+    if (!wallet.payout_account_number || !wallet.payout_bank_code) return;
+    if (bank || accountNumber) return;
+    payoutPrefilledRef.current = true;
+    setBank(
+      banks.find((b) => b.code === wallet.payout_bank_code) ?? {
+        code: wallet.payout_bank_code,
+        name: wallet.payout_bank_name ?? wallet.payout_bank_code,
+      },
+    );
+    setAccountNumber(wallet.payout_account_number);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [banks, wallet.payout_account_number, wallet.payout_bank_code]);
 
   // Verify the account name against the live banking network as soon as bank + 10 digits are set
   const canResolve = !!bank && accountNumber.length === 10;
@@ -535,7 +574,7 @@ export default function WithdrawPage({
                   onChange={(e) => handleAmountChange(e.target.value)}
                   placeholder="0.00"
                   aria-label="Amount to withdraw"
-                  className={`h-16 w-full rounded-2xl bg-gray-200/60 pl-10 pr-4 text-left text-lg font-semibold outline-none dark:bg-white/10 ${ORANGE_BORDER} ${ORANGE_FOCUS}`}
+                  className={`h-16 w-full rounded-2xl bg-gray-200/60 pl-10 pr-4 text-left text-lg font-semibold outline-none dark:bg-white/10`}
                 />
               </div>
               <p className={`mt-2 h-4 px-1 text-left text-xs font-medium text-red-500 ${amountHint ? '' : 'invisible'}`}>{amountHint || '.'}</p>
@@ -570,7 +609,7 @@ export default function WithdrawPage({
                 <button
                   type="button"
                   onClick={() => setPickerOpen(true)}
-                  className={`flex h-16! min-h-16! w-full items-center justify-between rounded-2xl! bg-gray-200/60! px-4! py-0! text-left text-base font-semibold shadow-none! dark:bg-white/10! ${ORANGE_BORDER}`}
+                  className={`flex h-16! min-h-16! w-full items-center justify-between rounded-2xl! bg-gray-200/60! px-4! py-0! text-left text-base font-semibold shadow-none! dark:bg-white/10!`}
                 >
                   <span className={`truncate pr-3 ${bank ? '' : 'text-gray-400'}`}>{bank ? bank.name : 'Select bank'}</span>
                   <IonIcon icon={chevronForwardOutline} className="shrink-0 text-gray-400" />
@@ -586,7 +625,7 @@ export default function WithdrawPage({
                   value={accountNumber}
                   onChange={(e) => setAccountNumber(e.target.value.replace(/\D/g, '').slice(0, 10))}
                   placeholder="0000000000"
-                  className={`h-16 w-full rounded-2xl bg-gray-200/60 px-4 text-lg font-semibold tracking-widest outline-none dark:bg-white/10 ${ORANGE_BORDER} ${ORANGE_FOCUS}`}
+                  className={`h-16 w-full rounded-2xl bg-gray-200/60 px-4 text-lg font-semibold tracking-widest outline-none dark:bg-white/10`}
                 />
                 <div className="mt-4 min-h-6 px-1">
                   {canResolve && resolving && (
@@ -642,7 +681,7 @@ export default function WithdrawPage({
                     placeholder="000000"
                     aria-label="Verification code"
                     autoComplete="one-time-code"
-                    className={`h-16 w-full rounded-2xl bg-gray-200/60 px-4 text-center text-lg font-semibold tracking-[0.5em] outline-none dark:bg-white/10 ${ORANGE_BORDER} ${ORANGE_FOCUS}`}
+                    className={`h-16 w-full rounded-2xl bg-gray-200/60 px-4 text-center text-lg font-semibold tracking-[0.5em] outline-none dark:bg-white/10`}
                   />
                 </div>
                 <button

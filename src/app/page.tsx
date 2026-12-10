@@ -17,7 +17,10 @@ import IonIcon from '@/shared/Icon/Icon';
 import { searchOutline, cameraOutline, cloudOfflineOutline, timeOutline, trendingUpOutline, shieldCheckmarkOutline, closeOutline } from 'ionicons/icons';
 import { VanIcon } from '@/shared/Icon/VanIcon';
 import { useHideOnScroll } from '@/shared/hooks/useHideOnScroll';
+import { Header } from '@/shared/Navigation/Header';
+import { useAppHeader } from '@/shared/Navigation/AppHeaderContext';
 import { useScrollRestore } from '@/shared/hooks/useScrollRestore';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import { registerBackHandler } from '@/shared/HardwareBackButton';
 import Link from 'next/link';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
@@ -38,7 +41,7 @@ const BADGE_HIDDEN = -(BADGE_SIZE + 16); // badge travel when fully hidden above
 const SEARCH_ROW_HEIGHT = 44; // px: 8px top padding + 36px controls. Update if you resize them.
 const FILTER_DELAY = 350;        // ms the spinner shows before new results appear
 const FILTER_STRIP_HEIGHT = 48;  // px of space the spinner opens below the pills
-const INITIAL_PAGE_SIZE = 30;
+const INITIAL_PAGE_SIZE = 12;
 
 const EMPTY: any[] = [];
 
@@ -342,6 +345,13 @@ async function fetchProducts(
 }
 
 export default function HomeFeed() {
+  // The app Header (Vendi logo, refresh, notifications, avatar) is rendered
+  // by this page, like the transactions page's header, so it slides with
+  // the feed instead of vanishing the moment the user leaves the feed. Its
+  // callbacks come from AppShell through context (the Sidebar state lives
+  // in AppShell). If the context is ever absent, the header still renders
+  // with safe defaults (logged-out state, no-op callbacks).
+  const appHeader = useAppHeader();
   const [searchQuery, setSearchQuery] = useState("");
   const [activeCategory, setActiveCategory] = useState("All");
 
@@ -730,25 +740,49 @@ export default function HomeFeed() {
     if (!isLoading && products.length > 0) hasShownContentRef.current = true;
   }, [isLoading, products.length]);
 
-  useEffect(() => registerBackHandler(() => {
-    const main = document.getElementById('main-scroll-container');
-    if (main && main.scrollTop > 400) {
-      main.scrollTo({ top: 0, behavior: 'smooth' });
-      window.dispatchEvent(new Event('refresh-feed'));
-      return true;
-    }
-  }), []);
+  // True only while the feed is the page on screen (A2's IsCurrentPage
+  // context: false for a kept or leaving page). The forward cache keeps this
+  // page mounted while the user is on other pages, so anything registered
+  // here must check it — see the back handlers below.
+  const isCurrentPage = useIsCurrentPage();
+
+  // System back on the FEED ONLY, while scrolled down: scroll back to the
+  // top instead of exiting. The handler is registered ONLY while the feed
+  // is current, and unregistered the moment it is kept: back handlers are
+  // global (a module-level list in HardwareBackButton), so a handler
+  // registered once on mount stays live on every other page. Before this
+  // fix it fired there too — the shared main scroller is every page's
+  // scroller, so one back press on ANY page scrolled past 400 jumped that
+  // page to the top, refreshed the (background) feed, and swallowed the
+  // press, so back never navigated. That one leaked handler was both
+  // reported symptoms.
+  // Back on the feed ALSO refreshes the feed: that is the expected feed
+  // behaviour (scroll to top + refresh), and it happens ONLY on the feed
+  // because the handler is registered only while the feed is current.
+  // Pull-to-refresh and the header refresh button still refresh too
+  // (they call refreshFeed / dispatch 'refresh-feed' directly).
+  useEffect(() => {
+    if (!isCurrentPage) return;
+    return registerBackHandler(() => {
+      const main = document.getElementById('main-scroll-container');
+      if (main && main.scrollTop > 400) {
+        main.scrollTo({ top: 0, behavior: 'smooth' });
+        window.dispatchEvent(new Event('refresh-feed'));
+        return true;
+      }
+    });
+  }, [isCurrentPage]);
 
   // System back while the search suggestions are open closes just the
   // dropdown (and dismisses the keyboard), not the whole app.
   useEffect(() => {
-    if (!searchFocused) return;
+    if (!searchFocused || !isCurrentPage) return;
     return registerBackHandler(() => {
       setSearchFocused(false);
       if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       return true;
     });
-  }, [searchFocused]);
+  }, [searchFocused, isCurrentPage]);
 
   useEffect(() => {
     if (searchQuery === appliedQuery && activeCategory === appliedCategory) {
@@ -975,15 +1009,29 @@ export default function HomeFeed() {
   return (
     <div
       ref={feedRef}
-      className="relative flex flex-col min-h-full pt-12 pb-24 selection:bg-orange-500/30"
+      className="relative flex flex-col min-h-full bg-gray-50 dark:bg-background pb-24 selection:bg-orange-500/30"
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
       onTouchCancel={handleTouchEnd}
     >
-      {/* Top padding (pt-12) = the app header's height. The header is an
-          overlay over main's top edge (AppShell), so the feed starts below
-          it instead of hiding behind it. */}
+      {/* APP HEADER: rendered by this page (like the transactions page's
+          header), so it slides with the feed instead of vanishing the
+          moment the user leaves the feed. It is sticky top-0 inside the
+          feed's scroll container, so it stays at the top while the feed
+          scrolls; the search bar below it still hides on scroll-down and
+          returns on scroll-up. The -mx-4 breaks it out of the page
+          wrapper's padding so it sits edge-to-edge, like the search bar
+          below it. No pt-12 any more: the header is in flow (h-12), so
+          the content below it already starts underneath it. */}
+      <Header
+        onOpenSidebar={appHeader?.onOpenSidebar ?? (() => {})}
+        onRefreshData={appHeader?.onRefreshData}
+        onOpenNotifications={appHeader?.onOpenNotifications}
+        user={appHeader?.user ?? null}
+        unreadNotifications={appHeader?.unreadNotifications ?? 0}
+        className="-mx-4 md:-mx-8"
+      />
       {/* PULL SPINNER: a floating badge, directly styled via ref. It is
           sticky with zero height, so it never takes layout space and never
           pushes the page down: it sticks to the top of the scroller (just

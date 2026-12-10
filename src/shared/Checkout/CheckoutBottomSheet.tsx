@@ -4,6 +4,14 @@ import { createPortal } from 'react-dom';
 import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import IonIcon from '@/shared/Icon/Icon';
 import { closeOutline, shieldCheckmarkOutline } from 'ionicons/icons';
+import { registerBackHandler } from '@/shared/HardwareBackButton';
+
+// Same slide as every page enter in the app (globals.css --vendi-ease /
+// --vendi-enter-ms): 320ms cubic-bezier(0.22, 1, 0.36, 1). The panel's
+// transform is set inline (drag-to-close needs translateY(dragY)), so the
+// transition is inline too — not a Tailwind class.
+const SHEET_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const SLIDE = `transform 320ms ${SHEET_EASE}`;
 
 interface CheckoutBottomSheetProps {
   isOpen: boolean;
@@ -15,6 +23,11 @@ interface CheckoutBottomSheetProps {
   isPromo: boolean;
   wallet: any;
   hasEnoughFunds: boolean;
+  // Whether the wallet is fully set up (permanent account number, PIN and
+  // payout bank account — see isWalletSetUp). When it is not set up, the
+  // wallet button becomes "Set up wallet to pay" instead of Pay / Top up.
+  walletSetUp: boolean;
+  onSetupWallet: () => void;
   onConfirmPayment: () => void;
   onTopUp: () => void;
   // Online path: Flutterwave takes its fee on top of the total
@@ -35,7 +48,7 @@ interface CheckoutBottomSheetProps {
 }
 
 export const CheckoutBottomSheet = ({
-  isOpen, onClose, product, itemPrice, buyerFee, totalCharge, isPromo, wallet, hasEnoughFunds, onConfirmPayment, onTopUp,
+  isOpen, onClose, product, itemPrice, buyerFee, totalCharge, isPromo, wallet, hasEnoughFunds, walletSetUp, onSetupWallet, onConfirmPayment, onTopUp,
   gatewayFee, gatewayVat, gatewayTotal, onlinePending, onlineProcessing, onPayOnline
 }: CheckoutBottomSheetProps) => {
   const isCurrentPage = useIsCurrentPage();
@@ -68,6 +81,25 @@ export const CheckoutBottomSheet = ({
     };
   }, [isOpen, onClose]);
 
+  // System back button: while the sheet is open, back closes the sheet
+  // instead of leaving the buy page — the same registerBackHandler pattern
+  // the Sidebar drawer and the feed's search dropdown use (a handler that
+  // returns true consumes the press; HardwareBackButton runs the most
+  // recently registered handler first). Gated on isCurrentPage as well as
+  // isOpen: back handlers are global, and the buy page can sit kept (not
+  // current) with the sheet still open in state — e.g. after Top up
+  // navigates to /wallet — so without the gate this handler would swallow
+  // back presses on the wallet page for a sheet that isn't on screen (the
+  // Fix 1 leak). When the sheet closes the effect cleanup unregisters it,
+  // so back navigates normally again.
+  useEffect(() => {
+    if (!isOpen || !isCurrentPage) return;
+    return registerBackHandler(() => {
+      onClose();
+      return true;
+    });
+  }, [isOpen, isCurrentPage, onClose]);
+
   // Touch logic for drag-to-close on handle/header
   const handleTouchStart = (e: React.TouchEvent) => {
     startY.current = e.touches[0].clientY;
@@ -96,11 +128,24 @@ export const CheckoutBottomSheet = ({
   // Portaled to <body> so `fixed inset-0` is truly viewport-relative: the
   // panel reaches the screen bottom and slides over the Confirm & Pay bar
   // instead of stopping short of it inside a transformed page wrapper.
+  // The wrapper itself carries NO visibility class and NO transition. It
+  // used to: `transition-all duration-300` plus, while closed,
+  // `transition-[visibility] delay-300` — and in the built CSS
+  // `transition-all` wins that pair (later rule, same specificity), so the
+  // closed wrapper's effective transition was `all 300ms` with a 300ms
+  // delay: the wrapper's visibility flip was itself a delayed transition,
+  // and the panel's slide was gated behind that flip instead of travelling
+  // visibly up from the bottom edge — the sheet popped in instead of
+  // sliding. The panel now owns visibility (same pattern as
+  // PinPadModal on this page): visible instantly on open, and on close it
+  // slides down first and only turns invisible once the slide has
+  // finished. The backdrop fades itself; nothing on the wrapper needs a
+  // transition.
   if (!mounted || !isCurrentPage) return null;
   return createPortal(
     <div
-      className={`fixed inset-0 z-[200] transition-all duration-300 ${
-        isOpen ? 'pointer-events-auto visible' : 'pointer-events-none invisible transition-[visibility] delay-300'
+      className={`fixed inset-0 z-[200] ${
+        isOpen ? 'pointer-events-auto' : 'pointer-events-none'
       }`}
     >
       {/* Background Blur Overlay */}
@@ -116,10 +161,16 @@ export const CheckoutBottomSheet = ({
         role="dialog"
         aria-modal="true"
         aria-label="Checkout summary"
-        className="absolute bottom-0 left-0 right-0 bg-white dark:bg-[#171717] rounded-t-[32px] shadow-2xl will-change-transform max-h-[90vh] flex flex-col"
+        className={`absolute bottom-0 left-0 right-0 z-[210] bg-white dark:bg-[#171717] rounded-t-[32px] shadow-2xl will-change-transform max-h-[90vh] flex flex-col ${
+          isOpen ? 'visible' : 'invisible pointer-events-none'
+        }`}
         style={{
           transform: isOpen ? `translateY(${dragY > 0 ? dragY : 0}px)` : 'translateY(100%)',
-          transition: dragY > 0 ? 'none' : 'transform 0.35s cubic-bezier(0.32, 0.72, 0, 1)'
+          // Opening: becomes visible instantly, then slides up.
+          // Closing: slides down first, and only turns invisible once the
+          // slide has finished. While dragging the panel follows the
+          // finger with no transition.
+          transition: dragY > 0 ? 'none' : isOpen ? SLIDE : `${SLIDE}, visibility 0s linear 320ms`,
         }}
       >
         {/* Swipe Handle Header Area */}
@@ -188,8 +239,21 @@ export const CheckoutBottomSheet = ({
           </div>
 
           {/* Thickened Action Buttons with strict Inline height overrides */}
-          {hasEnoughFunds ? (
-            <button 
+          {/* Wallet path. When the wallet is not set up yet, the button
+              takes the buyer to wallet setup instead of Pay / Top up:
+              paying with the wallet needs the setup done first (account
+              number, PIN, payout bank). When it is set up, this is
+              exactly as before. */}
+          {!walletSetUp ? (
+            <button
+              onClick={onSetupWallet}
+              style={{ minHeight: '60px', height: '60px', borderRadius: '9999px' }}
+              className="w-full border-none outline-none flex items-center justify-center bg-orange-500 hover:bg-orange-600 text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98]"
+            >
+              Set up wallet to pay
+            </button>
+          ) : hasEnoughFunds ? (
+            <button
               onClick={onConfirmPayment}
               style={{ minHeight: '60px', height: '60px', borderRadius: '9999px' }}
               className="w-full border-none outline-none flex items-center justify-center bg-orange-500 hover:bg-orange-600 text-white font-black text-lg transition-colors cursor-pointer active:scale-[0.98]"
@@ -197,13 +261,18 @@ export const CheckoutBottomSheet = ({
               Pay with Vendi wallet
             </button>
           ) : (
-            <button 
+            <button
               onClick={onTopUp}
               style={{ minHeight: '60px', height: '60px', borderRadius: '9999px' }}
               className="w-full border-none outline-none flex items-center justify-center bg-gray-900 dark:bg-white hover:opacity-90 text-white dark:text-gray-900 font-black text-lg transition-colors cursor-pointer active:scale-[0.98]"
             >
               Top up Vendi wallet
             </button>
+          )}
+          {!walletSetUp && (
+            <p className="text-center text-[11px] text-gray-400 font-bold mt-3">
+              Set up your wallet once to pay from it. It only takes a minute.
+            </p>
           )}
 
           {/* Pay online — the fee is shown here, before the buyer taps,

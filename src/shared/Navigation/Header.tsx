@@ -13,9 +13,15 @@ interface HeaderProps {
   onOpenNotifications?: () => void;
   user: { name: string; avatarUrl?: string } | null;
   unreadNotifications?: number;
+  // Extra classes on the sticky root, e.g. negative margins so the header
+  // breaks out of the page wrapper's padding and sits edge-to-edge (the
+  // feed passes -mx-4 md:-mx-8). The header is sticky, so this must be on
+  // the header itself, not a wrapper around it: a wrapper would be only
+  // 3rem tall and the header could only stick inside it.
+  className?: string;
 }
 
-export const Header = ({ onOpenSidebar, onRefreshData, onOpenNotifications, user, unreadNotifications = 0 }: HeaderProps) => {
+export const Header = ({ onOpenSidebar, onRefreshData, onOpenNotifications, user, unreadNotifications = 0, className = '' }: HeaderProps) => {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
 
@@ -47,7 +53,7 @@ export const Header = ({ onOpenSidebar, onRefreshData, onOpenNotifications, user
   };
 
   return (
-    <div className="sticky top-0 z-50 h-12 bg-gray-50 dark:bg-background px-4 flex items-center justify-between">
+    <div className={`sticky top-0 z-50 h-12 bg-gray-50 dark:bg-background px-4 flex items-center justify-between ${className}`}>
       <div className="flex items-center gap-2">
         <img src="/icon.png" alt="Vendi Logo" className="w-6 h-6 rounded-md object-contain shadow-sm" />
         <span className="vendi-wordmark text-[18px] text-foreground leading-none mb-0">

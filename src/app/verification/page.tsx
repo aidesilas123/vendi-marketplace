@@ -15,9 +15,11 @@ import { GalleryPicker } from '@/app/chats/components/GalleryPicker';
 import { Skeleton } from '@/shared/Skeleton/Skeleton';
 import { VerificationSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { registerBackHandler } from '@/shared/HardwareBackButton';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 import { uploadMedia } from '@/lib/uploadMedia';
-import { payWithFlutterwave } from '@/lib/flutterwave';
+import { payWithFlutterwave, closeFlutterwaveCheckout } from '@/lib/flutterwave';
+import { isWalletSetUp } from '@/features/wallet/useWallet';
 import { PinPadModal } from '@/shared/Checkout/PinPadModal';
 import {
   chevronBackOutline,
@@ -200,6 +202,30 @@ export default function VerificationPage() {
     }
   );
 
+  // Wallet setup state for the pay button (full row, so isWalletSetUp's
+  // Wallet type holds). Read-only: the click re-checks the wallet fresh
+  // before it opens the PIN pad, so this only decides the button label.
+  // undefined = still loading (pay label until known), null = no wallet
+  // row yet (not set up).
+  const { data: walletRow } = useSWR(
+    profile ? ['verification-wallet-setup', profile.id] : null,
+    async ([, id]: [string, string]) => {
+      const { data } = await supabase
+        .from('wallets')
+        .select('*')
+        .eq('user_id', id)
+        .maybeSingle();
+      return data ?? null;
+    },
+    { revalidateOnFocus: false }
+  );
+  const walletPayLabel =
+    walletRow === undefined
+      ? `Pay ₦${VERIFICATION_FEE.toLocaleString()} from wallet`
+      : isWalletSetUp(walletRow)
+        ? `Pay ₦${VERIFICATION_FEE.toLocaleString()} from wallet`
+        : 'Set up wallet';
+
   const { data: latestVerification, isLoading: verificationLoading, mutate: refetchVerification } = useSWR(
     sessionUser ? ['verification-latest', sessionUser.id] : null,
     async ([, id]: [string, string]) => {
@@ -347,13 +373,26 @@ export default function VerificationPage() {
   };
   const [flutterwaveProcessing, setFlutterwaveProcessing] = useState(false);
   const [flutterwavePending, setFlutterwavePending] = useState(false);
+  // True while the Flutterwave checkout is open (see submitWithFlutterwave).
+  // While true, the hardware back button closes the checkout instead of
+  // leaving the page — same pattern as the buy page.
+  const isCurrentPage = useIsCurrentPage();
+  const [isFlwCheckoutOpen, setIsFlwCheckoutOpen] = useState(false);
+  useEffect(() => {
+    if (!isFlwCheckoutOpen || !isCurrentPage) return;
+    return registerBackHandler(() => {
+      closeFlutterwaveCheckout();
+      return true;
+    });
+  }, [isFlwCheckoutOpen, isCurrentPage]);
   // Wallet PIN (same PinPadModal pattern as the /buy checkout sheet): the
   // wallet charge is a money spend, so the server requires the PIN — it is
-  // collected here first and sent with the charge request.
+  // collected here first and sent with the charge request. PIN creation
+  // never happens on this page: the PIN is set only in the wallet setup
+  // wizard (which needs the email OTP for a first-time set). This pad
+  // only ever verifies the existing PIN — see processPin.
   const [pinOpen, setPinOpen] = useState(false);
-  const [pinMode, setPinMode] = useState<'create' | 'confirm' | 'verify'>('verify');
   const [pin, setPin] = useState('');
-  const [tempPin, setTempPin] = useState('');
   // Flutterwave
   // fee + total for display (fee + 2% gateway fee + 7.5% VAT on the fee).
   // The server is authoritative; these are only the numbers shown before
@@ -366,16 +405,20 @@ export default function VerificationPage() {
     setModalConfig({ isOpen: true, title, message, type: 'error', onConfirm: () => setModalConfig(prev => ({ ...prev, isOpen: false })) });
 
   /* System back button: walk back through wizard steps instead of leaving.
-     The ImageViewer handles its own back press — don't double-handle it here. */
+     The ImageViewer handles its own back press — don't double-handle it here.
+     While the Flutterwave checkout is open, yield: the checkout's own
+     back handler (registered above) closes the checkout instead, and the
+     wizard must not step back underneath it. */
   useEffect(() => {
     if (!inWizard) return;
     return registerBackHandler(() => {
+      if (isFlwCheckoutOpen) return false;
       if (showGallery) { setShowGallery(null); return true; }
       if (step > 1) { goToStep(step - 1); return true; }
       return false;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inWizard, step, showGallery]);
+  }, [inWizard, step, showGallery, isFlwCheckoutOpen]);
 
   /* ---------------- Cloudinary upload (compressed, with progress) ---------------- */
   const compressImage = (file: File): Promise<File> =>
@@ -559,6 +602,9 @@ export default function VerificationPage() {
         setStep(1);
         return;
       }
+      // The checkout is opening from here until payWithFlutterwave
+      // resolves: back closes it instead of leaving the page.
+      setIsFlwCheckoutOpen(true);
       const result = await payWithFlutterwave({
         publicKey,
         txRef: init.paymentReference,
@@ -566,6 +612,8 @@ export default function VerificationPage() {
         customerName: init.customerName,
         customerEmail: init.customerEmail,
       });
+      // Modal closed — back works normally again from here.
+      setIsFlwCheckoutOpen(false);
       // Modal closed — a payment may have started, now check it.
       setFlutterwavePending(true);
       const outcome = await reconcileFlutterwaveFee(init.paymentReference, result.transactionId ?? null, !result.completed);
@@ -589,6 +637,7 @@ export default function VerificationPage() {
     } catch (err: any) {
       showError('Submission Error', err.message || 'Could not submit your verification. Please try again.');
     } finally {
+      setIsFlwCheckoutOpen(false);
       setFlutterwaveProcessing(false);
       setFlutterwavePending(false);
     }
@@ -648,18 +697,22 @@ export default function VerificationPage() {
     }
   };
 
-  /* Wallet pay starts with the PIN: no PIN set yet -> create one first,
-     otherwise verify the existing one, then charge. */
+  /* Wallet pay: the wallet must be set up first (account number, PIN,
+     payout bank) — PIN creation never happens here. Not set up goes to
+     the setup wizard and back here; set up opens the PIN pad to verify
+     the existing PIN, then charges. */
   const handleWalletPayClick = async () => {
     if (!profile || !docUrl || !selfieUrl) return;
     const { data: wallet } = await supabase
       .from('wallets')
-      .select('pin_set')
+      .select('*')
       .eq('user_id', profile.id)
       .maybeSingle();
-    setPinMode(wallet?.pin_set === true ? 'verify' : 'create');
+    if (!isWalletSetUp(wallet)) {
+      router.push('/wallet?setup=1&return=/verification');
+      return;
+    }
     setPin('');
-    setTempPin('');
     setPinOpen(true);
   };
 
@@ -672,44 +725,11 @@ export default function VerificationPage() {
     }
   };
 
+  // Verify only: the server checks the PIN again inside the charge — a
+  // wrong PIN comes back as a charge error, shown by submitWithWallet.
+  // PIN creation never happens here: a wallet without a PIN is not set
+  // up, so the user is sent to the setup wizard before this pad opens.
   const processPin = async (completedPin: string) => {
-    if (pinMode === 'create') {
-      setTempPin(completedPin);
-      setPin('');
-      setPinMode('confirm');
-      return;
-    }
-    if (pinMode === 'confirm') {
-      if (completedPin === tempPin) {
-        setPinOpen(false);
-        setPin('');
-        setTempPin('');
-        try {
-          const { data: { session } } = await supabase.auth.getSession();
-          const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/manage-pin`, {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${session?.access_token}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'set', pin: completedPin }),
-          });
-          if (!res.ok) throw new Error('Failed to set PIN');
-          await submitWithWallet(completedPin);
-        } catch (error: any) {
-          showGlobalToast(error.message || 'Failed to set PIN', 'error');
-          setPin('');
-          setTempPin('');
-          setPinMode('create');
-          setPinOpen(true);
-        }
-        return;
-      }
-      showGlobalToast('PINs do not match.', 'error');
-      setPin('');
-      setTempPin('');
-      setPinMode('create');
-      return;
-    }
-    // verify: the server checks the PIN again inside the charge — a wrong
-    // PIN comes back as a charge error, shown by submitWithWallet.
     setPinOpen(false);
     setPin('');
     await submitWithWallet(completedPin);
@@ -756,8 +776,7 @@ export default function VerificationPage() {
       {/* Wallet PIN pad (same pattern as the /buy checkout sheet) */}
       <PinPadModal
         isOpen={pinOpen}
-        onClose={() => { setPinOpen(false); setPin(''); setTempPin(''); }}
-        pinMode={pinMode}
+        onClose={() => { setPinOpen(false); setPin(''); }}
         pin={pin}
         totalCharge={VERIFICATION_FEE}
         onPinPress={handlePinPress}
@@ -1192,7 +1211,7 @@ export default function VerificationPage() {
                     {isSubmitting && (
                       <span className="w-5 h-5 shrink-0 rounded-full border-2 border-current border-t-transparent animate-spin" aria-hidden="true" />
                     )}
-                    {isSubmitting ? 'Processing…' : `Pay ₦${VERIFICATION_FEE.toLocaleString()} from wallet`}
+                    {isSubmitting ? 'Processing…' : walletPayLabel}
                   </button>
                   <div className="flex items-center gap-3 mt-6 mb-4">
                     <div className="h-px flex-1 bg-gray-200 dark:bg-gray-800" />

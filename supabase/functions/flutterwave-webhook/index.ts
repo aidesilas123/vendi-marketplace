@@ -64,6 +64,17 @@
 // and checkout rows, so the lookup below finds it unchanged. The
 // terminal-outcome check also accepts credited:true (a partial or
 // late funding credit is terminal once the money is in the wallet).
+//
+// CHANGED 2026-12-09 (permanent virtual account): a transfer to a
+// user's permanent Flutterwave virtual account (tx_ref prefix
+// FLW-VA-, metadata kind 'virtual_account_funding') has NO checkout
+// row — the user just sent money to their account number. When the
+// lookup below finds no row and the tx_ref starts with FLW-VA-, the
+// wallet that owns that virtual account is found by
+// wallets.virtual_account_ref and the payment is handed to
+// flutterwave-virtual-account-reconcile, which verifies it with
+// Flutterwave and credits the wallet exactly once. The webhook still
+// never credits anything itself.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
@@ -265,6 +276,58 @@ Deno.serve(async (req) => {
       throw new Error('Checkout lookup failed');
     }
     if (!row) {
+      // A transfer to a Flutterwave PERMANENT virtual account has no
+      // checkout row: the payment was never started in the app — the
+      // user just sent money to their account number from their bank.
+      // The account's tx_ref (FLW-VA-...) is the routing key: it was
+      // stored on the wallet when the account was created. Hand the
+      // payment to the virtual-account reconcile, which verifies it
+      // directly with Flutterwave and credits the wallet exactly once.
+      // This webhook never credits itself — same discipline as every
+      // other payment here. A tx_ref with another prefix is not one of
+      // our payments: acknowledge it so Flutterwave stops retrying.
+      if (txRef.startsWith('FLW-VA-')) {
+        const { data: vaWallet, error: vaError } = await supabase.from('wallets')
+          .select('id, user_id')
+          .eq('virtual_account_ref', txRef)
+          .maybeSingle();
+        if (vaError) {
+          console.error('Virtual account lookup failed:', vaError);
+          throw new Error('Virtual account lookup failed');
+        }
+        if (!vaWallet) {
+          console.warn('charge.completed for an unknown virtual account:', txRef);
+          return ok('Unknown virtual account - ignored');
+        }
+        const flwTxId = ev.id != null ? String(ev.id) : '';
+        if (!flwTxId) {
+          // No transaction id: the payment cannot be verified or
+          // settled. 500, so Flutterwave retries the event with it.
+          throw new Error('Virtual account payment has no transaction id');
+        }
+        const vaRes = await fetch(`${supabaseUrl}/functions/v1/flutterwave-virtual-account-reconcile`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${supabaseKey}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ virtualAccountRef: txRef, flutterwaveTransactionId: flwTxId }),
+          signal: AbortSignal.timeout(30000),
+        });
+        if (!vaRes.ok) {
+          const text = await vaRes.text().catch(() => '');
+          throw new Error(`flutterwave-virtual-account-reconcile failed (${vaRes.status}): ${text.slice(0, 200)}`);
+        }
+        const vaBody = await vaRes.json().catch(() => ({}));
+        const vaTerminal =
+          vaBody?.credited === true ||
+          vaBody?.already === true ||
+          vaBody?.dead === true ||
+          vaBody?.success === true;
+        if (!vaTerminal) {
+          console.error('Virtual account reconcile outcome not terminal for', txRef, ':', JSON.stringify(vaBody).slice(0, 300));
+          throw new Error(`flutterwave-virtual-account-reconcile outcome not terminal for ${txRef}`);
+        }
+        console.log('flutterwave-virtual-account-reconcile processed for', txRef);
+        return ok('Virtual account payment processed');
+      }
       // Not one of our payments (or a payment started elsewhere).
       // Acknowledge so Flutterwave stops retrying.
       console.warn('charge.completed matched no checkout row:', txRef);

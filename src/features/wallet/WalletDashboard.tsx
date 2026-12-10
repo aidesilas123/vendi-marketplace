@@ -5,18 +5,44 @@
 //
 // Wallet home. Data comes from SWR (useWallet), pull-to-refresh from <PullToRefresh> (only the
 // spinner moves), alerts from the shared toast. Everything that opens on top of the page
-// (top-up sheet, all transactions, withdraw, receipt) is a SIBLING of the scroller.
+// (all transactions, withdraw, receipt, wallet setup) is a SIBLING of the scroller.
 //
-// Funding is by Flutterwave checkout: the sheet takes an amount, calls
-// flutterwave-wallet-fund-initialize, opens the Flutterwave Inline modal,
-// then reconciles with flutterwave-wallet-fund-reconcile. There is no
-// virtual account number anywhere in this flow.
+// Funding is ONLY by bank transfer to the permanent Flutterwave virtual
+// account number. There is no checkout funding from this page anymore:
+// the old "Top up" sheet (amount entry + Flutterwave checkout) is
+// removed. The underlying funding functions
+// (flutterwave-wallet-fund-initialize, flutterwave-wallet-fund-reconcile)
+// stay in the repo, idle, like Monnify — they are not called from here.
+//
+// The Top up button is back, but it opens no sheet and takes no money:
+// tapping it shows the permanent account number card under the balance
+// (number, bank name, account name, copy button, "I sent money" check).
+// That card is the funding method. Top up is greyed out until the wallet
+// is set up (isWalletSetUp) — before that there is no account number yet,
+// and the card section instead offers wallet setup.
+//
+// NOT SET UP (isWalletSetUp false): the dashboard shows ONLY the balance
+// card, with Top up, Withdraw, Data and Airtime all greyed out — plus one
+// "Set up wallet" button right under the balance card, so a user landing
+// here directly can reach setup from this page (the buy page deep-links
+// here with ?setup=1 too). No account-number section and no transactions
+// section at all. The set-up dashboard is unchanged (balance card with
+// active actions + transactions).
+//
+// A permanent account number is the only way in: the card under the
+// balance shows the user's Flutterwave virtual account number, bank name
+// and a copy button (like the old Monnify display). A wallet without one
+// offers wallet setup (the wizard), which asks for the user's NIN once
+// (Flutterwave requires it for a static account — see
+// flutterwave-virtual-account-create) and calls that function. Money sent
+// to the account is credited by the webhook through
+// flutterwave-virtual-account-reconcile, exactly once per payment; the
+// "Check for a transfer" button calls the same reconcile by hand for a
+// missed or delayed webhook.
 //
 // Spacing knobs are the constants right below the imports.
 
 import React, { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import { useRouter, useSearchParams } from 'next/navigation';
 import IonIcon from '@/shared/Icon/Icon';
 import {
@@ -28,21 +54,22 @@ import {
   callOutline,
   checkmarkOutline,
   refreshOutline,
+  copyOutline,
 } from 'ionicons/icons';
 import { PullToRefresh } from '@/shared/PullToRefresh/PullToRefresh';
 import { showGlobalToast } from '@/shared/Toast/Toast';
-import { useWallet } from './useWallet';
+import { useWallet, isWalletSetUp } from './useWallet';
 import { callEdge, friendlyError } from './walletApi';
 import { formatNaira, type WalletTx } from './txUtils';
 import { TransactionList } from './TransactionList';
 import { WalletSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import AllTransactionsPage from './AllTransactionsPage';
 import WithdrawPage from './WithdrawPage';
+import WalletSetupWizard from './WalletSetupWizard';
 import TransactionReceiptPage from './TransactionReceipt';
 import { registerBackHandler } from '@/shared/HardwareBackButton';
-import { loadFlutterwaveScript, payWithFlutterwave } from '@/lib/flutterwave';
 
-type View = 'none' | 'topup' | 'allTx' | 'withdraw';
+type View = 'none' | 'allTx' | 'withdraw' | 'setup';
 
 // `!` = Tailwind important modifier. The app's global <button> styles would otherwise win over
 // padding / height / background utilities, which is what made buttons look squeezed.
@@ -53,18 +80,6 @@ const PRIMARY_BTN =
 
 // No safe-area padding here: the app shell already pads the status bar.
 const HEADER_SPACE = 'pb-6';
-
-// Smallest / largest amount the fund sheet accepts. The server still
-// validates; keep in sync with flutterwave-wallet-fund-initialize.
-const MIN_FUND_AMOUNT = 100;
-const MAX_FUND_AMOUNT = 1000000;
-const FUND_PRESETS = [500, 1000, 5000, 10000];
-
-// Fund sheet phases: idle (enter an amount) -> starting (script +
-// initialize) -> confirming (modal closed, waiting on the server /
-// webhook) -> success (balance went up). The Flutterwave modal itself
-// opens between starting and confirming.
-type FundPhase = 'idle' | 'starting' | 'confirming' | 'success';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -89,7 +104,6 @@ function ClientIcon({ icon, className }: { icon: string; className?: string }) {
 }
 
 export default function WalletDashboard() {
-  const isCurrentPage = useIsCurrentPage();
   const router = useRouter();
   const { wallet, transactions, error, isLoading, isValidating, isRetrying, userId, refresh } = useWallet();
 
@@ -101,16 +115,31 @@ export default function WalletDashboard() {
   const [reloading, setReloading] = useState(false);
   const lastErrorRef = useRef('');
 
-  // Fund sheet state (Flutterwave checkout, see the sheet below).
-  const [fundAmount, setFundAmount] = useState('');
-  const [fundPhase, setFundPhase] = useState<FundPhase>('idle');
-  const [fundBusy, setFundBusy] = useState(false);
-  const [checkingFund, setCheckingFund] = useState(false);
-  const [pendingFundRef, setPendingFundRef] = useState<string | null>(null);
-  const [fundedAmount, setFundedAmount] = useState(0);
-  // Balance before the fund started: the success panel shows once the
-  // balance has gone up by the funded amount (webhook or reconcile).
-  const fundBalanceBeforeRef = useRef(0);
+  // Permanent virtual account number (Flutterwave, see the card below
+  // the balance). The NIN is typed once in the setup wizard, sent to
+  // Flutterwave, and never stored — the wizard clears the input on
+  // success and on close.
+  const [vaCopied, setVaCopied] = useState(false);
+  const [vaChecking, setVaChecking] = useState(false);
+  // The account-number card is hidden until Top up is tapped: Top up is
+  // the way to see it (and the only funding method). Tapping Top up
+  // again hides it. The card scrolls into view when it opens, so the
+  // tap always shows something.
+  const [showVaCard, setShowVaCard] = useState(false);
+  const vaCardRef = useRef<HTMLElement | null>(null);
+
+  const toggleVaCard = () => {
+    if (!isWalletSetUp(wallet)) return;
+    const next = !showVaCard;
+    setShowVaCard(next);
+    if (next) {
+      // Let the card render first, then bring it into view (only if it
+      // is off-screen — block: 'nearest' never scrolls needlessly).
+      requestAnimationFrame(() => {
+        vaCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+    }
+  };
 
   // If the user is definitely signed out, route to login once auth resolution settles
   useEffect(() => {
@@ -127,15 +156,6 @@ export default function WalletDashboard() {
       /* storage unavailable or blocked */
     }
   }, []);
-
-  const [topupDragY, setTopupDragY] = useState(0);
-  // Mounted guard for the portaled fund sheet (below): portals need
-  // document, so the sheet renders only after mount (matching the server
-  // render of nothing). The sheet is closed initially anyway, so the
-  // first-frame difference is invisible.
-  const [sheetMounted, setSheetMounted] = useState(false);
-  useEffect(() => { setSheetMounted(true); }, []);
-  const topupTouchStartY = useRef<number | null>(null);
 
   const receiptTxRef = useRef<WalletTx | null>(null);
   receiptTxRef.current = receiptTx;
@@ -173,12 +193,6 @@ export default function WalletDashboard() {
   };
 
   const closeView = () => {
-    // A finished fund resets so reopening the sheet starts fresh.
-    if (viewRef.current === 'topup' && fundPhase === 'success') {
-      setFundPhase('idle');
-      setFundAmount('');
-      setFundedAmount(0);
-    }
     if (!isPoppedByHistory.current && typeof window !== 'undefined' && window.history.state?.__vendiWalletOverlay) {
       isPoppedByHistory.current = true;
       window.history.back();
@@ -204,7 +218,7 @@ export default function WalletDashboard() {
   // entry, the marker is still on top but no overlay is open — pressing back
   // would then pop a silent entry (nothing visibly happens) before the next
   // press finally leaves. Strip it on mount so back always does something
-  // visible. Param flows (?topup/?receipt below) push fresh markers after
+  // visible. Param flows (?setup/?receipt below) push fresh markers after
   // this runs, so they are unaffected.
   useEffect(() => {
     if (typeof window !== 'undefined' && window.history.state?.__vendiWalletOverlay) {
@@ -231,15 +245,20 @@ export default function WalletDashboard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams, transactions]);
 
-  // Deep link from the buy page: /wallet?topup=1 opens the fund-wallet sheet
-  // once the wallet itself has loaded, so the sheet never opens on a failed
-  // load. Handled once per mount so closing the sheet doesn't reopen it.
-  const topupParamHandled = useRef(false);
+  // Deep link from the buy page: /wallet?setup=1 opens the wallet setup
+  // wizard once the wallet itself has loaded. ?return=/buy?id=... sends
+  // the user back there when setup finishes. Handled once per mount so
+  // closing the wizard doesn't reopen it. The return path must be an
+  // in-app path (starts with a single slash), never an outside URL.
+  const [setupReturnTo, setSetupReturnTo] = useState<string | null>(null);
+  const setupParamHandled = useRef(false);
   useEffect(() => {
-    const t = searchParams.get('topup');
-    if (t !== '1' || topupParamHandled.current || !wallet) return;
-    topupParamHandled.current = true;
-    openView('topup');
+    const s = searchParams.get('setup');
+    if (s !== '1' || setupParamHandled.current || !wallet) return;
+    setupParamHandled.current = true;
+    const ret = searchParams.get('return') ?? '';
+    if (ret.startsWith('/') && !ret.startsWith('//')) setSetupReturnTo(ret);
+    openView('setup');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams, wallet]);
 
@@ -289,24 +308,6 @@ export default function WalletDashboard() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [view]);
-
-  const onTopupTouchStart = (e: React.TouchEvent) => {
-    topupTouchStartY.current = e.touches[0].clientY;
-  };
-
-  const onTopupTouchMove = (e: React.TouchEvent) => {
-    if (topupTouchStartY.current === null) return;
-    const diff = e.touches[0].clientY - topupTouchStartY.current;
-    if (diff > 0) setTopupDragY(diff);
-  };
-
-  const onTopupTouchEnd = () => {
-    if (topupDragY > 80) {
-      closeView();
-    }
-    setTopupDragY(0);
-    topupTouchStartY.current = null;
-  };
 
   // One toast per distinct error (no repeat spam while the same failure persists)
   useEffect(() => {
@@ -365,169 +366,68 @@ export default function WalletDashboard() {
     }
   };
 
-  /* ------------------------- Flutterwave fund flow ------------------------ */
-  // Same pattern as the buy page: the server quotes the payment and records
-  // the pending row, then the Flutterwave Inline modal opens over the app.
-  // payWithFlutterwave resolves when the modal closes — completed means the
-  // buyer paid, anything else means they closed it without paying — and the
-  // payment is then reconciled with Flutterwave on the server. The webhook
-  // usually credits the wallet first; the reconcile is the safety net that
-  // also covers a missed webhook. No redirect: the buyer never leaves Vendi.
+  /* ----------------- Permanent virtual account number ----------------- */
+  const copyAccountNumber = async () => {
+    const number = wallet?.virtual_account_number ?? '';
+    if (!number) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(number);
+      } else {
+        // Old WebView without the async clipboard API.
+        const ta = document.createElement('textarea');
+        ta.value = number;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setVaCopied(true);
+      showGlobalToast('Account number copied');
+      setTimeout(() => setVaCopied(false), 2000);
+    } catch {
+      showGlobalToast('Could not copy. Long-press the number to copy it.', 'error');
+    }
+  };
 
-  // Reconcile response shape (flutterwave-wallet-fund-reconcile):
-  // { success, paid, credited, funding_amount, already, cancelled,
-  //   dead, not_started, paymentStatus, credit_pending, failed, error }.
-  // credited === true is the only success: the money is in the wallet.
-  // cancelled / dead means the payment will never complete and no money
-  // moved. Everything else non-terminal (not started yet, still pending,
-  // credit pending, a failed:true answer with success:false, or a
-  // transient 500/409) stays on the pending panel: the reconcile marks
-  // those answers non-terminal on purpose, so the webhook keeps retrying
-  // and a late payment can still credit the wallet. Treating failed:true
-  // as done here would reset the sheet while the money was still landing.
-  const reconcileFund = async (
-    paymentReference: string,
-    flutterwaveTransactionId: string | null,
-    cancelled: boolean,
-  ) => {
-    setFundPhase('confirming');
-    setCheckingFund(true);
+  // A transfer to the account is normally credited by the webhook
+  // within seconds. If it has not landed, this asks the server to check
+  // Flutterwave directly — the same reconcile the webhook calls.
+  const checkVirtualAccountTransfer = async () => {
+    const ref = wallet?.virtual_account_ref;
+    if (!ref || vaChecking) return;
+    setVaChecking(true);
     try {
       const data = await callEdge<{
         success: boolean;
-        paid?: boolean;
         credited?: boolean;
-        funding_amount?: number;
+        credited_amount?: number;
         already?: boolean;
-        cancelled?: boolean;
-        dead?: boolean;
         not_started?: boolean;
         paymentStatus?: string;
-        credit_pending?: boolean;
-        failed?: boolean;
         error?: string;
-      }>('flutterwave-wallet-fund-reconcile', {
-        paymentReference,
-        flutterwaveTransactionId,
-        cancelled,
-      });
-      if (data.credited === true) {
-        // Credited (funding_amount is what actually landed — a partial
-        // payment credits less than the amount entered).
-        if (Number(data.funding_amount) > 0) setFundedAmount(Number(data.funding_amount));
-        setPendingFundRef(null);
-        setFundPhase('success');
-        void refresh();
-        return;
+      }>('flutterwave-virtual-account-reconcile', { virtualAccountRef: ref });
+      if (data.credited === true && Number(data.credited_amount) > 0) {
+        showGlobalToast(`${formatNaira(Number(data.credited_amount))} added to your wallet`);
+        await refresh();
+      } else if (data.credited === true && data.already === true) {
+        showGlobalToast('This transfer is already in your wallet');
+        await refresh();
+      } else if (data.not_started === true) {
+        showGlobalToast('No transfer to this account yet');
+      } else {
+        showGlobalToast('Your transfer is still on the way. Check again in a moment.');
       }
-      if (data.cancelled === true) {
-        // Closed without paying: the server closes the row, no money moved.
-        setPendingFundRef(null);
-        setFundPhase('idle');
-        return;
-      }
-      if (data.dead === true) {
-        showGlobalToast('The payment failed. No money was taken from you, please try again.', 'error');
-        setPendingFundRef(null);
-        setFundPhase('idle');
-        return;
-      }
-      // A failed:true answer with success:false is NON-terminal by the
-      // reconcile's contract (a late payment may still be settling, or
-      // another run may be crediting): stay on the pending panel, do not
-      // reset the sheet. The webhook keeps retrying the same row.
-      setFundPhase('confirming');
     } catch (e) {
-      // Reconcile hiccup (network blip, slow server, 500/409 from a
-      // concurrent run): the payment may still be confirming, so stay on
-      // the pending panel instead of failing the fund — the user can
-      // check again from there.
-      console.warn('[wallet] fund reconcile failed, staying on pending panel:', e);
-      setFundPhase('confirming');
+      showGlobalToast(friendlyError(e, 'Could not check for your transfer'), 'error');
     } finally {
-      setCheckingFund(false);
+      setVaChecking(false);
     }
   };
 
-  const handleFund = async () => {
-    const amount = Number(fundAmount.replace(/\D/g, ''));
-    if (!amount || amount < MIN_FUND_AMOUNT) {
-      showGlobalToast(`Enter at least ${formatNaira(MIN_FUND_AMOUNT)} to fund your wallet`, 'error');
-      return;
-    }
-    if (amount > MAX_FUND_AMOUNT) {
-      showGlobalToast(`The most you can fund at once is ${formatNaira(MAX_FUND_AMOUNT)}`, 'error');
-      return;
-    }
-    const publicKey = process.env.NEXT_PUBLIC_FLUTTERWAVE_PUBLIC_KEY ?? '';
-    if (!publicKey) {
-      showGlobalToast('Wallet funding is not set up yet. Please try again later.', 'error');
-      return;
-    }
-    if (fundBusy) return;
-    setFundBusy(true);
-    setFundPhase('starting');
-    try {
-      // Load + verify the Flutterwave script BEFORE starting the payment
-      // on the server. Initialising first would leave an orphaned pending
-      // row when the script fails to load on a slow connection.
-      await loadFlutterwaveScript();
-      if (typeof window === 'undefined' || typeof window.FlutterwaveCheckout !== 'function') {
-        throw new Error('Could not load the Flutterwave checkout. Check your connection and try again.');
-      }
-      fundBalanceBeforeRef.current = Number(wallet?.balance ?? 0);
-      const init = await callEdge<{
-        success: boolean;
-        paymentReference: string;
-        gatewayTotal: number;
-        gatewayFee?: number;
-        gatewayVat?: number;
-        customerName?: string;
-        customerEmail?: string;
-      }>('flutterwave-wallet-fund-initialize', { amount });
-      const paymentReference: string = init.paymentReference;
-      const gatewayTotal: number = Number(init.gatewayTotal);
-      if (!paymentReference || !gatewayTotal) throw new Error('Could not start the wallet funding');
-      setPendingFundRef(paymentReference);
-      setFundedAmount(amount);
-      setFundBusy(false);
-
-      const result = await payWithFlutterwave({
-        publicKey,
-        txRef: paymentReference,
-        amount: gatewayTotal,
-        customerName: init.customerName ?? 'Vendi user',
-        customerEmail: init.customerEmail ?? '',
-      });
-      // Modal closed — a payment may have started, now check it. A paid
-      // payment that was closed before completing still counts — the
-      // reconcile finds out.
-      await reconcileFund(paymentReference, result.transactionId ?? null, !result.completed);
-    } catch (e) {
-      showGlobalToast(friendlyError(e, 'Could not start the wallet funding'), 'error');
-      setFundPhase('idle');
-      setFundBusy(false);
-    }
-  };
-
-  // The balance went up by the funded amount while a fund was confirming:
-  // the webhook credited the wallet, so show the success panel.
-  useEffect(() => {
-    if (fundPhase !== 'confirming' || !wallet || !fundedAmount) return;
-    if (Number(wallet.balance ?? 0) >= fundBalanceBeforeRef.current + fundedAmount) {
-      setPendingFundRef(null);
-      setFundPhase('success');
-    }
-  }, [fundPhase, wallet, fundedAmount]);
-
-  // A fund is already running for this wallet — check it instead of
-  // starting (and charging) a second one.
-  const checkPendingFund = () => {
-    if (!pendingFundRef || checkingFund) return;
-    void reconcileFund(pendingFundRef, null, false);
-  };
-
-  // Top up / Withdraw stay tappable even before the wallet exists: tapping tries to load it
+  // Withdraw stays tappable even before the wallet exists: tapping tries to load it
   const openWhenReady = (target: View) => () => {
     if (wallet) {
       openView(target);
@@ -539,13 +439,15 @@ export default function WalletDashboard() {
 
   const totalBalance = Number(wallet?.balance ?? 0) + Number(wallet?.pending_balance ?? 0);
   const pendingBalance = Number(wallet?.pending_balance ?? 0);
+  // The one switch for the not-set-up dashboard: false means balance
+  // card only, all four actions greyed, no transactions (see below).
+  const walletSetUp = isWalletSetUp(wallet);
   const balanceText = showBalance ? formatNaira(totalBalance) : '₦ ••••••';
   // Skeleton while loading, reloading, validating, or during pending retries.
   // The error panel ONLY appears when loading and retries have completely exhausted
   // AND an actual error was caught.
   const showSkeleton = (isLoading || reloading || isValidating || isRetrying) && !wallet;
   const hasError = !wallet && !showSkeleton && Boolean(error);
-  const fundAmountNumber = Number(fundAmount.replace(/\D/g, '') || 0);
 
   // Single skeleton: while the wallet loads, render the same full
   // WalletSkeleton the navigation shows (RouteSkeleton), instead of the
@@ -638,7 +540,7 @@ export default function WalletDashboard() {
                       )}
                     </div>
                     <p className="mt-1 text-[11px] leading-relaxed text-gray-500 dark:text-gray-400">
-                      From sales, waiting for the buyer&apos;s payment to clear with the bank. It moves to Withdrawable once it settles.
+                      Waiting for the payment to clear with the bank. It moves to Withdrawable once it settles.
                     </p>
                   </div>
                 )}
@@ -646,25 +548,120 @@ export default function WalletDashboard() {
             </section>
           )}
 
+          {/* Not set up yet: the entry point to the wallet setup wizard
+              from this page. The four actions below are greyed out until
+              setup is done, so without this button a user landing here
+              directly would have no way to set up the wallet. Opens the
+              same wizard the buy page deep-links to with ?setup=1. */}
+          {!walletSetUp && wallet && (
+            <button
+              type="button"
+              onClick={() => openView('setup')}
+              className={`mt-6 w-full ${PRIMARY_BTN}`}
+            >
+              Set up wallet
+            </button>
+          )}
+
+          {/* --------------------- Permanent account number --------------------- */}
+          {/* Like the old Monnify display: the number never expires, so the
+              user can transfer to it from any bank app at any time. This is
+              now the only way to fund the wallet. The card itself is
+              hidden until Top up is tapped; with no account number yet,
+              this spot instead offers wallet setup. None of this renders
+              until the wallet is set up — before that, the dashboard is
+              the balance card only (see the actions + transactions below). */}
+          {walletSetUp && wallet && !wallet.virtual_account_number && (
+            <section className="mt-6 rounded-3xl bg-gray-100 p-5 dark:bg-white/5">
+              <p className="text-xs font-semibold text-gray-500 dark:text-gray-400">Your account number</p>
+              <p className="mt-2 text-sm leading-relaxed text-gray-500 dark:text-gray-400">
+                Set up your wallet to get a permanent account number, so you can fund it by bank transfer
+                instead of card. It never expires and never changes.
+              </p>
+              <button
+                type="button"
+                onClick={() => openView('setup')}
+                className={`mt-4 w-full ${PRIMARY_BTN}`}
+              >
+                Set up wallet
+              </button>
+            </section>
+          )}
+          {walletSetUp && wallet?.virtual_account_number && showVaCard && (
+            <section ref={vaCardRef} className="mt-6 rounded-3xl bg-gray-100 p-5 dark:bg-white/5">
+              <p className="text-xs font-semibold text-gray-500 dark:text-gray-400">Your account number</p>
+              <>
+                  <p className="mt-2 text-sm leading-relaxed text-gray-500 dark:text-gray-400">
+                    Transfer money to this account from any bank app — it lands in your wallet.
+                  </p>
+                  <div className="mt-4 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-2xl font-black tracking-wide tabular-nums">
+                        {wallet.virtual_account_number}
+                      </p>
+                      <p className="mt-1 truncate text-sm font-semibold">
+                        {wallet.bank_name ?? 'Flutterwave'}
+                        {wallet.account_name ? ` · ${wallet.account_name}` : ''}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void copyAccountNumber()}
+                      className={`${ICON_BTN} shrink-0 bg-white! dark:bg-white/10!`}
+                      aria-label="Copy account number"
+                    >
+                      <ClientIcon icon={vaCopied ? checkmarkOutline : copyOutline} className="text-xl text-orange-500" />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void checkVirtualAccountTransfer()}
+                    disabled={vaChecking || !wallet.virtual_account_ref}
+                    className="mt-4 bg-transparent! border-0! shadow-none! px-0! py-2! text-xs font-semibold text-orange-500 disabled:opacity-50"
+                  >
+                    {vaChecking ? 'Checking…' : 'I sent money - check for my transfer'}
+                  </button>
+              </>
+            </section>
+          )}
+
+          {/* The old "Finish setting up your wallet" button lived here. It
+              is removed: it could only ever show while the wallet was not
+              set up, and the not-set-up dashboard is now the balance card
+              only — with the "Set up wallet" button right under it instead.
+              Setup is also reachable from the buy page, which deep-links
+              here with ?setup=1. */}
+
           {/* ------------------------------ Actions ------------------------------ */}
+          {/* Top up is first again, as in the old Monnify layout (same icon
+              and tint). It shows the account-number card above — no sheet,
+              no checkout. When the wallet is not set up, ALL FOUR actions
+              are greyed out (disabled): there is nothing to top up from,
+              withdraw, or spend yet. Data/Airtime are always disabled
+              (coming soon). */}
           <div className="mt-10 grid grid-cols-4 gap-3">
             <ActionButton
               label="Top up"
               icon={arrowDownOutline}
               tint="bg-green-500/10 text-green-600 dark:text-green-400"
-              onClick={openWhenReady('topup')}
+              onClick={toggleVaCard}
+              disabled={!walletSetUp}
             />
             <ActionButton
               label="Withdraw"
               icon={arrowUpOutline}
               tint="bg-red-500/10 text-red-500"
               onClick={openWhenReady('withdraw')}
+              disabled={!walletSetUp}
             />
             <ActionButton label="Data" icon={wifiOutline} tint="bg-blue-500/10 text-blue-500" disabled soon />
             <ActionButton label="Airtime" icon={callOutline} tint="bg-purple-500/10 text-purple-500" disabled soon />
           </div>
 
           {/* ---------------------------- Transactions --------------------------- */}
+          {/* Only once the wallet is set up. Before that there is no
+              transactions section at all — not even an empty one. */}
+          {walletSetUp && (
           <section className="mt-14">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold">Recent transactions</h3>
@@ -684,159 +681,9 @@ export default function WalletDashboard() {
               )}
             </div>
           </section>
-        </div>
-      </PullToRefresh>
-
-      {/* ----------------------------- Top-up sheet ---------------------------- */}
-      {/* Portaled to <body> so the sheet always covers everything (bars,
-          nav, and any transformed page wrapper): in-page `fixed` gets
-          trapped short of the viewport and loses to portaled bars, the
-          same failure the buy sheet and PIN modal had. */}
-      {isCurrentPage && sheetMounted && createPortal(
-        <>
-      <div
-        role="button"
-        tabIndex={view === 'topup' ? 0 : -1}
-        aria-label="Close fund wallet sheet"
-        onClick={closeView}
-        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === 'Escape') closeView(); }}
-        className={`fixed inset-0 z-[200] bg-black/50 transition-opacity duration-300 ${
-          view === 'topup' ? 'opacity-100' : 'pointer-events-none opacity-0'
-        }`}
-      />
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Fund wallet"
-        onTouchStart={onTopupTouchStart}
-        onTouchMove={onTopupTouchMove}
-        onTouchEnd={onTopupTouchEnd}
-        style={{
-          transform: view === 'topup' ? `translateY(${topupDragY > 0 ? topupDragY : 0}px)` : 'translateY(100%)',
-          transition: topupDragY > 0 ? 'none' : 'transform 300ms ease-out',
-        }}
-        className="fixed inset-x-0 bottom-0 z-[210] rounded-t-3xl bg-white text-gray-900 dark:bg-[#171717] dark:text-white"
-      >
-        <div className="mx-auto max-w-md px-6 pb-[calc(var(--sab)+40px)] pt-3">
-          <div className="mx-auto mb-7 h-1.5 w-12 cursor-grab rounded-full bg-gray-300 active:cursor-grabbing dark:bg-gray-700" />
-          <h3 className="text-xl font-black">Fund wallet</h3>
-
-          {fundPhase === 'success' ? (
-            <>
-              <div className="mt-8 flex flex-col items-center text-center">
-                <span className="flex h-16 w-16 items-center justify-center rounded-full bg-green-500/10 text-green-600 dark:text-green-400">
-                  <ClientIcon icon={checkmarkOutline} className="text-3xl" />
-                </span>
-                <p className="mt-5 text-lg font-black">{formatNaira(fundedAmount)} added to your wallet</p>
-                <p className="mt-2 text-sm leading-relaxed text-gray-500 dark:text-gray-400">
-                  Your withdrawable balance is now {formatNaira(wallet?.balance ?? 0)}.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setFundPhase('idle');
-                  setFundAmount('');
-                  setFundedAmount(0);
-                  closeView();
-                }}
-                className={`mt-8 w-full ${PRIMARY_BTN}`}
-              >
-                Done
-              </button>
-            </>
-          ) : fundPhase === 'confirming' ? (
-            <>
-              <div className="mt-8 flex flex-col items-center text-center">
-                <Spinner className="h-10 w-10" />
-                <p className="mt-5 text-base font-bold">Confirming your payment</p>
-                <p className="mt-2 text-sm leading-relaxed text-gray-500 dark:text-gray-400">
-                  This can take a few seconds. Your balance updates automatically once the payment clears.
-                </p>
-                {fundedAmount > 0 && (
-                  <p className="mt-4 text-sm font-semibold tabular-nums">{formatNaira(fundedAmount)} on the way</p>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={checkPendingFund}
-                disabled={checkingFund}
-                className={`mt-8 w-full ${PRIMARY_BTN} disabled:opacity-50`}
-              >
-                {checkingFund ? 'Checking…' : 'Check payment'}
-              </button>
-              <button
-                type="button"
-                onClick={closeView}
-                className={`mt-3 w-full ${FLAT} h-12! min-h-12! rounded-full! text-sm! font-bold! text-gray-500 dark:text-gray-400`}
-              >
-                Close
-              </button>
-            </>
-          ) : fundPhase === 'starting' ? (
-            <div className="mt-8 flex flex-col items-center py-10 text-center">
-              <Spinner className="h-10 w-10" />
-              <p className="mt-5 text-base font-bold">Opening secure payment</p>
-              <p className="mt-2 text-sm text-gray-500 dark:text-gray-400">Please wait a moment.</p>
-            </div>
-          ) : (
-            <>
-              <p className="mt-2 text-sm leading-relaxed text-gray-500 dark:text-gray-400">
-                Add money to your wallet with card or bank transfer through Flutterwave. A small Flutterwave fee is added on top of the amount and shown before you pay.
-              </p>
-
-              <div className="mt-8">
-                <label htmlFor="fund-amount" className="text-xs font-medium text-gray-500 dark:text-gray-400">
-                  Amount
-                </label>
-                <div className="mt-1.5 flex items-center gap-2 rounded-2xl bg-gray-100 px-4 dark:bg-white/10">
-                  <span className="text-2xl font-black">₦</span>
-                  <input
-                    id="fund-amount"
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="off"
-                    value={fundAmountNumber ? fundAmountNumber.toLocaleString('en-NG') : ''}
-                    onChange={(e) => setFundAmount(e.target.value.replace(/\D/g, ''))}
-                    placeholder="0"
-                    aria-label="Amount to fund"
-                    className="h-14 w-full bg-transparent text-2xl font-black tabular-nums outline-none placeholder:text-gray-400"
-                  />
-                </div>
-              </div>
-
-              <div className="mt-4 flex flex-wrap gap-2">
-                {FUND_PRESETS.map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => setFundAmount(String(preset))}
-                    className={`h-9! min-h-9! rounded-full! border! px-4! text-sm! font-bold! ${
-                      fundAmountNumber === preset
-                        ? 'border-orange-500! bg-orange-500/10! text-orange-500!'
-                        : 'border-gray-200! bg-transparent! text-gray-600! dark:border-gray-700! dark:text-gray-300!'
-                    }`}
-                  >
-                    {formatNaira(preset)}
-                  </button>
-                ))}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => void handleFund()}
-                disabled={fundBusy || fundAmountNumber < MIN_FUND_AMOUNT}
-                className={`mt-8 w-full ${PRIMARY_BTN} disabled:opacity-50`}
-              >
-                {fundBusy ? 'Starting…' : `Fund ${fundAmountNumber >= MIN_FUND_AMOUNT ? formatNaira(fundAmountNumber) : 'wallet'}`}
-              </button>
-            </>
           )}
         </div>
-      </div>
-        </>,
-        document.body,
-      )}
+      </PullToRefresh>
 
       {/* ------------------------ Full-screen pages ------------------------ */}
       {view === 'allTx' && (
@@ -850,6 +697,15 @@ export default function WalletDashboard() {
 
       {view === 'withdraw' && wallet && (
         <WithdrawPage wallet={wallet} onClosed={closeView} onCompleted={() => void refresh()} />
+      )}
+
+      {view === 'setup' && wallet && (
+        <WalletSetupWizard
+          wallet={wallet}
+          returnTo={setupReturnTo}
+          onClosed={closeView}
+          onCompleted={() => void refresh()}
+        />
       )}
 
       {receiptTx && <TransactionReceiptPage tx={receiptTx} onClose={closeReceipt} />}

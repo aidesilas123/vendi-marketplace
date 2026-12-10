@@ -37,12 +37,11 @@ const FeedCardSkeleton = () => (
     <div className="flex items-center gap-2">
       <Skeleton className="h-6 w-6 rounded-full" />
       <Skeleton className="h-2.5 w-16 rounded-full" />
-      <Skeleton className="ml-auto h-5 w-5 rounded-md" />
     </div>
     <Skeleton className="aspect-square w-full rounded-xl" />
     <Skeleton className="h-3 w-full rounded-full" />
     <Skeleton className="h-5 w-2/3 rounded-full" />
-    <div className="flex gap-2 border-b pb-2">
+    <div className="flex gap-2">
       <Skeleton className="h-2 w-12 rounded-full" />
       <Skeleton className="h-2 w-10 rounded-full" />
     </div>
@@ -56,9 +55,25 @@ const FeedCardSkeleton = () => (
 // --- feed -----------------------------------------------------------------
 
 export const FeedSkeleton = () => (
-  <div className="pt-3">
+  <div>
+    {/* app header: logo + wordmark left, avatar right. No skeleton
+        circles for the refresh and notification buttons — the real
+        header shows them, but the skeleton does not need placeholders
+        for them. The real header is in-page (h-12, edge-to-edge via
+        -mx-4), so the skeleton starts with it too — otherwise the header
+        area is blank during the slide-in and pops in when the real feed
+        mounts. */}
+    <div className="-mx-4 flex h-12 items-center justify-between px-4 md:-mx-8">
+      <div className="flex items-center gap-2">
+        <Skeleton className="h-6 w-6 rounded-md" />
+        <Skeleton className="h-4 w-16 rounded-full" />
+      </div>
+      <div className="flex items-center gap-1">
+        <Skeleton className="h-10 w-10 rounded-full" />
+      </div>
+    </div>
     {/* search row: h-9 bar + w-9 camera circle */}
-    <div className="mb-2 flex items-center gap-2">
+    <div className="mb-2 flex items-center gap-2 pt-3">
       <Skeleton className="h-9 flex-1 rounded-full" />
       <Skeleton className="h-9 w-9 flex-shrink-0 rounded-full" />
     </div>
@@ -80,32 +95,57 @@ export const FeedSkeleton = () => (
 // --- product --------------------------------------------------------------
 
 export const ProductSkeleton = () => (
-  <div className="pt-3">
-    {/* sticky top bar: back left, share + save right */}
-    <div className="flex items-center justify-between py-3">
-      <Skeleton className="h-10 w-10 rounded-full" />
-      <div className="flex gap-2">
-        <Skeleton className="h-10 w-10 rounded-full" />
-        <Skeleton className="h-10 w-10 rounded-full" />
+  <div>
+    {/* Top bar space: the real page has a sticky 64px top bar (back /
+        share / save). No skeleton circles for those icons — this empty
+        spacer only reserves the bar's height, so the image below lands
+        at the same distance from the top as the real product image
+        (64px bar + 16px gallery margin = 80px). Without it the image
+        jumps when the skeleton is replaced by the real page. */}
+    <div className="h-16" />
+    {/* Product image (real gallery has mt-4) */}
+    <Skeleton className="mt-4 aspect-[4/3] w-full rounded-3xl" />
+    {/* Title + price, then one line per meta item like the real page's
+        vertical list (university, location, delivery, posted, views).
+        No divider line. */}
+    <div className="pb-2 pt-6">
+      <Skeleton className="h-6 w-24 rounded-full" />
+      <div className="mt-2.5">
+        <Skeleton className="h-8 w-28 rounded-full" />
+      </div>
+      <div className="mt-4 flex flex-col gap-3">
+        <div className="flex items-center gap-1.5">
+          <Skeleton className="h-4 w-4 rounded-full" />
+          <Skeleton className="h-3 w-10 rounded-full" />
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Skeleton className="h-4 w-4 rounded-full" />
+          <Skeleton className="h-3 w-12 rounded-full" />
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Skeleton className="h-4 w-4 rounded-full" />
+          <Skeleton className="h-3 w-20 rounded-full" />
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Skeleton className="h-4 w-4 rounded-full" />
+          <Skeleton className="h-3 w-24 rounded-full" />
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Skeleton className="h-4 w-4 rounded-full" />
+          <Skeleton className="h-3 w-14 rounded-full" />
+        </div>
       </div>
     </div>
-    <Skeleton className="aspect-[4/3] w-full rounded-3xl" />
-    <div className="space-y-3 pt-6">
-      <Skeleton className="h-8 w-3/4 rounded-full" />
-      <Skeleton className="h-10 w-1/3 rounded-full" />
+    {/* Description: heading + text lines, not one big box */}
+    <div className="py-4">
+      <Skeleton className="mb-2 h-2.5 w-20 rounded-full" />
+      <Skeleton className="mb-2 h-3.5 w-40 rounded-full" />
+      <Skeleton className="h-3.5 w-24 rounded-full" />
     </div>
-    {/* meta badges row: 5 items on the real page */}
-    <div className="mb-6 mt-4 flex gap-4 border-b pb-5">
-      <Skeleton className="h-4 w-20 rounded-full" />
-      <Skeleton className="h-4 w-24 rounded-full" />
-      <Skeleton className="h-4 w-20 rounded-full" />
-      <Skeleton className="h-4 w-16 rounded-full" />
-      <Skeleton className="h-4 w-14 rounded-full" />
-    </div>
-    <Skeleton className="mb-8 h-32 w-full rounded-2xl" />
-    {/* seller section */}
-    <div className="border-t py-6">
-      <Skeleton className="mb-4 h-3 w-24 rounded-full" />
+    {/* Seller: heading + avatar row + one short line per stat
+        (rating / reviews / sales / disputes), not a big box. No divider. */}
+    <div className="mt-2 py-6">
+      <Skeleton className="mb-4 h-2.5 w-28 rounded-full" />
       <div className="mb-6 flex items-center gap-3">
         <Skeleton className="h-12 w-12 rounded-full" />
         <div className="space-y-2">
@@ -113,10 +153,15 @@ export const ProductSkeleton = () => (
           <Skeleton className="h-3 w-24 rounded-full" />
         </div>
       </div>
-      <Skeleton className="h-20 w-full rounded-2xl" />
+      <div className="flex gap-6">
+        <Skeleton className="h-3 w-10 rounded-full" />
+        <Skeleton className="h-3 w-10 rounded-full" />
+        <Skeleton className="h-3 w-10 rounded-full" />
+        <Skeleton className="h-3 w-10 rounded-full" />
+      </div>
     </div>
-    {/* Q&A */}
-    <div className="space-y-3 border-t pt-5">
+    {/* Q&A: heading + ask box. No divider. */}
+    <div className="space-y-3 pt-5">
       <Skeleton className="h-5 w-24 rounded-full" />
       <Skeleton className="h-10 w-full rounded-2xl" />
     </div>
@@ -1201,12 +1246,14 @@ const LAYOUTS: Record<string, () => React.ReactElement> = {
 // must use the SAME container, or the navigation skeleton renders wider than
 // the page's own skeleton and the handoff snaps from big to small. Only
 // /product and /buy constrain their skeleton to a narrow centered column
-// (product: max-w-2xl, buy: max-w-xl, both with extra top padding); every
-// other page renders its skeleton bare (full width of the page wrapper), so
-// they need no container here. The class strings are copied exactly from
-// each page's loading branch, so the two phases are pixel-identical.
+// (product: max-w-2xl, buy: max-w-xl); every other page renders its skeleton
+// bare (full width of the page wrapper), so they need no container here.
+// The class strings are copied exactly from each page's loading branch, so
+// the two phases are pixel-identical. Product has NO top padding here: the
+// skeleton reserves the real page's 64px top bar with an empty spacer, so
+// the image lands at the same 80px from the top as the real image.
 const CONTAINERS: Record<string, string> = {
-  '/product': 'mx-auto w-full max-w-2xl px-4 pt-10 md:px-0 pb-10',
+  '/product': 'mx-auto w-full max-w-2xl px-4 md:px-0 pb-10',
   '/buy': 'w-full max-w-xl mx-auto p-4 space-y-6 pt-10',
 };
 

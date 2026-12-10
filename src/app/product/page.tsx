@@ -1003,8 +1003,12 @@ export default function ProductDetails() {
       </div>
     );
   } else if (isLoading || !product) {
+    // Same ProductSkeleton the navigation shows during the slide, in the
+    // same container — so the image and every line stay at the same
+    // position across all three phases (slide skeleton, loading skeleton,
+    // real page) and nothing jumps when the data arrives.
     content = (
-      <div className="mx-auto w-full max-w-2xl px-4 pt-10 md:px-0 pb-10">
+      <div className="mx-auto w-full max-w-2xl px-4 md:px-0 pb-10">
         <ProductSkeleton />
       </div>
     );

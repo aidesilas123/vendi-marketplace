@@ -146,6 +146,30 @@ html {
 .pt-safe { padding-top: var(--sat); }
 .pb-safe { padding-bottom: var(--sab); }
 
+/* FLUTTERWAVE INLINE CHECKOUT — keep it below the Android status bar.
+   Flutterwave's v3.js injects its own iframe (#flwpugpaidid) straight into
+   <body>, outside AppShell, with an inline style of
+   position:fixed;top:0;left:0;width:100%;height:100% — and the WebView
+   extends under the status bar (capacitor.config.ts StatusBar
+   overlaysWebView:true + viewportFit:"cover"), so the checkout's top —
+   its header and close button — paints under the status bar. The app
+   passes no position to FlutterwaveCheckout() and Flutterwave offers no
+   top-offset option, so the inset is applied here, to the iframe element
+   itself (the hosted page inside it is cross-origin and unreachable).
+   !important is required: v3.js sets top/height as inline styles, and
+   only an !important author rule beats those. The height is shortened by
+   the same amount so the checkout's bottom (pay button) stays on screen.
+   Same --sat the app's own overlays use, so this is a no-op on web
+   (--sat is 0 there) and covers every checkout in the app at once: buy,
+   wallet top-up, verification fee and sponsorships all open the same
+   #flwpugpaidid iframe via payWithFlutterwave. The loading spinner
+   (#rve_spinner_container_0999) is left alone: its content is centred,
+   so nothing hides under the status bar. */
+#flwpugpaidid {
+  top: var(--sat) !important;
+  height: calc(100% - var(--sat)) !important;
+}
+
 @layer base {
   /* 1. Global text-select suppression — eliminates long-press text selection / blue highlight */
   *, *::before, *::after {
@@ -309,14 +333,6 @@ html {
   will-change: opacity;
 }
 
-/* The app header (AppShell, feed only). It is an overlay over main's top
-   edge, so it never takes layout space; only its opacity changes (150ms,
-   matching the tab crossfade), so it fades instead of popping when the
-   user enters or leaves the feed. Opacity is set inline by AppShell. */
-.vendi-app-header {
-  transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
 /* The page that is leaving: still painted, but out of the flow (so the
    incoming page lays out as if it were alone) and untouchable. `top` is set
    inline by AppShell so the old page stays exactly where the user last saw
@@ -421,8 +437,6 @@ html {
   }
   /* An exiting page has nothing to animate out: never leave it on screen. */
   .vendi-page-leaving { display: none !important; }
-  /* The app header fades in/out: snap it instead. */
-  .vendi-app-header { transition: none !important; }
 }
 
 /* Skeleton visibility: a shimmer sweep over every Skeleton block, so a
@@ -452,4 +466,15 @@ html {
   .vendi-skeleton::after {
     animation: none !important;
   }
+}
+
+/* Route skeleton slides cheap: while a page slides in, its skeleton blocks
+   pulse only — the shimmer sweep is disabled. The sweep is a second
+   concurrent animation per block (~40 on a product skeleton); turning it
+   off during the 320ms slide keeps the slide smooth on low-end phones.
+   The page's own loading skeleton (rendered after the slide, outside
+   [data-route-skeleton]) keeps the shimmer. The pulse stays, so the
+   skeleton is still clearly visible as loading. */
+[data-route-skeleton] .vendi-skeleton::after {
+  display: none;
 }

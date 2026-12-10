@@ -8,11 +8,10 @@ import { closeOutline, backspaceOutline } from 'ionicons/icons';
 interface PinPadModalProps {
   isOpen: boolean;
   onClose: () => void;
-  pinMode: 'create' | 'confirm' | 'verify';
   pin: string;
   totalCharge: number;
   onPinPress: (digit: string) => void;
-  onBackspace: () => void; 
+  onBackspace: () => void;
 }
 
 // Same easing and duration the old `transition-transform duration-300` classes used.
@@ -21,7 +20,12 @@ interface PinPadModalProps {
 const EASE = 'cubic-bezier(0.4, 0, 0.2, 1)';
 const SLIDE = `transform 300ms ${EASE}, translate 300ms ${EASE}`;
 
-export const PinPadModal = ({ isOpen, onClose, pinMode, pin, totalCharge, onPinPress, onBackspace }: PinPadModalProps) => {
+// Verify only: PIN creation happens in the wallet setup wizard (which
+// needs the email OTP for a first-time set), never in this modal. Every
+// caller (buy, verification, sponsorships) sends the buyer to the wizard
+// first when the wallet is not set up, so this pad only ever asks for
+// the existing transaction PIN.
+export const PinPadModal = ({ isOpen, onClose, pin, totalCharge, onPinPress, onBackspace }: PinPadModalProps) => {
   const isCurrentPage = useIsCurrentPage();
   // Mounted guard for the portal (below): portals need document, so the
   // modal renders only after mount, matching the server render of nothing.
@@ -45,12 +49,7 @@ export const PinPadModal = ({ isOpen, onClose, pinMode, pin, totalCharge, onPinP
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onPinPress, onBackspace, onClose]);
 
-  const modalTitle =
-    pinMode === 'create'
-      ? 'Create Transaction PIN'
-      : pinMode === 'confirm'
-        ? 'Confirm Your PIN'
-        : 'Enter Transaction PIN';
+  const modalTitle = 'Enter Transaction PIN';
 
   if (!mounted || !isCurrentPage) return null;
   // Portaled to <body> so the modal always covers everything (the portaled
@@ -91,9 +90,7 @@ export const PinPadModal = ({ isOpen, onClose, pinMode, pin, totalCharge, onPinP
           </div>
           
           <p className="text-center text-gray-500 text-sm mb-10">
-            {pinMode === 'create' ? 'Set a 4-digit PIN to secure your wallet transactions.' : 
-             pinMode === 'confirm' ? 'Enter the same 4-digit PIN again to confirm.' : 
-             `Enter your 4-digit PIN to authorize ₦${totalCharge.toLocaleString()}.`}
+            {`Enter your 4-digit PIN to authorize ₦${totalCharge.toLocaleString()}.`}
           </p>
 
           <div className="flex justify-center gap-6 mb-12">

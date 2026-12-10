@@ -6,13 +6,16 @@
 // No subscription, no renewal — pay again to extend.
 "use client";
 
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import useSWR from 'swr';
 import { supabase } from '@/lib/supabase';
 import { naira } from '@/lib/pricing';
 import { showGlobalToast } from '@/shared/Toast/Toast';
-import { payWithFlutterwave } from '@/lib/flutterwave';
+import { payWithFlutterwave, closeFlutterwaveCheckout } from '@/lib/flutterwave';
+import { isWalletSetUp } from '@/features/wallet/useWallet';
+import { registerBackHandler } from '@/shared/HardwareBackButton';
+import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import { SponsorshipsSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import { Modal } from '@/shared/Modal/Modal';
 import { PinPadModal } from '@/shared/Checkout/PinPadModal';
@@ -80,18 +83,29 @@ const boostProgress = (p: MyListing, history: BoostRecord[]) => {
 
 export default function SponsorshipsPage() {
   const router = useRouter();
+  const isCurrentPage = useIsCurrentPage();
   const [sponsoringId, setSponsoringId] = useState<string | null>(null);
+  // True while the Flutterwave checkout is open (see sponsorWithFlutterwave).
+  // While true, the hardware back button closes the checkout instead of
+  // leaving the page — same pattern as the buy page.
+  const [isFlwCheckoutOpen, setIsFlwCheckoutOpen] = useState(false);
+  useEffect(() => {
+    if (!isFlwCheckoutOpen || !isCurrentPage) return;
+    return registerBackHandler(() => {
+      closeFlutterwaveCheckout();
+      return true;
+    });
+  }, [isFlwCheckoutOpen, isCurrentPage]);
   const [payMethod, setPayMethod] = useState<'wallet' | 'flutterwave'>('wallet');
   // Wallet confirmation: the listing awaiting a "you will be charged" modal.
   const [confirmListing, setConfirmListing] = useState<MyListing | null>(null);
   // Wallet PIN: the listing awaiting PIN entry, and the PIN modal state.
-  // The wallet charge only runs after the user enters (or creates) a PIN —
-  // the server verifies it before debiting, like the buy page.
+  // The wallet charge only runs after the user enters a PIN — the server
+  // verifies it before debiting, like the buy page. PIN creation never
+  // happens here: the PIN is set only in the wallet setup wizard.
   const [pinListing, setPinListing] = useState<MyListing | null>(null);
   const [pinOpen, setPinOpen] = useState(false);
-  const [pinMode, setPinMode] = useState<'create' | 'confirm' | 'verify'>('verify');
   const [pin, setPin] = useState('');
-  const [tempPin, setTempPin] = useState('');
   // M-27: one idempotency key per wallet sponsorship attempt, generated
   // once and reused across retries of the same attempt. The server
   // returns the original boost instead of charging twice. It clears only
@@ -118,15 +132,23 @@ export default function SponsorshipsPage() {
     return data.session?.user?.id ?? null;
   }, { revalidateOnFocus: false });
 
-  // Wallet row (only pin_set is needed here: does the user have a PIN yet?).
-  const { data: wallet, mutate: mutateWallet } = useSWR(
+  // Wallet row (full row, so isWalletSetUp's Wallet type holds): balance
+  // for the charge, plus the setup fields (account number, PIN, payout
+  // bank) so the confirm modal can send a not-set-up seller to wallet
+  // setup first.
+  const { data: wallet } = useSWR(
     userId ? ['wallet', userId] : null,
     async ([, uid]: [string, string]) => {
-      const { data } = await supabase.from('wallets').select('pin_set, balance').eq('user_id', uid).maybeSingle();
+      const { data } = await supabase.from('wallets').select('*').eq('user_id', uid).maybeSingle();
       return data ?? null;
     },
     { revalidateOnFocus: false }
   );
+
+  // Continue label on the confirm modal: "Set up wallet" when the wallet
+  // is not set up yet (tapping it goes to the wizard), "Continue" while
+  // the wallet row is still loading or when it is set up.
+  const walletContinueLabel = wallet === undefined || isWalletSetUp(wallet) ? 'Continue' : 'Set up wallet';
 
   const fetchListings = useCallback(async (): Promise<MyListing[]> => {
     const { data: { session } } = await supabase.auth.getSession();
@@ -245,6 +267,9 @@ export default function SponsorshipsPage() {
     });
     const init = await initRes.json().catch(() => null);
     if (!initRes.ok || !init?.success) throw new Error(init?.error || 'Could not start the online payment.');
+    // The checkout is opening from here until payWithFlutterwave
+    // resolves: back closes it instead of leaving the page.
+    setIsFlwCheckoutOpen(true);
     const result = await payWithFlutterwave({
       publicKey,
       txRef: init.paymentReference,
@@ -252,6 +277,8 @@ export default function SponsorshipsPage() {
       customerName: init.customerName,
       customerEmail: init.customerEmail,
     });
+    // Modal closed — back works normally again from here.
+    setIsFlwCheckoutOpen(false);
     const outcome = await reconcileFlutterwaveFee(init.paymentReference, result.transactionId ?? null, !result.completed);
     if (outcome?.paid) {
       await mutate();
@@ -284,22 +311,28 @@ export default function SponsorshipsPage() {
     } catch (err: any) {
       showGlobalToast(err?.message || 'Could not sponsor this listing.', 'error');
     } finally {
+      setIsFlwCheckoutOpen(false);
       setSponsoringId(null);
     }
   };
 
   // Wallet charge, run only after the user taps Continue on the modal —
   // Continue opens the PIN pad first; the charge itself only runs once a
-  // PIN has been entered (or created), and the PIN goes to the server
-  // with the charge so a stolen session alone cannot spend the wallet.
+  // PIN has been entered, and the PIN goes to the server with the charge
+  // so a stolen session alone cannot spend the wallet. The wallet must
+  // be set up first: not set up goes to the setup wizard and back here,
+  // set up opens the PIN pad to verify the existing PIN. PIN creation
+  // never happens here.
   const chargeWalletSponsor = () => {
     const listing = confirmListing;
     if (!listing) return;
     setConfirmListing(null);
+    if (!isWalletSetUp(wallet)) {
+      router.push('/wallet?setup=1&return=/sponsorships');
+      return;
+    }
     setPinListing(listing);
-    setPinMode(wallet?.pin_set === true ? 'verify' : 'create');
     setPin('');
-    setTempPin('');
     setPinOpen(true);
   };
 
@@ -312,42 +345,13 @@ export default function SponsorshipsPage() {
     }
   };
 
+  // Verify only: the PIN goes to the server with the charge (a wrong
+  // PIN comes back as a charge error). PIN creation never happens here:
+  // a wallet without a PIN is not set up, so the seller is sent to the
+  // setup wizard before this pad opens.
   const processPin = async (completedPin: string) => {
-    if (pinMode === 'create') {
-      setTempPin(completedPin);
-      setPin('');
-      setPinMode('confirm');
-      return;
-    }
-    if (pinMode === 'confirm') {
-      if (completedPin !== tempPin) {
-        showGlobalToast('PINs do not match.', 'error');
-        setPin('');
-        setTempPin('');
-        setPinMode('create');
-        return;
-      }
-      try {
-        const { data: { session } } = await supabase.auth.getSession();
-        const res = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/manage-pin`, {
-          method: 'POST',
-          headers: { 'Authorization': `Bearer ${session?.access_token}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'set', pin: completedPin }),
-        });
-        if (!res.ok) throw new Error('Failed to set PIN');
-        mutateWallet((prev: any) => (prev ? { ...prev, pin_set: true } : prev), { revalidate: false });
-      } catch (err: any) {
-        showGlobalToast(err?.message || 'Failed to set PIN.', 'error');
-        setPin('');
-        setTempPin('');
-        setPinMode('create');
-        return;
-      }
-    }
-    // 'verify' and a confirmed new PIN both land here: charge with the PIN.
     setPinOpen(false);
     setPin('');
-    setTempPin('');
     await chargeWalletSponsorWithPin(completedPin);
   };
 
@@ -607,7 +611,7 @@ export default function SponsorshipsPage() {
                 onClick={() => void chargeWalletSponsor()}
                 className="flex-1 !py-3 rounded-full bg-orange-500 text-white font-black text-sm active:scale-[0.98]"
               >
-                Continue
+                {walletContinueLabel}
               </button>
             </div>
           </>
@@ -617,8 +621,7 @@ export default function SponsorshipsPage() {
       {/* PIN pad: the wallet charge needs the user's PIN (server-verified). */}
       <PinPadModal
         isOpen={pinOpen}
-        onClose={() => { setPinOpen(false); setPin(''); setTempPin(''); setPinListing(null); }}
-        pinMode={pinMode}
+        onClose={() => { setPinOpen(false); setPin(''); setPinListing(null); }}
         pin={pin}
         totalCharge={SPONSOR_PRICE}
         onPinPress={handlePinPress}
