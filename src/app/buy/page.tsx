@@ -351,8 +351,15 @@ export default function BuyPage() {
 
   // The wallet balance decides "Pay" vs "Top up", so it is refetched on mount.
   // That way coming back from the wallet page after a top-up always shows the new balance.
+  // NOTE: this key must stay distinct from useWallet's ['wallet', userId].
+  // useWallet's fetcher returns { wallet, transactions } while this one
+  // returns the wallet row itself; sharing the key let the two shapes
+  // overwrite each other in the SWR cache, so a set-up wallet read back
+  // as { wallet, transactions } (no .virtual_account_number on it) and
+  // isWalletSetUp() returned false, redirecting the buyer to setup even
+  // though the wallet was set up. A distinct key keeps the shapes apart.
   const { data: wallet, error: walletError, mutate: mutateWallet } = useSWR(
-    userId ? (['wallet', userId] as const) : null,
+    userId ? (['buy-wallet', userId] as const) : null,
     ([, uid]) => fetchWallet(uid),
     { revalidateOnFocus: false, revalidateOnReconnect: true, revalidateOnMount: true, dedupingInterval: 2000 }
   );

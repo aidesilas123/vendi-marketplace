@@ -1,3 +1,4 @@
+// src/app/report/page.tsx
 "use client";
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -182,7 +183,7 @@ export default function ReportPage() {
                 value={manualUsername}
                 onChange={(e) => setManualUsername(e.target.value)}
                 placeholder="Username, email, or Vendi Tag"
-                className="w-full bg-background border border-orange-500/30 !rounded-2xl p-4 text-[15px] text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-gray-500 outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-500 transition-all"
+                className="w-full bg-background border border-orange-500/30 !rounded-full p-4 text-[15px] text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-gray-500 outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-500 transition-all"
               />
             </div>
           )}
@@ -231,7 +232,7 @@ export default function ReportPage() {
               value={additionalComments}
               onChange={(e) => setAdditionalComments(e.target.value)}
               placeholder="Please provide any extra context that will help us investigate this issue..."
-              className="w-full bg-background border border-orange-500/30 !rounded-2xl p-5 text-[15px] text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-gray-500 outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-500 transition-all min-h-[140px] resize-none"
+              className="w-full bg-background border border-orange-500/30 !rounded-full p-5 text-[15px] text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-gray-500 outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-500 transition-all min-h-[140px] resize-none"
             />
           </div>
 

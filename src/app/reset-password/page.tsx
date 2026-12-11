@@ -85,7 +85,7 @@ export default function ResetPasswordPage() {
     }
   };
 
-  const inputClasses = "w-full bg-transparent border border-orange-500/50 text-gray-900 dark:text-white px-12 py-4 rounded-2xl outline-none focus:border-orange-400 transition-colors";
+  const inputClasses = "w-full bg-transparent border border-orange-500/50 text-gray-900 dark:text-white px-12 py-4 rounded-full outline-none focus:border-orange-400 transition-colors";
 
   return (
     <div className="h-dvh overflow-y-auto bg-white dark:bg-background flex flex-col px-6 md:px-8 pt-safe pb-safe">
@@ -107,7 +107,7 @@ export default function ResetPasswordPage() {
             <p className="text-sm font-bold text-gray-500 leading-relaxed mb-8">
               This link may have expired or already been used. Request a fresh one and try again.
             </p>
-            <Button onClick={() => router.push('/forgot-password')} className="w-full !rounded-2xl !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600">
+            <Button onClick={() => router.push('/forgot-password')} className="w-full !rounded-full !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600">
               Request a New Link
             </Button>
             <button onClick={() => void checkSession()} className="text-sm font-bold text-orange-500 hover:underline mt-6">
@@ -140,7 +140,7 @@ export default function ResetPasswordPage() {
                 <input type={showPassword ? "text" : "password"} placeholder="Confirm New Password" required value={confirm} onChange={(e) => setConfirm(e.target.value)} className={inputClasses} />
               </div>
 
-              <Button type="submit" disabled={isLoading} className="w-full !rounded-2xl !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600">
+              <Button type="submit" disabled={isLoading} className="w-full !rounded-full !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600">
                 {isLoading ? 'Saving...' : 'Set New Password'}
               </Button>
             </form>

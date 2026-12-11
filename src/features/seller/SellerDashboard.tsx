@@ -62,7 +62,7 @@ const EMPTY: any[] = []; // stable reference so `products` doesn't change identi
 
 // Transparent, faded orange border when idle, bright orange on focus
 const INPUT_CLASSES =
-  "w-full !bg-transparent border border-orange-500/30 text-gray-900 dark:text-white placeholder:text-gray-400 dark:placeholder:text-gray-500 px-4 py-3 text-sm rounded-2xl outline-none focus:border-orange-500 transition-colors";
+  "w-full !bg-transparent border border-orange-500/30 text-gray-900 dark:text-white placeholder:text-gray-400 dark:placeholder:text-gray-500 px-4 py-3 text-sm rounded-full outline-none focus:border-orange-500 transition-colors";
 
 const LABEL_CLASSES = "block text-sm font-bold text-gray-700 dark:text-gray-300 mb-2";
 

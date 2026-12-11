@@ -357,7 +357,7 @@ export const DisputeStatus: React.FC<DisputeStatusProps> = ({ transaction, produ
                       autoComplete="one-time-code"
                       placeholder="000000"
                       aria-label="Return code"
-                      className="flex-1 min-w-0 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl px-4 py-3 text-center text-xl font-black tracking-[0.3em] text-gray-900 dark:text-white placeholder:text-gray-300 dark:placeholder:text-gray-600 outline-none focus:border-orange-500"
+                      className="flex-1 min-w-0 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-full px-4 py-3 text-center text-xl font-black tracking-[0.3em] text-gray-900 dark:text-white placeholder:text-gray-300 dark:placeholder:text-gray-600 outline-none focus:border-orange-500"
                     />
                     <Button
                       onClick={handleConfirmReturn}

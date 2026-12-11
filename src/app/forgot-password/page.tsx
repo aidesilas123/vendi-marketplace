@@ -21,7 +21,7 @@ export default function ForgotPasswordPage() {
   const [isLoading, setIsLoading] = useState(false);
   const [sent, setSent] = useState(false);
 
-  const inputClasses = "w-full bg-transparent border border-orange-500/50 text-gray-900 dark:text-white px-12 py-4 rounded-2xl outline-none focus:border-orange-400 transition-colors";
+  const inputClasses = "w-full bg-transparent border border-orange-500/50 text-gray-900 dark:text-white px-12 py-4 rounded-full outline-none focus:border-orange-400 transition-colors";
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -70,7 +70,7 @@ export default function ForgotPasswordPage() {
             <p className="text-sm font-bold text-gray-500 leading-relaxed mb-8">
               If an account exists for {email.trim()}, a password reset link is on its way. The link expires, so open it soon.
             </p>
-            <Button onClick={() => router.push('/login')} className="w-full !rounded-2xl !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600">
+            <Button onClick={() => router.push('/login')} className="w-full !rounded-full !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600">
               Back to Log In
             </Button>
           </div>
@@ -89,7 +89,7 @@ export default function ForgotPasswordPage() {
                 <input type="email" placeholder="Email Address" required value={email} onChange={(e) => setEmail(e.target.value)} className={inputClasses} />
               </div>
 
-              <Button type="submit" disabled={isLoading} className="w-full !rounded-2xl !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600">
+              <Button type="submit" disabled={isLoading} className="w-full !rounded-full !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600">
                 {isLoading ? 'Sending...' : 'Send Reset Link'}
               </Button>
             </form>

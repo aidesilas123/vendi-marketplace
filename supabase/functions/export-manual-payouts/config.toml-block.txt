@@ -1,0 +1,13 @@
+# supabase/config.toml — block for the new export-manual-payouts function.
+# Add this block to supabase/config.toml (once, in alphabetical order with
+# the other [functions.*] blocks). verify_jwt = true: the function also
+# checks is_admin itself, but the JWT gate stays on so only a signed-in
+# caller can even reach it. Do NOT paste this by hand if you run
+# `npx supabase functions new export-manual-payouts` — the CLI writes the
+# block itself; just open config.toml once and check it is there exactly
+# once with verify_jwt = true.
+[functions.export-manual-payouts]
+enabled = true
+verify_jwt = true
+import_map = "./functions/export-manual-payouts/deno.json"
+entrypoint = "./functions/export-manual-payouts/index.ts"

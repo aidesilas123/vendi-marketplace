@@ -314,7 +314,7 @@ function RaiseDisputeForm({
             onChange={(e) => setDescription(e.target.value)}
             rows={5}
             placeholder="e.g. The phone screen has a crack that was not in the photos, and the seller said it was faultless."
-            className="w-full rounded-2xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800/60 px-4 py-3 text-sm text-gray-900 dark:text-white placeholder:text-gray-400 outline-none focus:border-orange-500 resize-none"
+            className="w-full rounded-full border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800/60 px-4 py-3 text-sm text-gray-900 dark:text-white placeholder:text-gray-400 outline-none focus:border-orange-500 resize-none"
           />
           <p className="text-[11px] text-gray-400 dark:text-gray-500 mt-1.5">
             Be specific — the admin decides from what you write here and the conversation with the seller.

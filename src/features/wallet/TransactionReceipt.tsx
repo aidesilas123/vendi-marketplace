@@ -46,10 +46,10 @@ const WATERMARK_STYLE: React.CSSProperties = {
 /*  Receipt body                                                               */
 /* -------------------------------------------------------------------------- */
 
-export function ReceiptContent({ tx }: { tx: WalletTx }) {
+export function ReceiptContent({ tx, hideFee = false }: { tx: WalletTx; hideFee?: boolean }) {
   const incoming = isIncoming(tx);
   const status = statusMeta(tx.status);
-  const rows = buildReceiptRows(tx);
+  const rows = buildReceiptRows(tx, { hideFee });
   const icon = status.kind === 'success' ? checkmarkOutline : status.kind === 'failed' ? closeOutline : timeOutline;
 
   return (
@@ -95,14 +95,22 @@ export function ReceiptContent({ tx }: { tx: WalletTx }) {
 /*  Share button                                                               */
 /* -------------------------------------------------------------------------- */
 
-export function ShareReceiptButton({ tx, className = '' }: { tx: WalletTx; className?: string }) {
+export function ShareReceiptButton({
+  tx,
+  hideFee = false,
+  className = '',
+}: {
+  tx: WalletTx;
+  hideFee?: boolean;
+  className?: string;
+}) {
   const [sharing, setSharing] = useState(false);
 
   const handleShare = async () => {
     if (sharing) return;
     setSharing(true);
     try {
-      await shareReceiptImage(tx);
+      await shareReceiptImage(tx, { hideFee });
     } catch (e) {
       const message = friendlyError(e, 'Could not share receipt');
       // Closing the share sheet is not an error
@@ -130,7 +138,15 @@ export function ShareReceiptButton({ tx, className = '' }: { tx: WalletTx; class
 /*  Full-screen page                                                           */
 /* -------------------------------------------------------------------------- */
 
-export default function TransactionReceiptPage({ tx, onClose }: { tx: WalletTx; onClose: () => void }) {
+export default function TransactionReceiptPage({
+  tx,
+  onClose,
+  hideFee = false,
+}: {
+  tx: WalletTx;
+  onClose: () => void;
+  hideFee?: boolean;
+}) {
   return (
     <FullScreenPage
       title="Receipt"
@@ -138,7 +154,7 @@ export default function TransactionReceiptPage({ tx, onClose }: { tx: WalletTx; 
       onClosed={onClose}
       footer={(close) => (
         <div className="mx-auto w-full max-w-md space-y-3 px-5 pb-[calc(var(--sab)+20px)] pt-4">
-          <ShareReceiptButton tx={tx} />
+          <ShareReceiptButton tx={tx} hideFee={hideFee} />
           <button
             type="button"
             onClick={close}
@@ -149,7 +165,7 @@ export default function TransactionReceiptPage({ tx, onClose }: { tx: WalletTx; 
         </div>
       )}
     >
-      <ReceiptContent tx={tx} />
+      <ReceiptContent tx={tx} hideFee={hideFee} />
     </FullScreenPage>
   );
 }

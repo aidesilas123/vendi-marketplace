@@ -80,7 +80,7 @@ export default function AuthScreen() {
     }
   };
 
-  const inputClasses = "w-full bg-white dark:bg-[#171717] border border-gray-200 dark:border-gray-800 text-gray-900 dark:text-white px-5 py-4 rounded-2xl outline-none focus:border-orange-500 transition-colors shadow-sm";
+  const inputClasses = "w-full bg-white dark:bg-[#171717] border border-gray-200 dark:border-gray-800 text-gray-900 dark:text-white px-5 py-4 rounded-full outline-none focus:border-orange-500 transition-colors shadow-sm";
 
   return (
     <div className="bg-gray-50 dark:bg-background">

@@ -44,6 +44,10 @@ export const Sidebar = ({ isOpen, onClose, user }: SidebarProps) => {
 
   // --- Modal State ---
   const [showSignOutModal, setShowSignOutModal] = useState(false);
+  // True from the moment sign-out is confirmed until the session ends (or
+  // it fails and the user can retry). The confirm button shows the same
+  // spinner + loading label as the Flutterwave button on the buy page.
+  const [isSigningOut, setIsSigningOut] = useState(false);
 
   // --- Swipe-to-close State ---
   const touchStartX = useRef<number | null>(null);
@@ -63,17 +67,19 @@ export const Sidebar = ({ isOpen, onClose, user }: SidebarProps) => {
 
   // System back button: close the sign-out modal first, then the sidebar —
   // never let it exit the app or navigate while the drawer is open.
+  // While signing out, back does nothing so the modal cannot be dismissed
+  // mid sign-out.
   useEffect(() => {
     if (!isOpen && !showSignOutModal) return;
     return registerBackHandler(() => {
       if (showSignOutModal) {
-        setShowSignOutModal(false);
+        if (!isSigningOut) setShowSignOutModal(false);
       } else {
         onClose();
       }
       return true;
     });
-  }, [isOpen, showSignOutModal, onClose]);
+  }, [isOpen, showSignOutModal, isSigningOut, onClose]);
 
   // 1. Fetch auth user to get the ID if not passed in props
   const { data: sessionUser } = useSWR('local-session', async () => {
@@ -161,32 +167,40 @@ export const Sidebar = ({ isOpen, onClose, user }: SidebarProps) => {
   };
 
   const handleSignOut = async () => {
-    await unregisterPushToken();
-    // Wipe every per-account cache before the session ends, so the next
-    // account on this device never sees the last one's data: the IndexedDB
-    // message/inbox cache, all SWR caches, and any saved seller draft.
+    if (isSigningOut) return;
+    setIsSigningOut(true);
     try {
-      await clearAllCache();
-    } catch { /* sign-out must never fail on a cache clear */ }
-    try {
-      void mutateProfile(() => true, undefined, { revalidate: false });
-    } catch { /* ignore */ }
-    try {
-      const keys: string[] = [];
-      for (let i = 0; i < window.localStorage.length; i++) {
-        const k = window.localStorage.key(i);
-        if (k && k.startsWith('vendi-seller-draft')) keys.push(k);
-      }
-      keys.forEach((k) => window.localStorage.removeItem(k));
-    } catch { /* ignore */ }
-    await supabase.auth.signOut();
-    setShowSignOutModal(false);
-    onClose();
-    showGlobalToast('Logged out');
-    // Let the toast be seen before the hard navigation wipes it
-    setTimeout(() => {
-      window.location.href = '/';
-    }, 1200);
+      await unregisterPushToken();
+      // Wipe every per-account cache before the session ends, so the next
+      // account on this device never sees the last one's data: the IndexedDB
+      // message/inbox cache, all SWR caches, and any saved seller draft.
+      try {
+        await clearAllCache();
+      } catch { /* sign-out must never fail on a cache clear */ }
+      try {
+        void mutateProfile(() => true, undefined, { revalidate: false });
+      } catch { /* ignore */ }
+      try {
+        const keys: string[] = [];
+        for (let i = 0; i < window.localStorage.length; i++) {
+          const k = window.localStorage.key(i);
+          if (k && k.startsWith('vendi-seller-draft')) keys.push(k);
+        }
+        keys.forEach((k) => window.localStorage.removeItem(k));
+      } catch { /* ignore */ }
+      await supabase.auth.signOut();
+      setShowSignOutModal(false);
+      onClose();
+      showGlobalToast('Logged out');
+      // Let the toast be seen before the hard navigation wipes it
+      setTimeout(() => {
+        window.location.href = '/';
+      }, 1200);
+    } catch {
+      // Sign-out failed: reset the button so the user can retry instead of
+      // leaving it stuck on the loader.
+      setIsSigningOut(false);
+    }
   };
 
   // --- Swipe Gestures ---
@@ -383,7 +397,7 @@ export const Sidebar = ({ isOpen, onClose, user }: SidebarProps) => {
       </div>
 
       {/* Sign Out Confirmation Modal */}
-      <Modal isOpen={showSignOutModal} onClose={() => setShowSignOutModal(false)}>
+      <Modal isOpen={showSignOutModal} onClose={() => { if (!isSigningOut) setShowSignOutModal(false); }}>
         <div className="p-6 text-center relative z-[999]">
           <IonIcon icon={logOutOutline} className="text-6xl mb-4 text-red-500" />
           <h2 className="text-xl font-black mb-2 text-gray-900 dark:text-white tracking-tight">Sign Out?</h2>
@@ -393,15 +407,20 @@ export const Sidebar = ({ isOpen, onClose, user }: SidebarProps) => {
           <div className="flex flex-row gap-3">
             <Button
               onClick={() => setShowSignOutModal(false)}
+              disabled={isSigningOut}
               className="flex-1 !rounded-full !py-2.5 !text-sm !bg-gray-200 dark:!bg-gray-800 !text-gray-900 dark:!text-white font-bold hover:!bg-gray-300 dark:hover:!bg-gray-700 transition-colors"
             >
               Cancel
             </Button>
             <Button
               onClick={handleSignOut}
-              className="flex-1 !rounded-full !py-2.5 !text-sm !bg-red-500 hover:!bg-red-600 shadow-lg shadow-red-500/30 text-white font-black transition-all active:scale-[0.98]"
+              disabled={isSigningOut}
+              className="flex-1 !rounded-full !py-2.5 !text-sm !bg-red-500 hover:!bg-red-600 shadow-lg shadow-red-500/30 text-white font-black transition-all active:scale-[0.98] disabled:cursor-wait"
             >
-              Yes
+              {isSigningOut && (
+                <span className="w-5 h-5 shrink-0 rounded-full border-2 border-current border-t-transparent animate-spin" aria-hidden="true" />
+              )}
+              {isSigningOut ? 'Signing out...' : 'Yes'}
             </Button>
           </div>
         </div>

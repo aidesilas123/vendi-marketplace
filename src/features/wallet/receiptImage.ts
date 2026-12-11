@@ -119,8 +119,8 @@ function statusGlyph(
   ctx.restore();
 }
 
-export async function renderReceiptBlob(tx: WalletTx): Promise<Blob> {
-  const rows = buildReceiptRows(tx);
+export async function renderReceiptBlob(tx: WalletTx, opts?: { hideFee?: boolean }): Promise<Blob> {
+  const rows = buildReceiptRows(tx, opts);
   const incoming = isIncoming(tx);
   const status = statusMeta(tx.status);
 
@@ -242,8 +242,8 @@ function blobToBase64(blob: Blob): Promise<string> {
 }
 
 /** Renders the receipt and opens the share sheet. Rejects with a "cancel" message if dismissed. */
-export async function shareReceiptImage(tx: WalletTx): Promise<void> {
-  const blob = await renderReceiptBlob(tx);
+export async function shareReceiptImage(tx: WalletTx, opts?: { hideFee?: boolean }): Promise<void> {
+  const blob = await renderReceiptBlob(tx, opts);
   const stamp = String(tx.reference ?? tx.id).replace(/[^a-zA-Z0-9-]/g, '').slice(-14) || 'receipt';
   const fileName = `vendi-receipt-${stamp}.png`;
   const text = `Vendi receipt · ${formatNaira(tx.amount)}`;

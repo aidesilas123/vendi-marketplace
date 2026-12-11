@@ -1,3 +1,4 @@
+// src/app/signup/page.tsx
 "use client";
 
 import React, { useState, useEffect, useRef, Suspense } from 'react';
@@ -328,7 +329,7 @@ function SignupForm() {
     }
   };
 
-  const inputClasses = "w-full bg-transparent border border-orange-500/50 text-gray-900 dark:text-white px-12 py-4 rounded-2xl outline-none focus:border-orange-400 transition-colors";
+  const inputClasses = "w-full bg-transparent border border-orange-500/50 text-gray-900 dark:text-white px-12 py-4 rounded-full outline-none focus:border-orange-400 transition-colors";
 
   return (
     <div className="h-dvh overflow-y-auto bg-white dark:bg-background flex flex-col px-6 md:px-8 pt-safe pb-safe">
@@ -370,7 +371,7 @@ function SignupForm() {
                   ? `Resend link in 0:${String(resendCooldown).padStart(2, '0')}`
                   : 'Resend link'}
             </button>
-            <Button onClick={() => router.push('/login')} className="w-full !rounded-2xl !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600 mt-2 !bg-transparent !text-gray-900 dark:!text-white !shadow-none border border-gray-200 dark:border-gray-800">
+            <Button onClick={() => router.push('/login')} className="w-full !rounded-full !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600 mt-2 !bg-transparent !text-gray-900 dark:!text-white !shadow-none border border-gray-200 dark:border-gray-800">
               Back to Log In
             </Button>
           </div>
@@ -415,7 +416,7 @@ function SignupForm() {
               </button>
             </div>
 
-            <Button onClick={handleNext} className="w-full !rounded-2xl !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600 mt-8">
+            <Button onClick={handleNext} className="w-full !rounded-full !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600 mt-8">
               Continue
             </Button>
 
@@ -425,7 +426,7 @@ function SignupForm() {
               <div className="h-px flex-1 bg-gray-200 dark:bg-gray-800" />
             </div>
 
-<button type="button" onClick={handleGoogleSignIn} disabled={isGoogleLoading} className="w-full flex items-center justify-center gap-3 !rounded-2xl py-4 text-lg font-black bg-transparent text-gray-900 dark:text-white border border-orange-500/50 hover:border-orange-400 transition-colors active:scale-[0.98] disabled:opacity-60">
+<button type="button" onClick={handleGoogleSignIn} disabled={isGoogleLoading} className="w-full flex items-center justify-center gap-3 !rounded-full py-4 text-lg font-black bg-transparent text-gray-900 dark:text-white border border-orange-500/50 hover:border-orange-400 transition-colors active:scale-[0.98] disabled:opacity-60">
           <IonIcon icon={logoGoogle} className="text-xl" />
           {isGoogleLoading ? 'Connecting...' : 'Continue with Google'}
         </button>
@@ -475,7 +476,7 @@ function SignupForm() {
               ariaLabel="Select campus"
             />
 
-            <Button onClick={handleNext} className="w-full !rounded-2xl !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600 mt-8">
+            <Button onClick={handleNext} className="w-full !rounded-full !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600 mt-8">
               Almost Done
             </Button>
           </div>
@@ -502,7 +503,7 @@ function SignupForm() {
               <p className="text-xs font-bold text-gray-500 mt-3">Tap to add a photo</p>
             </div>
 
-            <div className="flex items-start gap-3 bg-gray-50 dark:bg-[#171717] p-4 rounded-2xl border border-gray-200 dark:border-gray-800">
+            <div className="flex items-start gap-3 bg-gray-50 dark:bg-[#171717] p-4 rounded-full border border-gray-200 dark:border-gray-800">
               <input 
                 type="checkbox" 
                 id="terms" 
@@ -515,7 +516,7 @@ function SignupForm() {
               </label>
             </div>
 
-            <Button onClick={handleSignup} disabled={isLoading} className="w-full !rounded-2xl !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600 mt-4">
+            <Button onClick={handleSignup} disabled={isLoading} className="w-full !rounded-full !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600 mt-4">
               {isLoading ? 'Creating Account...' : 'Create Account'}
             </Button>
           </div>
@@ -553,7 +554,7 @@ function SignupForm() {
               <button
                 type="button"
                 onClick={() => cameraInputRef.current?.click()}
-                className="w-full flex items-center gap-4 p-4 rounded-2xl active:bg-muted transition-colors text-left"
+                className="w-full flex items-center gap-4 p-4 rounded-full active:bg-muted transition-colors text-left"
               >
                 <span className="w-11 h-11 rounded-full bg-orange-500/10 flex items-center justify-center shrink-0">
                   <IonIcon icon={cameraOutline} className="text-orange-500 text-xl" />
@@ -566,7 +567,7 @@ function SignupForm() {
               <button
                 type="button"
                 onClick={() => { setShowAvatarSheet(false); setShowGallery(true); }}
-                className="w-full flex items-center gap-4 p-4 rounded-2xl active:bg-muted transition-colors text-left"
+                className="w-full flex items-center gap-4 p-4 rounded-full active:bg-muted transition-colors text-left"
               >
                 <span className="w-11 h-11 rounded-full bg-orange-500/10 flex items-center justify-center shrink-0">
                   <IonIcon icon={imageOutline} className="text-orange-500 text-xl" />

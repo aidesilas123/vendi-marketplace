@@ -112,7 +112,7 @@ function LoginForm() {
     }
   };
 
-  const inputClasses = "w-full bg-transparent border border-orange-500/50 text-gray-900 dark:text-white px-12 py-4 rounded-2xl outline-none focus:border-orange-400 transition-colors";
+  const inputClasses = "w-full bg-transparent border border-orange-500/50 text-gray-900 dark:text-white px-12 py-4 rounded-full outline-none focus:border-orange-400 transition-colors";
 
   return (
     <div className="h-dvh overflow-y-auto bg-white dark:bg-background flex flex-col px-6 md:px-8 pt-safe pb-safe">
@@ -155,7 +155,7 @@ function LoginForm() {
             </Link>
           </div>
 
-          <Button type="submit" disabled={formBusy} className="w-full !rounded-2xl !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600">
+          <Button type="submit" disabled={formBusy} className="w-full !rounded-full !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600">
             {isLoading ? 'Logging in...' : 'Log In'}
           </Button>
         </form>
@@ -166,7 +166,7 @@ function LoginForm() {
           <div className="h-px flex-1 bg-gray-200 dark:bg-gray-800" />
         </div>
 
-<button type="button" onClick={handleGoogleSignIn} disabled={formBusy} className="w-full flex items-center justify-center gap-3 !rounded-2xl py-4 text-lg font-black bg-transparent text-gray-900 dark:text-white border border-orange-500/50 hover:border-orange-400 transition-colors active:scale-[0.98] disabled:opacity-60 mt-6">
+<button type="button" onClick={handleGoogleSignIn} disabled={formBusy} className="w-full flex items-center justify-center gap-3 !rounded-full py-4 text-lg font-black bg-transparent text-gray-900 dark:text-white border border-orange-500/50 hover:border-orange-400 transition-colors active:scale-[0.98] disabled:opacity-60 mt-6">
           <IonIcon icon={logoGoogle} className="text-xl" />
           {isGoogleLoading ? 'Connecting...' : 'Continue with Google'}
         </button>

@@ -1,11 +1,11 @@
 // supabase/functions/reconcile-withdrawals/index.ts
 //
-// Re-checks the caller's stuck PENDING withdrawals against the payout
-// provider and settles them. Finding 5: when the disbursement call fails
-// with a network error, the withdrawal stays pending with the money taken.
-// The webhook only settles it if the provider actually received the request
-// — if the request never arrived, nothing ever comes back and the money
-// sits locked. This function closes that gap.
+// Re-checks the caller's stuck PENDING and PROCESSING withdrawals against
+// the payout provider and settles them. Finding 5: when the disbursement
+// call fails with a network error, the withdrawal stays pending with the
+// money taken. The webhook only settles it if the provider actually
+// received the request — if the request never arrived, nothing ever comes
+// back and the money sits locked. This function closes that gap.
 //
 // How to use it:
 //   - Call it from the wallet screen whenever a pending withdrawal is shown
@@ -23,6 +23,11 @@
 //   - Only the caller's OWN withdrawals are ever touched (user_id filter).
 //   - Only rows older than 5 minutes are checked, so the webhook gets the
 //     first chance to settle a fresh withdrawal.
+//   - 'pending' AND 'processing' rows are both claimed (the claim RPC
+//     returns the row's status and metadata). 'processing' means the row
+//     was exported to the manual CSV and is awaiting the dashboard
+//     transfer — the webhook is the fast path for those, this sweep is
+//     the backstop when the webhook is missed.
 //   - Monnify SUCCESS  -> mark the row successful (money already left).
 //   - Monnify FAILED   -> refund atomically via refund_failed_withdrawal
 //     (failed + wallet credited). FAILED is the ONLY refundable status:
@@ -34,7 +39,12 @@
 //     OTP_EMAIL_DISPATCH_FAILED / lookup failure -> leave it pending;
 //     never refund on an unknown outcome (the money might still be in flight).
 //   - Flutterwave SUCCESSFUL -> mark the row successful.
-//   - Flutterwave FAILED -> refund atomically, same as Monnify FAILED.
+//   - Flutterwave FAILED -> a 'pending' row is refunded atomically, same
+//     as Monnify FAILED. A 'processing' row (manual CSV payout) is flipped
+//     back to 'pending' instead — NOT refunded — so it appears in the next
+//     CSV export and can be re-sent with a corrected account. Refunding it
+//     would pay the user twice if the transfer then completes, and the
+//     refund RPC refuses 'processing' rows anyway.
 //   - Flutterwave NEW / PENDING / lookup failure -> leave it pending.
 //     A Flutterwave row with no stored transfer id is looked up by the
 //     withdrawal reference (GET /v3/transfers?reference=...); only when
@@ -43,7 +53,7 @@
 //
 // Monnify endpoint (confirmed in Monnify's own docs + Go wrapper):
 //   GET /api/v2/disbursements/single/summary?reference=<reference>
-//   Bearer token. responseBody.status is SUCCESS, FAILED, PENDING,
+//   Bearer <redacted> responseBody.status is SUCCESS, FAILED, PENDING,
 //   IN_PROGRESS, PENDING_AUTHORIZATION or OTP_EMAIL_DISPATCH_FAILED.
 //
 // Flutterwave endpoints (Flutterwave docs):
@@ -52,7 +62,7 @@
 //   parameter is documented as "the merchant's unique reference for the
 //   transfer"; process-withdrawal sends the withdrawal reference, so a
 //   transfer whose create call failed ambiguously is findable this way.
-//   Bearer secret key. data.status is NEW, PENDING, SUCCESSFUL or FAILED.
+//   Bearer <redacted> key. data.status is NEW, PENDING, SUCCESSFUL or FAILED.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
@@ -125,7 +135,7 @@ async function monnifyLogin(): Promise<string> {
   return data.responseBody.accessToken;
 }
 
-/** Flutterwave uses the secret key directly as a Bearer token — no login
+/** Flutterwave uses the secret key directly as a Bearer <redacted> — no login
  * call. Returns the key, or throws (mapped to 503) when it is not set.
  * The key is never logged and never returned to the caller. */
 function flutterwaveSecret(): string {
@@ -276,11 +286,15 @@ Deno.serve(async (req) => {
     const body = await req.json().catch(() => ({}));
     const onlyReference = String(body?.reference ?? '').trim();
 
-    // 2. Claim stale pending withdrawals atomically. The RPC stamps each
-    //    claimed row as checked, so the next run moves on to the next batch
-    //    instead of re-selecting the same unresolved 20 forever. A forced
-    //    check (one user, one reference) may re-check sooner. User mode
-    //    scopes to the caller's rows; sweep mode takes every user's.
+    // 2. Claim stale pending AND processing withdrawals atomically. The
+    //    RPC stamps each claimed row as checked, so the next run moves on
+    //    to the next batch instead of re-selecting the same unresolved 20
+    //    forever. A forced check (one user, one reference) may re-check
+    //    sooner. User mode scopes to the caller's rows; sweep mode takes
+    //    every user's. The RPC returns the row's status and metadata, so
+    //    the loop below knows whether the row was 'pending' (refund on
+    //    FAILED) or 'processing' (manual CSV payout — flip back to
+    //    'pending' on FAILED, never refund) and which provider to ask.
     const { data: pending, error: pendingError } = await supabase.rpc(
       'claim_withdrawals_for_reconciliation',
       {
@@ -295,7 +309,7 @@ Deno.serve(async (req) => {
       throw new Error('Could not claim pending withdrawals');
     }
     if (!pending || pending.length === 0) {
-      return json({ checked: 0, settled: 0, refunded: 0, stillPending: 0, results: [] });
+      return json({ checked: 0, settled: 0, refunded: 0, reopened: 0, stillPending: 0, results: [] });
     }
 
     // Provider credentials are fetched lazily, on the first row that needs
@@ -305,11 +319,17 @@ Deno.serve(async (req) => {
     let flutterwaveKey: string | null = null;
     let settled = 0;
     let refunded = 0;
+    let reopened = 0;
     let stillPending = 0;
     const results: Array<Record<string, unknown>> = [];
 
     for (const tx of pending) {
       const meta = (tx as any).metadata ?? {};
+      // The row's status when claimed: 'pending' (automated / not yet
+      // exported) or 'processing' (exported to the manual CSV). A FAILED
+      // outcome means different things for the two — see the FAILED branch.
+      const rowStatus = String((tx as any).status ?? 'pending').toLowerCase();
+      const wasProcessing = rowStatus === 'processing';
       // Provider is recorded by process-withdrawal in the row metadata;
       // rows written before the Flutterwave branch existed have no
       // provider field and are Monnify rows, so the default is 'monnify'.
@@ -350,15 +370,15 @@ Deno.serve(async (req) => {
           // use the status the lookup already returned — it is current.
           await supabase.from('transactions').update({
             metadata: { ...meta, flutterwave_transfer_id: transferId },
-          }).eq('id', tx.id).eq('status', 'pending');
+          }).eq('id', tx.id).in('status', ['pending', 'processing']);
           fwStatus = String(found.status ?? '').toUpperCase() || 'UNKNOWN';
         } else {
           if (!flutterwaveKey) flutterwaveKey = flutterwaveSecret();
           fwStatus = await queryFlutterwaveTransferStatus(flutterwaveKey, transferId);
         }
         // Normalize to the Monnify vocabulary the branches below use:
-        // SUCCESSFUL -> SUCCESS (settle), FAILED -> FAILED (refund),
-        // NEW / PENDING / UNKNOWN -> anything else (still pending).
+        // SUCCESSFUL -> SUCCESS (settle), FAILED -> FAILED (refund or
+        // reopen), NEW / PENDING / UNKNOWN -> anything else (still pending).
         providerStatus = fwStatus === 'SUCCESSFUL' ? 'SUCCESS' : fwStatus;
       } else {
         if (!monnifyToken) monnifyToken = await monnifyLogin();
@@ -373,12 +393,14 @@ Deno.serve(async (req) => {
         // Check the database error: a failed update is NOT "already
         // settled" — it means the row could not be written, and reporting
         // it as settled would hide the failure. Only count it when the
-        // update actually changed a row.
+        // update actually changed a row. Matches both 'pending' and
+        // 'processing' rows: a manual payout that succeeded is paid
+        // either way.
         const { data: settledRow, error: settleError } = await supabase
           .from('transactions')
           .update({ status: 'successful' })
           .eq('id', tx.id)
-          .eq('status', 'pending')
+          .in('status', ['pending', 'processing'])
           .select('id')
           .maybeSingle();
         if (settleError) {
@@ -423,9 +445,37 @@ Deno.serve(async (req) => {
         // waiting for authorization could still be authorized later, and
         // an OTP delivery failure may be recoverable. Refunding either
         // would pay the user twice if the transfer then completes. Those
-        // stay pending and are re-checked on the next run; only a terminal
-        // outcome (or a later SUCCESS) settles them. Refund atomically:
-        // row -> failed AND wallet credited in one transaction.
+        // stay pending and are re-checked on the next run.
+        //
+        // MANUAL PAYOUTS: a 'processing' row that FAILED is flipped back
+        // to 'pending' instead of refunded, so the next CSV export picks
+        // it up again (Aide fixes the account and re-exports). The money
+        // was never sent, the withdrawal is still owed, and the refund RPC
+        // refuses 'processing' rows anyway — refunding one would pay the
+        // user twice if the transfer then completes.
+        if (wasProcessing) {
+          const { data: reopenedRow, error: reopenError } = await supabase
+            .from('transactions')
+            .update({ status: 'pending' })
+            .eq('id', tx.id)
+            .eq('status', 'processing')
+            .select('id')
+            .maybeSingle();
+          if (reopenError) {
+            console.error('Could not reopen failed payout:', tx.reference, reopenError);
+            stillPending++;
+            results.push({ reference: tx.reference, outcome: 'reopen_failed', providerStatus });
+          } else if (reopenedRow) {
+            reopened++;
+            results.push({ reference: tx.reference, outcome: 'reopened', providerStatus });
+          } else {
+            stillPending++;
+            results.push({ reference: tx.reference, outcome: 'still_pending', providerStatus });
+          }
+          continue;
+        }
+        // 'pending' rows: refund atomically — row -> failed AND wallet
+        // credited in one transaction.
         const { data: refundedTx, error: refundError } = await supabase.rpc('refund_failed_withdrawal', {
           p_reference: tx.reference,
           p_from_statuses: ['pending'],
@@ -474,7 +524,7 @@ Deno.serve(async (req) => {
       }
     }
 
-    return json({ checked: pending.length, settled, refunded, stillPending, results });
+    return json({ checked: pending.length, settled, refunded, reopened, stillPending, results });
   } catch (error: any) {
     // Internal failures (provider, database) are 503, not 400: they may be
     // retried, and they are not client errors. Auth (401) and rate-limit

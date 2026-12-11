@@ -346,7 +346,7 @@ function ComposeBox({
 
   return (
     <div className="flex items-end gap-2">
-      <div className="min-h-[44px] min-w-0 flex-1 rounded-3xl border border-orange-500 px-4 py-[11px]">
+      <div className="min-h-[44px] min-w-0 flex-1 rounded-full border border-orange-500 px-4 py-[11px]">
         <AutoGrowTextarea value={value} onChange={setValue} placeholder={placeholder} />
       </div>
       {onCancel && (
@@ -416,7 +416,7 @@ function ReportSection({ onSubmit }: { onSubmit: (reason: string) => Promise<boo
           <p className="mb-3 flex items-center justify-center gap-1 text-xs font-bold text-red-500">
             <IonIcon icon={warningOutline} /> Why are you reporting this?
           </p>
-          <div className="mb-3 min-h-[80px] rounded-2xl border border-orange-500 px-4 py-3 text-left">
+          <div className="mb-3 min-h-[80px] rounded-full border border-orange-500 px-4 py-3 text-left">
             <AutoGrowTextarea value={text} onChange={setText} placeholder="Spam, inappropriate content, fake item..." maxHeight={200} />
           </div>
           <div className="flex items-center justify-center gap-3">
@@ -483,7 +483,7 @@ function NegotiationBox({
           value={raw}
           onChange={(e) => handleChange(e.target.value)}
           placeholder="Your offer"
-          className="w-full rounded-2xl border border-orange-500 bg-transparent py-3 pl-9 pr-4 text-lg font-black text-gray-900 outline-none dark:text-white"
+          className="w-full rounded-full border border-orange-500 bg-transparent py-3 pl-9 pr-4 text-lg font-black text-gray-900 outline-none dark:text-white"
         />
       </div>
 

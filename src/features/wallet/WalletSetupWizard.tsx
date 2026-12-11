@@ -44,8 +44,6 @@ import { callEdge, friendlyError } from './walletApi';
 import { formatNaira } from './txUtils';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 import { supabase } from '@/lib/supabase';
-import { registerBackHandler } from '@/shared/HardwareBackButton';
-import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import { BankPicker, PinPad } from './WithdrawPage';
 
 const OTP_RESEND_SECONDS = 60; // Supabase enforces a 60s resend cooldown; the button mirrors it
@@ -80,7 +78,6 @@ export default function WalletSetupWizard({
   /** Called after a step saves, so the dashboard refreshes the wallet. */
   onCompleted: () => void;
 }) {
-  const isCurrentPage = useIsCurrentPage();
   const router = useRouter();
 
   // Frozen on first render: completing a step refreshes the wallet, and a
@@ -143,18 +140,11 @@ export default function WalletSetupWizard({
   const nextStep = () => goToStep(step + 1);
   const prevStep = () => goToStep(step - 1);
 
-  // System back button: walk back through wizard steps instead of leaving.
-  useEffect(() => {
-    if (!isCurrentPage) return;
-    return registerBackHandler(() => {
-      if (step > 0) {
-        prevStep();
-        return true;
-      }
-      return false;
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isCurrentPage, step]);
+  // Hardware back is handled by FullScreenPage (its handler calls the
+  // onBack below, which walks the wizard steps and the awaiting-OTP case).
+  // No separate handler is needed here — the page's handler runs first
+  // and consumes the press, so a handler registered here would never run
+  // and would only risk shadowing it.
 
   const finish = () => {
     if (returnTo) {
@@ -464,7 +454,7 @@ export default function WalletSetupWizard({
           close();
         }}
       >
-        <div className="mx-auto w-full max-w-md px-5 pb-12">
+        <div className="mx-auto w-full max-w-md px-5 pb-[calc(var(--sab)+48px)]">
           {/* Step indicators */}
           <div className="flex items-center justify-center gap-1.5 pt-4">
             {steps.map((s, i) => (
@@ -526,7 +516,7 @@ export default function WalletSetupWizard({
                   <label htmlFor="setup-nin" className="text-xs font-medium text-gray-500 dark:text-gray-400">
                     Your NIN (11 digits)
                   </label>
-                  <div className="mt-1.5 flex items-center rounded-2xl bg-gray-200/60 px-4 dark:bg-white/10">
+                  <div className="mt-1.5 flex items-center rounded-full bg-gray-200/60 px-4 dark:bg-white/10">
                     <input
                       id="setup-nin"
                       type="text"
@@ -583,7 +573,7 @@ export default function WalletSetupWizard({
                     <button
                       type="button"
                       onClick={() => setPickerOpen(true)}
-                      className="flex h-16! min-h-16! w-full items-center justify-between rounded-2xl! bg-gray-200/60! px-4! py-0! text-left text-base font-semibold shadow-none! dark:bg-white/10!"
+                      className="flex h-16! min-h-16! w-full items-center justify-between rounded-full! bg-gray-200/60! px-4! py-0! text-left text-base font-semibold shadow-none! dark:bg-white/10!"
                     >
                       <span className={`truncate pr-3 ${bank ? '' : 'text-gray-400'}`}>{bank ? bank.name : 'Select bank'}</span>
                       <span className="shrink-0 text-gray-400">›</span>
@@ -593,7 +583,7 @@ export default function WalletSetupWizard({
                     <label htmlFor="setup-account-number" className="mb-3 block text-xs font-semibold text-gray-500 dark:text-gray-400">
                       Account number
                     </label>
-                    <div className="flex items-center rounded-2xl bg-gray-200/60 px-4 dark:bg-white/10">
+                    <div className="flex items-center rounded-full bg-gray-200/60 px-4 dark:bg-white/10">
                       <input
                         id="setup-account-number"
                         type="text"
@@ -630,47 +620,57 @@ export default function WalletSetupWizard({
             {current === 'pin' && (
               <div className="pt-8">
                 {awaitingOtp ? (
-                  <>
-                    <h3 className="text-2xl font-black">Enter the code</h3>
-                    <p className="mt-3 text-sm leading-relaxed text-gray-500 dark:text-gray-400">
-                      We sent a 6-digit code to {otpEmail || 'your email'}. Enter it to finish setting your PIN.
+                  // OTP step: same layout as the Change PIN verify page
+                  // (title, hint, "Code sent to" line, pill input, verify
+                  // button, resend). Only the wording is setup-specific.
+                  <div className="flex flex-col items-center text-center">
+                    <h3 className="text-lg font-black">Enter the code</h3>
+                    <p className="mt-2 text-sm text-gray-500 dark:text-gray-400">
+                      We sent a verification code to your email. Enter it to finish setting your PIN.
                     </p>
-                    <div className="mt-8">
-                      <label htmlFor="setup-otp" className="text-xs font-medium text-gray-500 dark:text-gray-400">
-                        Verification code
-                      </label>
-                      <div className="mt-1.5 flex items-center rounded-2xl bg-gray-200/60 px-4 dark:bg-white/10">
+                    <div className="w-full pt-2">
+                      {otpEmail && (
+                        <p className="text-sm text-gray-500 dark:text-gray-400">
+                          Code sent to <span className="font-bold text-gray-900 dark:text-white">{otpEmail}</span>
+                        </p>
+                      )}
+                      <div className="mt-6 text-left">
+                        <label htmlFor="setup-otp" className="mb-3 block text-xs font-semibold text-gray-500 dark:text-gray-400">
+                          Verification code
+                        </label>
+                        {/* Pill input: same as the Change PIN verify page. */}
                         <input
                           id="setup-otp"
                           type="text"
                           inputMode="numeric"
+                          pattern="[0-9]*"
                           autoComplete="one-time-code"
                           maxLength={8}
                           value={otpCode}
                           onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 8))}
-                          placeholder="6-digit code"
+                          placeholder="000000"
                           aria-label="Verification code"
-                          className="h-14 w-full bg-transparent text-xl font-black tabular-nums outline-none placeholder:text-gray-400"
+                          className="h-16 w-full rounded-full bg-gray-200/60 px-5 text-center text-lg font-semibold tracking-[0.5em] outline-none border-0! shadow-none! dark:bg-white/10"
                         />
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleOtpVerify()}
+                        disabled={pinBusy || otpCode.trim().length < OTP_MIN_DIGITS}
+                        className="mt-6 h-16! min-h-16! w-full rounded-full! border-none! bg-orange-500! px-6! py-0! text-lg! font-black! text-white! shadow-[0_8px_30px_rgb(249,115,22,0.3)]! transition-all hover:bg-orange-600! disabled:bg-gray-300! disabled:shadow-none! dark:disabled:bg-gray-800!"
+                      >
+                        {pinBusy ? 'Checking…' : 'Verify and finish'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleOtpResend()}
+                        disabled={resendIn > 0 || pinBusy}
+                        className="mt-4 w-full bg-transparent! border-0! shadow-none! px-0! py-2! text-sm font-bold text-orange-500 disabled:opacity-40"
+                      >
+                        {resendIn > 0 ? `Resend code in ${resendIn}s` : 'Resend code'}
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleOtpVerify()}
-                      disabled={pinBusy || otpCode.trim().length < OTP_MIN_DIGITS}
-                      className={`mt-8 w-full ${PRIMARY_BTN} disabled:opacity-50`}
-                    >
-                      {pinBusy ? 'Checking…' : 'Verify and finish'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleOtpResend()}
-                      disabled={resendIn > 0 || pinBusy}
-                      className={`${FLAT} mt-4 w-full px-0! py-2! text-sm font-semibold text-orange-500 disabled:opacity-50`}
-                    >
-                      {resendIn > 0 ? `Resend code in ${resendIn}s` : 'Resend code'}
-                    </button>
-                  </>
+                  </div>
                 ) : (
                   <>
                     <h3 className="text-2xl font-black">{pinTitle}</h3>

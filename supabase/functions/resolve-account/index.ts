@@ -1,6 +1,7 @@
+// supabase/functions/resolve-account/index.ts
+//
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
-// supabase/functions/resolve-account/index.ts
 //
 // Looks up the account holder's name for a bank + 10-digit account number.
 // Monnify (default) uses its CURRENT endpoint (the old
@@ -54,7 +55,7 @@ Deno.serve(async (req) => {
     } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
     if (authError || !user) throw new HttpError('Unauthorized access', 401);
 
-    // Rate limit check: 10 lookups per day per user (security-hardening.sql / rate-limit.sql)
+    // Rate limit check: 15 lookups per day per user (security-hardening.sql / rate-limit.sql)
     // N-L1: FAIL-CLOSED — a limiter error (or an RPC error, e.g. the
     // migration not yet run) is a 503, never an open door. An unlimited
     // account-name oracle must not be possible while the limiter is down.
@@ -62,12 +63,12 @@ Deno.serve(async (req) => {
       const { data: allowed, error: rlError } = await supabase.rpc('check_rate_limit', {
         p_user_id: user.id,
         p_fn: 'resolve-account',
-        p_limit: 10,
+        p_limit: 15,
         p_window_minutes: 1440,
       });
       if (rlError) throw rlError;
       if (allowed === false) {
-        throw new HttpError('Daily account verification limit reached (10/day). Please try again tomorrow.', 429);
+        throw new HttpError('Daily account verification limit reached (15/day). Please try again tomorrow.', 429);
       }
     } catch (err: any) {
       if (err instanceof HttpError && err.status === 429) {

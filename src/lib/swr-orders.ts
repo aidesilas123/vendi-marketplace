@@ -1,3 +1,4 @@
+// src/lib/swr-orders.ts
 import { mutate as globalMutate } from 'swr';
 import { supabase } from '@/lib/supabase';
 
@@ -21,6 +22,12 @@ export const fetchAuthUser = async () => {
  * - Cached copies of that order are dropped, so the next visit loads fresh instead of
  *   flashing the old status (e.g. a "Confirm Receipt" button on an order already released).
  *   Pass `keep` for the page you're currently on and have already patched yourself.
+ * - The purge REVALIDATES (refetches) instead of just dropping the cache.
+ *   Dropping with revalidate:false left the kept order/confirm pages stuck on
+ *   their skeleton forever: the cache was set to undefined, the kept page's
+ *   SWR hook never refetched (it was already mounted), and showSkeleton
+ *   stayed true with no fetch to clear it. Revalidating makes the kept
+ *   pages fetch the fresh order and render it.
  * - Lists refetch quietly in the background. Add other related keys here (wallet, orders list).
  */
 export function refreshAfterOrderWrite(ref: string, opts: { keep?: 'order-details' } = {}) {
@@ -31,7 +38,7 @@ export function refreshAfterOrderWrite(ref: string, opts: { keep?: 'order-detail
       k[0] !== opts.keep &&
       k[2] === ref,
     undefined,
-    { revalidate: false }
+    { revalidate: true }
   );
   globalMutate('activity');
 }

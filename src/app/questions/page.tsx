@@ -287,7 +287,7 @@ export default function QuestionsPage() {
                         onChange={(e) => setReplyText(e.target.value)}
                         onKeyDown={(e) => e.key === 'Enter' && handleReplySubmit(q)}
                         placeholder="Type your reply…"
-                        className="flex-1 text-sm rounded-xl border border-orange-500/30 bg-gray-50 dark:bg-background px-4 py-2.5 focus:outline-none focus:border-orange-500"
+                        className="flex-1 text-sm rounded-full border border-orange-500/30 bg-gray-50 dark:bg-background px-4 py-2.5 focus:outline-none focus:border-orange-500"
                       />
                       <button
                         onClick={() => handleReplySubmit(q)}

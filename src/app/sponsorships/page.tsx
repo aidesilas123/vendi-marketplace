@@ -136,8 +136,14 @@ export default function SponsorshipsPage() {
   // for the charge, plus the setup fields (account number, PIN, payout
   // bank) so the confirm modal can send a not-set-up seller to wallet
   // setup first.
+  // NOTE: this key must stay distinct from useWallet's ['wallet', userId].
+  // useWallet's fetcher returns { wallet, transactions } while this one
+  // returns the wallet row itself; sharing the key let the two shapes
+  // overwrite each other in the SWR cache, so a set-up wallet read back
+  // as { wallet, transactions } and isWalletSetUp() returned false. A
+  // distinct key keeps the shapes apart (same fix as the buy page).
   const { data: wallet } = useSWR(
-    userId ? ['wallet', userId] : null,
+    userId ? ['sponsorship-wallet', userId] : null,
     async ([, uid]: [string, string]) => {
       const { data } = await supabase.from('wallets').select('*').eq('user_id', uid).maybeSingle();
       return data ?? null;

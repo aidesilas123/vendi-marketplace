@@ -617,40 +617,51 @@ export default function OrderDetails() {
 
         {isSeller && status === 'pending' && !inspectionEndsAt && (
           <div className="px-1">
-            <div className="rounded-2xl p-4 bg-gray-100 dark:bg-gray-800/60">
-              <p className="text-sm font-black text-gray-900 dark:text-white">Confirm handover</p>
-              <p className="text-xs text-gray-600 dark:text-gray-400 font-medium leading-relaxed mt-1">Ask the buyer for their 6-digit code and enter it here. This starts the inspection window.</p>
-              <div className="flex gap-2 mt-3">
-                <input
-                  value={handoverInput}
-                  onChange={(e) => setHandoverInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  placeholder="000000"
-                  aria-label="Handover code"
-                  className="flex-1 min-w-0 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl px-4 py-3 text-center text-xl font-black tracking-[0.3em] text-gray-900 dark:text-white placeholder:text-gray-300 dark:placeholder:text-gray-600 outline-none focus:border-orange-500"
-                />
-                <Button
+            <div className="rounded-2xl p-5 bg-gray-100 dark:bg-gray-800/60">
+              {/* Handover code entry: same layout as the Change PIN verify
+                  page (centered title, hint, pill input, full-width
+                  verify button). Only the wording is handover-specific. */}
+              <div className="flex flex-col items-center text-center">
+                <h3 className="text-lg font-black text-gray-900 dark:text-white">Confirm handover</h3>
+                <p className="mt-2 text-sm text-gray-500 dark:text-gray-400">
+                  Ask the buyer for their 6-digit code and enter it here. This starts the inspection window.
+                </p>
+                <div className="mt-6 w-full text-left">
+                  <label className="mb-3 block text-xs font-semibold text-gray-500 dark:text-gray-400">Handover code</label>
+                  {/* Pill input: same as the Change PIN verify page. */}
+                  <input
+                    value={handoverInput}
+                    onChange={(e) => setHandoverInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    autoComplete="one-time-code"
+                    placeholder="000000"
+                    aria-label="Handover code"
+                    className="h-16 w-full rounded-full bg-gray-200/60 px-5 text-center text-lg font-semibold tracking-[0.5em] outline-none border-0! shadow-none! dark:bg-white/10 text-gray-900 dark:text-white placeholder:text-gray-400"
+                  />
+                </div>
+                <button
+                  type="button"
                   onClick={handleConfirmHandover}
-                  disabled={confirmingHandover}
-                  className="!bg-green-500 hover:!bg-green-600 !rounded-2xl !px-5 !py-3 text-sm font-bold active:scale-[0.98] disabled:opacity-60"
+                  disabled={confirmingHandover || handoverInput.trim().length < 6}
+                  className="mt-6 h-16! min-h-16! w-full rounded-full! border-none! bg-orange-500! px-6! py-0! text-lg! font-black! text-white! shadow-[0_8px_30px_rgb(249,115,22,0.3)]! transition-all hover:bg-orange-600! disabled:bg-gray-300! disabled:shadow-none! dark:disabled:bg-gray-800!"
                 >
-                  {confirmingHandover ? 'Confirming…' : 'Confirm'}
-                </Button>
+                  {confirmingHandover ? 'Confirming…' : 'Confirm handover'}
+                </button>
               </div>
               {/* H-09: the seller's own handover claim — for meetups where
                   the buyer never shows the code. Once claimed, the buyer
                   can no longer self-serve cancel; a dispute stays open
                   if there is a real problem. */}
               {handoverClaimed ? (
-                <p className="text-xs text-gray-600 dark:text-gray-400 font-medium leading-relaxed mt-3">
+                <p className="text-xs text-gray-600 dark:text-gray-400 font-medium leading-relaxed mt-3 text-center">
                   You confirmed you handed the item over — the buyer can no longer cancel this order.
                 </p>
               ) : (
                 <button
                   onClick={handleClaimHandover}
                   disabled={claimingHandover}
-                  className="w-full mt-3 !bg-gray-100 dark:!bg-gray-800 text-gray-900 dark:text-white font-bold !py-3 !rounded-2xl text-sm transition-all active:scale-[0.98] disabled:opacity-60"
+                  className="w-full mt-3 !bg-gray-100 dark:!bg-gray-800 text-gray-900 dark:text-white font-bold !py-3 !rounded-full text-sm transition-all active:scale-[0.98] disabled:opacity-60"
                 >
                   {claimingHandover ? 'Recording…' : 'I handed over the item'}
                 </button>

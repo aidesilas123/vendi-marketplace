@@ -199,7 +199,7 @@ export default function CompleteProfilePage() {
     router.replace('/login');
   };
 
-  const inputClasses = "w-full bg-transparent border border-orange-500/50 text-gray-900 dark:text-white px-12 py-4 rounded-2xl outline-none focus:border-orange-400 transition-colors";
+  const inputClasses = "w-full bg-transparent border border-orange-500/50 text-gray-900 dark:text-white px-12 py-4 rounded-full outline-none focus:border-orange-400 transition-colors";
 
   return (
     <div className="h-dvh overflow-y-auto bg-white dark:bg-background flex flex-col px-6 md:px-8 pt-safe pb-safe">
@@ -274,7 +274,7 @@ export default function CompleteProfilePage() {
             ariaLabel="Select campus"
           />
 
-          <Button type="submit" disabled={isLoading || uploadingPhoto || !userId} className="w-full !rounded-2xl !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600 mt-4">
+          <Button type="submit" disabled={isLoading || uploadingPhoto || !userId} className="w-full !rounded-full !py-4 !text-lg !font-black shadow-md hover:!bg-orange-600 mt-4">
             {isLoading ? 'Saving...' : 'Save & Continue'}
           </Button>
         </form>

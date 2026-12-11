@@ -9,6 +9,15 @@
 //
 // `children` / `footer` can be a function that receives `close()` so inner buttons
 // (Done, Cancel…) can play the slide-out animation before unmounting.
+//
+// Pass 2: the page now registers its OWN hardware-back handler, so system
+// back plays the same slide-out as the on-screen back arrow (it used to
+// unmount instantly, because the dashboard's handler set the view to
+// 'none' directly). The handler calls the same onBack logic as the arrow
+// (so a withdraw page steps back a step, a settings page returns to the
+// list), and returns true so the dashboard's handler never runs under it.
+// The header is pushed down 8px below the safe area so the wallet pages
+// sit at the same level as the transactions and notifications pages.
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -16,6 +25,7 @@ import { useIsCurrentPage } from '@/shared/Navigation/IsCurrentPageContext';
 import IonIcon from '@/shared/Icon/Icon';
 import { arrowBackOutline } from 'ionicons/icons';
 import { PullToRefresh } from '@/shared/PullToRefresh/PullToRefresh';
+import { registerBackHandler } from '@/shared/HardwareBackButton';
 
 type Renderable = React.ReactNode | ((close: () => void) => React.ReactNode);
 
@@ -66,6 +76,30 @@ export function FullScreenPage({
     timerRef.current = setTimeout(onClosed, 280);
   }, [onClosed]);
 
+  // The back action, always current: the on-screen arrow and the hardware
+  // back button must do the same thing (step back, or slide out). Stored
+  // in a ref so the hardware handler — registered once — never calls a
+  // stale onBack that captured an old step.
+  const onBackRef = useRef(onBack);
+  onBackRef.current = onBack;
+  const closeRef = useRef(close);
+  closeRef.current = close;
+
+  // Hardware back = on-screen back. Registered after the dashboard's
+  // handler, so this runs first and consumes the press; the dashboard's
+  // closeView (which unmounts instantly, no slide) never runs under it.
+  // Always returns true while mounted, so a second press during the
+  // 280ms slide-out cannot fall through and unmount the page mid-slide.
+  useEffect(() => {
+    if (!isCurrentPage) return;
+    return registerBackHandler(() => {
+      const back = onBackRef.current;
+      if (back) back(closeRef.current);
+      else closeRef.current();
+      return true;
+    });
+  }, [isCurrentPage]);
+
   const render = (node: Renderable) => (typeof node === 'function' ? node(close) : node);
 
   // Portaled to document.body so it escapes the page-transition transform:
@@ -82,8 +116,11 @@ export function FullScreenPage({
     >
       {/* Header: no border, no shadow, safe-area clearance for the status bar.
           This page is `fixed inset-0` (viewport-relative), so the AppShell's
-          padding does NOT apply here — the header needs its own top clearance. */}
-      <div className="flex shrink-0 items-center gap-1 px-4 pb-4 pt-[max(var(--sat),16px)]">
+          padding does NOT apply here — the header needs its own top clearance.
+          Pushed 8px below the safe area so the wallet pages sit at the same
+          level as the transactions and notifications pages (which centre
+          their header content in a taller row). */}
+      <div className="flex shrink-0 items-center gap-1 px-4 pb-4 pt-[max(calc(var(--sat)+8px),24px)]">
         <button
           type="button"
           aria-label="Back"

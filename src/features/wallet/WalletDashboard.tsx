@@ -1,75 +1,80 @@
 "use client";
 // src/features/wallet/WalletDashboard.tsx
-
-// src/features/wallet/WalletDashboard.tsx
 //
-// Wallet home. Data comes from SWR (useWallet), pull-to-refresh from <PullToRefresh> (only the
-// spinner moves), alerts from the shared toast. Everything that opens on top of the page
-// (all transactions, withdraw, receipt, wallet setup) is a SIBLING of the scroller.
+// Wallet home, OPay layout with Vendi orange instead of green.
+//   header: avatar + "Hi, FIRSTNAME" (opens the profile/settings page),
+//     Help and Notification icons on the right (bell carries an unread badge)
+//   balance card: "Available" is the TOTAL (pending + withdrawable), the
+//     small line under it is "Withdrawable", eye hides/shows the balance
+//   Pending Balance row, then a "Today's Payouts" row
+//   four round icons: Withdraw, Data, Airtime, More (Data and Airtime are
+//     built after launch — active-looking, but they show "Coming soon")
+//   "More" opens a sheet: Add Money, Wallet Settings, Withdrawal History,
+//     Help and Support
+//   Recent transactions + View all, nothing else below
+//
+// Data comes from SWR (useWallet), pull-to-refresh from <PullToRefresh>
+// (only the spinner moves), alerts from the shared toast. Everything that
+// opens on top of the page is a SIBLING of the scroller.
 //
 // Funding is ONLY by bank transfer to the permanent Flutterwave virtual
-// account number. There is no checkout funding from this page anymore:
-// the old "Top up" sheet (amount entry + Flutterwave checkout) is
-// removed. The underlying funding functions
-// (flutterwave-wallet-fund-initialize, flutterwave-wallet-fund-reconcile)
-// stay in the repo, idle, like Monnify — they are not called from here.
+// account number. There is no checkout funding from this page. The Add
+// Money page (opened from the "+ Add Money" pill on the balance card, or
+// from "More") is the funding UI: the permanent account number, Copy
+// Number, Share Details, the bank deep links, and the "I sent money"
+// check. The old inline account-number card that Top up toggled is gone
+// — the Add Money page is its replacement, with the same number, copy
+// button and transfer check.
 //
-// The Top up button is back, but it opens no sheet and takes no money:
-// tapping it shows the permanent account number card under the balance
-// (number, bank name, account name, copy button, "I sent money" check).
-// That card is the funding method. Top up is greyed out until the wallet
-// is set up (isWalletSetUp) — before that there is no account number yet,
-// and the card section instead offers wallet setup.
-//
-// NOT SET UP (isWalletSetUp false): the dashboard shows ONLY the balance
-// card, with Top up, Withdraw, Data and Airtime all greyed out — plus one
-// "Set up wallet" button right under the balance card, so a user landing
-// here directly can reach setup from this page (the buy page deep-links
-// here with ?setup=1 too). No account-number section and no transactions
-// section at all. The set-up dashboard is unchanged (balance card with
-// active actions + transactions).
-//
-// A permanent account number is the only way in: the card under the
-// balance shows the user's Flutterwave virtual account number, bank name
-// and a copy button (like the old Monnify display). A wallet without one
-// offers wallet setup (the wizard), which asks for the user's NIN once
-// (Flutterwave requires it for a static account — see
-// flutterwave-virtual-account-create) and calls that function. Money sent
-// to the account is credited by the webhook through
-// flutterwave-virtual-account-reconcile, exactly once per payment; the
-// "Check for a transfer" button calls the same reconcile by hand for a
-// missed or delayed webhook.
+// NOT SET UP (isWalletSetUp false): the balance card carries a "Set up
+// wallet" button at its bottom, and Withdraw / Data / Airtime are greyed
+// out. There is no transactions section at all. The set-up dashboard is
+// unchanged (balance card with active actions + transactions).
 //
 // Spacing knobs are the constants right below the imports.
 
 import React, { useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
+import useSWR from 'swr';
 import IonIcon from '@/shared/Icon/Icon';
 import {
-  eyeOutline,
-  eyeOffOutline,
-  arrowDownOutline,
+  addOutline,
   arrowUpOutline,
+  chevronForwardOutline,
+  ellipsisHorizontalOutline,
+  eyeOffOutline,
+  eyeOutline,
+  helpCircleOutline,
+  listOutline,
+  notificationsOutline,
+  settingsOutline,
   wifiOutline,
   callOutline,
-  checkmarkOutline,
-  refreshOutline,
-  copyOutline,
 } from 'ionicons/icons';
 import { PullToRefresh } from '@/shared/PullToRefresh/PullToRefresh';
 import { showGlobalToast } from '@/shared/Toast/Toast';
 import { useWallet, isWalletSetUp } from './useWallet';
-import { callEdge, friendlyError } from './walletApi';
-import { formatNaira, type WalletTx } from './txUtils';
+import { friendlyError } from './walletApi';
+import {
+  formatNaira,
+  pendingPayoutTotal,
+  todaysPayoutsTotal,
+  type WalletTx,
+} from './txUtils';
 import { TransactionList } from './TransactionList';
 import { WalletSkeleton } from '@/shared/Skeleton/RouteSkeleton';
 import AllTransactionsPage from './AllTransactionsPage';
 import WithdrawPage from './WithdrawPage';
 import WalletSetupWizard from './WalletSetupWizard';
 import TransactionReceiptPage from './TransactionReceipt';
+import AddMoneyPage from './AddMoneyPage';
+import WalletProfilePage from './WalletProfilePage';
+import PendingPayoutsPage from './PendingPayoutsPage';
+import { WalletSheet } from './WalletSheet';
 import { registerBackHandler } from '@/shared/HardwareBackButton';
+import { supabase } from '@/lib/supabase';
 
-type View = 'none' | 'allTx' | 'withdraw' | 'setup';
+type View = 'none' | 'allTx' | 'withdraw' | 'setup' | 'addMoney' | 'profile' | 'pending';
 
 // `!` = Tailwind important modifier. The app's global <button> styles would otherwise win over
 // padding / height / background utilities, which is what made buttons look squeezed.
@@ -109,37 +114,53 @@ export default function WalletDashboard() {
 
   const [showBalance, setShowBalance] = useState(false);
   const [view, setView] = useState<View>('none');
+  const [allTxFilter, setAllTxFilter] = useState<'all' | 'withdrawals'>('all');
   const [receiptTx, setReceiptTx] = useState<WalletTx | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
   // Tapping the refresh icon (or Retry) reloads the wallet and shows a spinner where the balance
   // is. It never touches the page-level pull-to-refresh.
   const [reloading, setReloading] = useState(false);
   const lastErrorRef = useRef('');
 
-  // Permanent virtual account number (Flutterwave, see the card below
-  // the balance). The NIN is typed once in the setup wizard, sent to
-  // Flutterwave, and never stored — the wizard clears the input on
-  // success and on close.
-  const [vaCopied, setVaCopied] = useState(false);
-  const [vaChecking, setVaChecking] = useState(false);
-  // The account-number card is hidden until Top up is tapped: Top up is
-  // the way to see it (and the only funding method). Tapping Top up
-  // again hides it. The card scrolls into view when it opens, so the
-  // tap always shows something.
-  const [showVaCard, setShowVaCard] = useState(false);
-  const vaCardRef = useRef<HTMLElement | null>(null);
+  // The greeting: the user's own profile (full name + avatar) from the
+  // public_profiles view — the same query the profile page uses.
+  const { data: profileData } = useSWR(
+    userId ? ['wallet-profile', userId] : null,
+    async ([, id]: [string, string]) => {
+      const { data, error: profileError } = await supabase
+        .from('public_profiles')
+        .select('full_name, username, avatar_url')
+        .eq('id', id)
+        .single();
+      if (profileError) throw profileError;
+      return data as { full_name: string | null; username: string | null; avatar_url: string | null };
+    },
+    { revalidateOnFocus: false, dedupingInterval: 60_000 }
+  );
+  const firstName = (() => {
+    const full = (profileData?.full_name ?? '').trim();
+    if (full) return full.split(/\s+/)[0].toUpperCase();
+    const user = (profileData?.username ?? '').trim();
+    if (user) return user.toUpperCase();
+    return 'USER';
+  })();
+  const avatarUrl = profileData?.avatar_url ?? null;
 
-  const toggleVaCard = () => {
-    if (!isWalletSetUp(wallet)) return;
-    const next = !showVaCard;
-    setShowVaCard(next);
-    if (next) {
-      // Let the card render first, then bring it into view (only if it
-      // is off-screen — block: 'nearest' never scrolls needlessly).
-      requestAnimationFrame(() => {
-        vaCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      });
-    }
-  };
+  // Unread notification count for the bell badge. A head-count query only
+  // (no rows), revalidated when the page is pulled to refresh.
+  const { data: unreadCount = 0 } = useSWR(
+    userId ? ['wallet-unread', userId] : null,
+    async ([, id]: [string, string]) => {
+      const { count, error: countError } = await supabase
+        .from('notifications')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', id)
+        .eq('is_read', false);
+      if (countError) throw countError;
+      return count ?? 0;
+    },
+    { revalidateOnFocus: false, dedupingInterval: 30_000 }
+  );
 
   // If the user is definitely signed out, route to login once auth resolution settles
   useEffect(() => {
@@ -264,6 +285,7 @@ export default function WalletDashboard() {
 
   // 1. Hardware Back Button (Capacitor Android native app):
   // When receipt or a subview is open, closing it intercepts the hardware back button instead of leaving the wallet.
+  // The "More" sheet is a portaled layer above the dashboard, so it gets its own handler (registered later, runs first).
   useEffect(() => {
     return registerBackHandler(() => {
       if (receiptTxRef.current) {
@@ -308,6 +330,11 @@ export default function WalletDashboard() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [view]);
+
+  // The "More" sheet is a portaled layer with its own hardware-back
+  // handler (WalletSheet registers it and slides the sheet down). No
+  // handler is needed here — the sheet's runs first and consumes the
+  // press, so back closes the sheet instead of the dashboard.
 
   // One toast per distinct error (no repeat spam while the same failure persists)
   useEffect(() => {
@@ -366,67 +393,6 @@ export default function WalletDashboard() {
     }
   };
 
-  /* ----------------- Permanent virtual account number ----------------- */
-  const copyAccountNumber = async () => {
-    const number = wallet?.virtual_account_number ?? '';
-    if (!number) return;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(number);
-      } else {
-        // Old WebView without the async clipboard API.
-        const ta = document.createElement('textarea');
-        ta.value = number;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-      }
-      setVaCopied(true);
-      showGlobalToast('Account number copied');
-      setTimeout(() => setVaCopied(false), 2000);
-    } catch {
-      showGlobalToast('Could not copy. Long-press the number to copy it.', 'error');
-    }
-  };
-
-  // A transfer to the account is normally credited by the webhook
-  // within seconds. If it has not landed, this asks the server to check
-  // Flutterwave directly — the same reconcile the webhook calls.
-  const checkVirtualAccountTransfer = async () => {
-    const ref = wallet?.virtual_account_ref;
-    if (!ref || vaChecking) return;
-    setVaChecking(true);
-    try {
-      const data = await callEdge<{
-        success: boolean;
-        credited?: boolean;
-        credited_amount?: number;
-        already?: boolean;
-        not_started?: boolean;
-        paymentStatus?: string;
-        error?: string;
-      }>('flutterwave-virtual-account-reconcile', { virtualAccountRef: ref });
-      if (data.credited === true && Number(data.credited_amount) > 0) {
-        showGlobalToast(`${formatNaira(Number(data.credited_amount))} added to your wallet`);
-        await refresh();
-      } else if (data.credited === true && data.already === true) {
-        showGlobalToast('This transfer is already in your wallet');
-        await refresh();
-      } else if (data.not_started === true) {
-        showGlobalToast('No transfer to this account yet');
-      } else {
-        showGlobalToast('Your transfer is still on the way. Check again in a moment.');
-      }
-    } catch (e) {
-      showGlobalToast(friendlyError(e, 'Could not check for your transfer'), 'error');
-    } finally {
-      setVaChecking(false);
-    }
-  };
-
   // Withdraw stays tappable even before the wallet exists: tapping tries to load it
   const openWhenReady = (target: View) => () => {
     if (wallet) {
@@ -438,11 +404,13 @@ export default function WalletDashboard() {
   };
 
   const totalBalance = Number(wallet?.balance ?? 0) + Number(wallet?.pending_balance ?? 0);
+  const withdrawableBalance = Number(wallet?.balance ?? 0);
   const pendingBalance = Number(wallet?.pending_balance ?? 0);
   // The one switch for the not-set-up dashboard: false means balance
-  // card only, all four actions greyed, no transactions (see below).
+  // card only, all actions greyed, no transactions (see below).
   const walletSetUp = isWalletSetUp(wallet);
   const balanceText = showBalance ? formatNaira(totalBalance) : '₦ ••••••';
+  const withdrawableText = showBalance ? formatNaira(withdrawableBalance) : '₦ ••••••';
   // Skeleton while loading, reloading, validating, or during pending retries.
   // The error panel ONLY appears when loading and retries have completely exhausted
   // AND an actual error was caught.
@@ -457,15 +425,82 @@ export default function WalletDashboard() {
   // the actions on a refresh.
   if (showSkeleton) return <WalletSkeleton />;
 
+  const pendingTotal = pendingPayoutTotal(transactions);
+  const todaysPayouts = todaysPayoutsTotal(transactions);
+
+  const openAllTx = () => {
+    setAllTxFilter('all');
+    openView('allTx');
+  };
+  const openWithdrawalHistory = () => {
+    setMoreOpen(false);
+    setAllTxFilter('withdrawals');
+    openView('allTx');
+  };
+  const openAddMoney = () => {
+    setMoreOpen(false);
+    openView('addMoney');
+  };
+  const openProfile = () => {
+    setMoreOpen(false);
+    openView('profile');
+  };
+
   return (
     <>
       <PullToRefresh onRefresh={refresh} className="h-[100dvh]" contentClassName="text-gray-900 dark:text-white">
         <div className="mx-auto w-full max-w-md px-5 pb-40">
-          {/* Header: z-10 allows the spinner to smoothly glide over it */}
+          {/* Header: avatar + greeting on the left, Help and Notifications
+              on the right. The greeting opens the profile/settings page. */}
           <header className={`sticky top-0 z-10 -mx-5 bg-gray-50 px-5 dark:bg-background ${HEADER_SPACE}`}>
-            <h1 className="text-xl font-black">
-              My <span className="text-orange-500">Wallet</span>
-            </h1>
+            {/* h-14 row, like the notifications page: the avatar and the
+                greeting sit centred with breathing room above them, instead
+                of starting at the very top edge of the page. */}
+            <div className="flex h-14 items-center justify-between">
+              <button
+                type="button"
+                onClick={() => openView('profile')}
+                className={`flex min-w-0 items-center gap-3 ${FLAT} text-left`}
+                aria-label="Wallet settings"
+              >
+                {avatarUrl ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={avatarUrl}
+                    alt=""
+                    className="h-11 w-11 shrink-0 rounded-full object-cover"
+                  />
+                ) : (
+                  <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-orange-500 text-lg font-black text-white">
+                    {firstName.charAt(0)}
+                  </span>
+                )}
+                <span className="truncate text-xl font-black">Hi, {firstName}</span>
+              </button>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  aria-label="Help and support"
+                  onClick={() => router.push('/support')}
+                  className={`${ICON_BTN} text-gray-900 dark:text-white`}
+                >
+                  <ClientIcon icon={helpCircleOutline} className="text-2xl" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Notifications"
+                  onClick={() => router.push('/notifications')}
+                  className={`${ICON_BTN} relative text-gray-900 dark:text-white`}
+                >
+                  <ClientIcon icon={notificationsOutline} className="text-2xl" />
+                  {unreadCount > 0 && (
+                    <span className="absolute right-1 top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-black text-white">
+                      {unreadCount > 99 ? '99+' : unreadCount}
+                    </span>
+                  )}
+                </button>
+              </div>
+            </div>
           </header>
 
           {/* ------------------------------ Balance ------------------------------ */}
@@ -478,212 +513,162 @@ export default function WalletDashboard() {
               </button>
             </div>
           ) : (
-            <section className="relative overflow-hidden rounded-3xl bg-orange-50 p-5 dark:bg-orange-500/10">
-              <div className="pointer-events-none absolute -right-12 -top-12 h-40 w-40 rounded-full bg-orange-500/15 blur-3xl" />
+            <section className="relative overflow-hidden rounded-3xl bg-orange-500 p-5 text-white shadow-[0_8px_30px_rgb(249,115,22,0.35)]">
+              <div className="pointer-events-none absolute -right-12 -top-12 h-40 w-40 rounded-full bg-white/15 blur-3xl" />
               <div className="relative">
                 <div className="flex items-center justify-between">
-                  <p className="text-xs font-semibold text-gray-500 dark:text-gray-400">Total balance</p>
+                  <div className="flex items-center gap-1">
+                    <p className="text-xs font-semibold text-white/80">Available</p>
+                    <button
+                      type="button"
+                      aria-label={showBalance ? 'Hide balance' : 'Show balance'}
+                      onClick={toggleBalance}
+                      className="flex h-10 min-h-10 w-10 items-center justify-center rounded-full bg-transparent! border-0! shadow-none! p-0! text-white"
+                    >
+                      <ClientIcon icon={showBalance ? eyeOutline : eyeOffOutline} className="text-2xl" />
+                    </button>
+                  </div>
+                  {/* "+ Add Money" pill on the balance card, like OPay.
+                      Opens the Add Money page. Greyed out until the wallet
+                      is set up, since the permanent account number does not
+                      exist yet. */}
                   <button
                     type="button"
-                    aria-label="Refresh balance"
-                    disabled={reloading}
-                    onClick={() => void reload()}
-                    className={`${ICON_BTN} -mr-2`}
+                    onClick={openAddMoney}
+                    disabled={!walletSetUp}
+                    className={`flex h-10 min-h-10 items-center gap-1 rounded-full border border-white/60 bg-transparent px-4 text-sm font-bold text-white ${!walletSetUp ? 'opacity-40' : 'active:scale-95'}`}
                   >
-                    <ClientIcon icon={refreshOutline} className={`text-xl ${reloading ? 'animate-spin' : ''}`} />
+                    <ClientIcon icon={addOutline} className="text-lg" />
+                    Add Money
                   </button>
                 </div>
 
-                <div className="mt-1.5 flex h-10 items-center gap-2">
-                  <div className="flex h-10 min-w-[7rem] items-center">
-                    {reloading ? (
-                      <Spinner className="h-6 w-6" />
-                    ) : (
-                      <h2 className="text-2xl font-black leading-tight tracking-tight tabular-nums">
-                        {balanceText}
-                      </h2>
-                    )}
-                  </div>
+                <div className="mt-1 flex h-11 items-center">
+                  {reloading ? (
+                    <Spinner className="h-6 w-6 border-white/40 border-t-transparent" />
+                  ) : (
+                    <h2 className="text-3xl font-black leading-tight tracking-tight tabular-nums">{balanceText}</h2>
+                  )}
+                </div>
+
+                <p className="mt-2 text-sm font-medium text-white/85">
+                  Withdrawable <span className="font-bold text-white">{withdrawableText}</span>
+                </p>
+
+                {/* Not set up yet: the entry point to the wallet setup
+                    wizard from this page, at the bottom of the balance
+                    card. The actions below are greyed out until setup is
+                    done, so without this button a user landing here
+                    directly would have no way to set up the wallet. Opens
+                    the same wizard the buy page deep-links to with
+                    ?setup=1. */}
+                {!walletSetUp && wallet && (
                   <button
                     type="button"
-                    aria-label={showBalance ? 'Hide balance' : 'Show balance'}
-                    onClick={toggleBalance}
-                    className={ICON_BTN}
+                    onClick={() => openView('setup')}
+                    className="mt-5 h-12! min-h-12! w-full rounded-full! border-0! bg-white! px-8! py-0! text-sm! font-black! text-orange-600! shadow-none!"
                   >
-                    <ClientIcon icon={showBalance ? eyeOutline : eyeOffOutline} className="text-xl" />
+                    Set up wallet
                   </button>
-                </div>
-
-                <div className="mt-5">
-                  <p className="text-xs font-medium text-gray-500 dark:text-gray-400">Withdrawable</p>
-                  <div className="mt-1.5 flex h-7 items-center">
-                    {reloading ? (
-                      <Spinner className="h-5 w-5" />
-                    ) : (
-                      <p className="text-lg font-bold tabular-nums text-green-600 dark:text-green-400">
-                        {showBalance ? formatNaira(wallet?.balance ?? 0) : '₦ ••••••'}
-                      </p>
-                    )}
-                  </div>
-                </div>
-
-                {pendingBalance > 0 && (
-                  <div className="mt-5">
-                    <p className="text-xs font-medium text-gray-500 dark:text-gray-400">Pending</p>
-                    <div className="mt-1.5 flex h-7 items-center">
-                      {reloading ? (
-                        <Spinner className="h-5 w-5" />
-                      ) : (
-                        <p className="text-lg font-bold tabular-nums text-amber-600 dark:text-amber-400">
-                          {showBalance ? formatNaira(pendingBalance) : '₦ ••••••'}
-                        </p>
-                      )}
-                    </div>
-                    <p className="mt-1 text-[11px] leading-relaxed text-gray-500 dark:text-gray-400">
-                      Waiting for the payment to clear with the bank. It moves to Withdrawable once it settles.
-                    </p>
-                  </div>
                 )}
               </div>
             </section>
           )}
 
-          {/* Not set up yet: the entry point to the wallet setup wizard
-              from this page. The four actions below are greyed out until
-              setup is done, so without this button a user landing here
-              directly would have no way to set up the wallet. Opens the
-              same wizard the buy page deep-links to with ?setup=1. */}
-          {!walletSetUp && wallet && (
-            <button
-              type="button"
-              onClick={() => openView('setup')}
-              className={`mt-6 w-full ${PRIMARY_BTN}`}
-            >
-              Set up wallet
-            </button>
-          )}
-
-          {/* --------------------- Permanent account number --------------------- */}
-          {/* Like the old Monnify display: the number never expires, so the
-              user can transfer to it from any bank app at any time. This is
-              now the only way to fund the wallet. The card itself is
-              hidden until Top up is tapped; with no account number yet,
-              this spot instead offers wallet setup. None of this renders
-              until the wallet is set up — before that, the dashboard is
-              the balance card only (see the actions + transactions below). */}
-          {walletSetUp && wallet && !wallet.virtual_account_number && (
-            <section className="mt-6 rounded-3xl bg-gray-100 p-5 dark:bg-white/5">
-              <p className="text-xs font-semibold text-gray-500 dark:text-gray-400">Your account number</p>
-              <p className="mt-2 text-sm leading-relaxed text-gray-500 dark:text-gray-400">
-                Set up your wallet to get a permanent account number, so you can fund it by bank transfer
-                instead of card. It never expires and never changes.
-              </p>
+          {/* ------------------------- Balance rows ------------------------- */}
+          {walletSetUp && (
+            <div className="mt-4 space-y-1">
               <button
                 type="button"
-                onClick={() => openView('setup')}
-                className={`mt-4 w-full ${PRIMARY_BTN}`}
+                onClick={() => openView('pending')}
+                className="flex w-full items-center justify-between rounded-2xl bg-transparent! border-0! shadow-none! px-1! py-3! text-left"
               >
-                Set up wallet
+                <span className="text-sm font-semibold text-gray-700 dark:text-gray-200">Pending Balance</span>
+                <span className="flex items-center gap-1 text-sm font-bold">
+                  {showBalance ? formatNaira(pendingBalance) : '₦ ••••••'}
+                  <IonIcon icon={chevronForwardOutline} className="text-base text-gray-400" />
+                </span>
               </button>
-            </section>
+              <div className="flex w-full items-center justify-between rounded-2xl bg-transparent! px-1! py-3!">
+                <span className="text-sm font-semibold text-gray-700 dark:text-gray-200">Today&apos;s Payouts</span>
+                <span className="text-sm font-bold">{showBalance ? formatNaira(todaysPayouts) : '₦ ••••••'}</span>
+              </div>
+            </div>
           )}
-          {walletSetUp && wallet?.virtual_account_number && showVaCard && (
-            <section ref={vaCardRef} className="mt-6 rounded-3xl bg-gray-100 p-5 dark:bg-white/5">
-              <p className="text-xs font-semibold text-gray-500 dark:text-gray-400">Your account number</p>
-              <>
-                  <p className="mt-2 text-sm leading-relaxed text-gray-500 dark:text-gray-400">
-                    Transfer money to this account from any bank app — it lands in your wallet.
-                  </p>
-                  <div className="mt-4 flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-2xl font-black tracking-wide tabular-nums">
-                        {wallet.virtual_account_number}
-                      </p>
-                      <p className="mt-1 truncate text-sm font-semibold">
-                        {wallet.bank_name ?? 'Flutterwave'}
-                        {wallet.account_name ? ` · ${wallet.account_name}` : ''}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void copyAccountNumber()}
-                      className={`${ICON_BTN} shrink-0 bg-white! dark:bg-white/10!`}
-                      aria-label="Copy account number"
-                    >
-                      <ClientIcon icon={vaCopied ? checkmarkOutline : copyOutline} className="text-xl text-orange-500" />
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void checkVirtualAccountTransfer()}
-                    disabled={vaChecking || !wallet.virtual_account_ref}
-                    className="mt-4 bg-transparent! border-0! shadow-none! px-0! py-2! text-xs font-semibold text-orange-500 disabled:opacity-50"
-                  >
-                    {vaChecking ? 'Checking…' : 'I sent money - check for my transfer'}
-                  </button>
-              </>
-            </section>
-          )}
-
-          {/* The old "Finish setting up your wallet" button lived here. It
-              is removed: it could only ever show while the wallet was not
-              set up, and the not-set-up dashboard is now the balance card
-              only — with the "Set up wallet" button right under it instead.
-              Setup is also reachable from the buy page, which deep-links
-              here with ?setup=1. */}
 
           {/* ------------------------------ Actions ------------------------------ */}
-          {/* Top up is first again, as in the old Monnify layout (same icon
-              and tint). It shows the account-number card above — no sheet,
-              no checkout. When the wallet is not set up, ALL FOUR actions
-              are greyed out (disabled): there is nothing to top up from,
-              withdraw, or spend yet. Data/Airtime are always disabled
-              (coming soon). */}
-          <div className="mt-10 grid grid-cols-4 gap-3">
-            <ActionButton
-              label="Top up"
-              icon={arrowDownOutline}
-              tint="bg-green-500/10 text-green-600 dark:text-green-400"
-              onClick={toggleVaCard}
-              disabled={!walletSetUp}
-            />
+          {/* Four round icons. Data and Airtime are built after launch: the
+              icons look active, but tapping them shows "Coming soon". When
+              the wallet is not set up, Withdraw / Data / Airtime are
+              greyed out (disabled) — there is nothing to withdraw or
+              spend yet. */}
+          <div className="mt-8 grid grid-cols-4 gap-3">
             <ActionButton
               label="Withdraw"
               icon={arrowUpOutline}
-              tint="bg-red-500/10 text-red-500"
               onClick={openWhenReady('withdraw')}
               disabled={!walletSetUp}
             />
-            <ActionButton label="Data" icon={wifiOutline} tint="bg-blue-500/10 text-blue-500" disabled soon />
-            <ActionButton label="Airtime" icon={callOutline} tint="bg-purple-500/10 text-purple-500" disabled soon />
+            <ActionButton
+              label="Data"
+              icon={wifiOutline}
+              onClick={() => showGlobalToast('Data top-up is coming soon')}
+              disabled={!walletSetUp}
+            />
+            <ActionButton
+              label="Airtime"
+              icon={callOutline}
+              onClick={() => showGlobalToast('Airtime top-up is coming soon')}
+              disabled={!walletSetUp}
+            />
+            <ActionButton label="More" icon={ellipsisHorizontalOutline} onClick={() => setMoreOpen(true)} />
           </div>
 
           {/* ---------------------------- Transactions --------------------------- */}
           {/* Only once the wallet is set up. Before that there is no
               transactions section at all — not even an empty one. */}
           {walletSetUp && (
-          <section className="mt-14">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold">Recent transactions</h3>
-              <button
-                type="button"
-                onClick={() => openView('allTx')}
-                className="bg-transparent! border-0! shadow-none! px-0! py-2! text-xs font-semibold text-orange-500"
-              >
-                See all
-              </button>
-            </div>
-            <div className="mt-2">
-              {hasError ? (
-                <p className="text-center py-6 text-xs text-gray-400">Could not load transactions</p>
-              ) : (
-                <TransactionList txs={transactions} limit={3} onSelect={openReceipt} />
-              )}
-            </div>
-          </section>
+            <section className="mt-12">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold">Recent transactions</h3>
+                <button
+                  type="button"
+                  onClick={openAllTx}
+                  className="bg-transparent! border-0! shadow-none! px-0! py-2! text-xs font-semibold text-orange-500"
+                >
+                  View all
+                </button>
+              </div>
+              <div className="mt-2">
+                {hasError ? (
+                  <p className="py-6 text-center text-xs text-gray-400">Could not load transactions</p>
+                ) : (
+                  <TransactionList txs={transactions} limit={3} onSelect={openReceipt} />
+                )}
+              </div>
+            </section>
           )}
         </div>
       </PullToRefresh>
+
+      {/* ------------------------------ More sheet ------------------------------ */}
+      {moreOpen && (
+        <WalletSheet title="More" onClose={() => setMoreOpen(false)}>
+          <div className="pb-4 pt-2">
+            <SheetRow icon={addOutline} label="Add Money" onClick={openAddMoney} />
+            <SheetRow icon={settingsOutline} label="Wallet Settings" onClick={openProfile} />
+            <SheetRow icon={listOutline} label="Withdrawal History" onClick={openWithdrawalHistory} />
+            <SheetRow
+              icon={helpCircleOutline}
+              label="Help and Support"
+              onClick={() => {
+                setMoreOpen(false);
+                router.push('/support');
+              }}
+            />
+          </div>
+        </WalletSheet>
+      )}
 
       {/* ------------------------ Full-screen pages ------------------------ */}
       {view === 'allTx' && (
@@ -692,11 +677,12 @@ export default function WalletDashboard() {
           onSelect={openReceipt}
           onRefresh={refresh}
           onClosed={closeView}
+          initialFilter={allTxFilter}
         />
       )}
 
       {view === 'withdraw' && wallet && (
-        <WithdrawPage wallet={wallet} onClosed={closeView} onCompleted={() => void refresh()} />
+        <WithdrawPage wallet={wallet} transactions={transactions} onClosed={closeView} onCompleted={() => void refresh()} />
       )}
 
       {view === 'setup' && wallet && (
@@ -705,6 +691,23 @@ export default function WalletDashboard() {
           returnTo={setupReturnTo}
           onClosed={closeView}
           onCompleted={() => void refresh()}
+        />
+      )}
+
+      {view === 'addMoney' && wallet && (
+        <AddMoneyPage wallet={wallet} onClosed={closeView} onCompleted={() => void refresh()} />
+      )}
+
+      {view === 'profile' && wallet && (
+        <WalletProfilePage wallet={wallet} onClosed={closeView} onCompleted={() => void refresh()} />
+      )}
+
+      {view === 'pending' && wallet && (
+        <PendingPayoutsPage
+          transactions={transactions}
+          pendingTotal={pendingTotal}
+          onSelect={openReceipt}
+          onClosed={closeView}
         />
       )}
 
@@ -718,32 +721,49 @@ export default function WalletDashboard() {
 function ActionButton({
   label,
   icon,
-  tint,
   onClick,
   disabled,
-  soon,
 }: {
   label: string;
   icon: string;
-  tint: string;
   onClick?: () => void;
   disabled?: boolean;
-  soon?: boolean;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
       disabled={disabled}
-      className={`flex flex-col items-center gap-2.5 ${FLAT} ${disabled ? 'opacity-50' : 'active:scale-95'}`}
+      className={`flex flex-col items-center gap-2.5 ${FLAT} ${disabled ? 'opacity-40' : 'active:scale-95'}`}
     >
-      <span className={`flex h-14 w-14 items-center justify-center rounded-full ${tint}`}>
+      <span className="flex h-14 w-14 items-center justify-center rounded-full bg-orange-500 text-white shadow-[0_6px_20px_rgb(249,115,22,0.3)]">
         <ClientIcon icon={icon} className="text-2xl" />
       </span>
-      <span className="text-xs font-semibold text-gray-700 dark:text-gray-300">
-        {label}
-        {soon ? <span className="mt-0.5 block text-[10px] font-medium text-gray-400">Soon</span> : null}
+      <span className="text-xs font-semibold text-gray-700 dark:text-gray-300">{label}</span>
+    </button>
+  );
+}
+
+function SheetRow({
+  icon,
+  label,
+  onClick,
+}: {
+  icon: string;
+  label: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="flex w-full items-center gap-4 rounded-2xl bg-transparent! border-0! shadow-none! px-1! py-4! text-left"
+    >
+      <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-orange-500/10 text-orange-500">
+        <ClientIcon icon={icon} className="text-xl" />
       </span>
+      <span className="flex-1 text-base font-bold">{label}</span>
+      <IonIcon icon={chevronForwardOutline} className="text-lg text-gray-400" />
     </button>
   );
 }

@@ -305,7 +305,7 @@ export default function EditProfilePage() {
     }
   };
 
-  const inputClasses = "w-full bg-background border border-orange-500/30 text-foreground px-5 py-4 rounded-2xl outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-500 transition-colors text-sm";
+  const inputClasses = "w-full bg-background border border-orange-500/30 text-foreground px-5 py-4 rounded-full outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-500 transition-colors text-sm";
   const labelClasses = "block text-xs font-bold text-muted-foreground uppercase tracking-wider mb-2 ml-1";
 
   const isSaveDisabled = isSubmitting || uploadProgress !== null || usernameStatus === 'checking' || usernameStatus === 'taken';
@@ -491,7 +491,7 @@ export default function EditProfilePage() {
               onClick={handlePasswordUpdate}
               disabled={isSavingPassword || !passwords.newPassword}
               variant="outline"
-              className="!py-3 !rounded-2xl !font-bold w-full flex items-center justify-center gap-2 disabled:opacity-50"
+              className="!py-3 !rounded-full !font-bold w-full flex items-center justify-center gap-2 disabled:opacity-50"
             >
               {isSavingPassword && <IonIcon icon={syncOutline} className="animate-spin text-lg" />}
               {isSavingPassword ? 'Updating Password...' : 'Update Password'}

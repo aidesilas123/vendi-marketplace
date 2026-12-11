@@ -691,6 +691,14 @@ Deno.serve(async (req) => {
     if (!requestSuccessful || (!transferOk && !terminalFailureStatuses.has(providerStatus))) {
       if (isFlutterwave && !transferOk && transferData?.status === 'error') {
         const errMsg = String(transferData?.message ?? '').toLowerCase();
+        // Log the provider's own rejection reason (HTTP status + message)
+        // — this is the only place the 4xx cause is visible. Before this
+        // log, a rejected transfer only left "Disbursement response
+        // unverified" with no reason, so a 4xx that was really the
+        // non-whitelisted egress IP could not be told apart from a bad
+        // account or any other rejection. The message is logged raw (not
+        // lowercased) so the exact provider wording is searchable.
+        console.error('Flutterwave transfer create rejected:', reference, 'HTTP:', transferHttpStatus, 'message:', transferData?.message ?? '(none)');
         // Duplicate phrasings vary ("Reference already used" does not
         // contain "duplicate" or "already exists") — match all of them.
         // A duplicate-reference error means the transfer may already
