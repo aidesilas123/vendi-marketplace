@@ -12,6 +12,8 @@
 // virtual account (the same check the webhook does).
 
 import React, { useState } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { AppLauncher } from '@capacitor/app-launcher';
 import IonIcon from '@/shared/Icon/Icon';
 import { checkmarkOutline, copyOutline, shareSocialOutline } from 'ionicons/icons';
 import { FullScreenPage } from './FullScreenPage';
@@ -56,44 +58,30 @@ async function copyText(text: string): Promise<boolean> {
 // Opens a bank app by its Android package. The number is copied first,
 // so the user can paste it in the bank app.
 //
-// The package names were verified against the Play Store (OPay
-// team.opay.pay, PalmPay com.transsnet.palmpay, Moniepoint
-// com.moniepoint.personal, Access com.accessbank.nextgen, UBA
-// com.uba.vericash) — they were already right. The "not installed" toast
-// on installed apps was the LAUNCH, not the package: a programmatic
-// window.location assignment to an intent: URL is not reliably treated as
-// a navigation in the Capacitor WebView, so the app never opened and the
-// timer fired the toast. The intent is now fired through a real anchor
-// click (a user navigation), which the WebView's intent handler reliably
-// intercepts. The "not installed" detection also listens for pagehide and
-// blur as well as visibilitychange, and waits 2500ms instead of 1500ms —
-// on a slow phone the app can take longer than 1500ms to come to the
-// foreground, and the old single-event timer fired the toast while the app
-// was still launching.
-function openBankApp(pkg: string, label: string) {
-  let opened = false;
-  const markOpened = () => {
-    opened = true;
-  };
-  document.addEventListener('visibilitychange', markOpened, { once: true });
-  window.addEventListener('pagehide', markOpened, { once: true });
-  window.addEventListener('blur', markOpened, { once: true });
-  const a = document.createElement('a');
-  a.href = `intent://#Intent;package=${pkg};action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;end`;
-  a.style.position = 'fixed';
-  a.style.left = '-9999px';
-  a.style.opacity = '0';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => {
-    document.removeEventListener('visibilitychange', markOpened);
-    window.removeEventListener('pagehide', markOpened);
-    window.removeEventListener('blur', markOpened);
-    if (!opened && !document.hidden) {
-      showGlobalToast(`${label} is not installed on this phone`);
+// Uses the official AppLauncher plugin, which launches an app by package
+// name through a real Android intent. The earlier intent:// URL approach
+// never worked: that format is a Chrome convention, and in the Capacitor
+// WebView it is passed to Android as a plain view action with the raw
+// string as data, which nothing can resolve, so the launch silently
+// failed and a timeout fired a misleading "not installed" toast even on
+// installed apps. Android 11+ also needs the bank packages declared in a
+// <queries> block in AndroidManifest.xml, or they are hidden from this
+// app. The failure toast is worded neutrally because a failed launch
+// cannot tell "not installed" from "blocked". On iOS there are no
+// published URL schemes for these banks, so the tap only copies there.
+async function openBankApp(pkg: string, label: string) {
+  if (Capacitor.getPlatform() !== 'android') {
+    showGlobalToast(`Number copied. Open ${label} and paste it.`);
+    return;
+  }
+  try {
+    const { completed } = await AppLauncher.openUrl({ url: pkg });
+    if (!completed) {
+      showGlobalToast(`Couldn't open ${label}. Open it yourself and paste the number.`);
     }
-  }, 2500);
+  } catch {
+    showGlobalToast(`Couldn't open ${label}. Open it yourself and paste the number.`);
+  }
 }
 
 export default function AddMoneyPage({
@@ -176,7 +164,7 @@ export default function AddMoneyPage({
     if (!accountNumber) return;
     const ok = await copyText(accountNumber);
     if (ok) showGlobalToast('Account number copied');
-    openBankApp(bank.pkg, bank.name);
+    void openBankApp(bank.pkg, bank.name);
   };
 
   return (

@@ -1,6 +1,17 @@
 <?xml version="1.0" encoding="utf-8" ?>
 <!-- android/app/src/main/AndroidManifest.xml -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Bank apps the Add Money page can open by package name. Android 11+
+         hides other apps from this one unless they are declared here, so
+         without this block an installed bank app looks missing and the
+         AppLauncher cannot resolve it. -->
+    <queries>
+        <package android:name="team.opay.pay" />
+        <package android:name="com.transsnet.palmpay" />
+        <package android:name="com.moniepoint.personal" />
+        <package android:name="com.accessbank.nextgen" />
+        <package android:name="com.uba.vericash" />
+    </queries>
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
