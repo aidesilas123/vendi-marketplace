@@ -18,9 +18,13 @@
 // secret, or a mismatch is rejected. There is no unsigned sandbox
 // exception: Flutterwave sends verif-hash in test mode too.
 //
-// Flow: verify verif-hash → parse the event → only 'charge.completed' is
-// handled → look the checkout row up by data.tx_ref (type 'debit',
-// provider 'flutterwave') → if there is no row, or the row is already
+// Flow: verify verif-hash FIRST, then rate-limit only requests that failed
+// verification. Parse the event. A transfer.completed event settles a
+// manual payout. A charge.completed event with an FLW-VA- tx_ref is a
+// permanent virtual-account top-up and goes to
+// flutterwave-virtual-account-reconcile. Other charge.completed events
+// look the checkout row up by data.tx_ref (type 'debit', provider
+// 'flutterwave'). If there is no row, or the row is already
 // successful, answer 200 (nothing to do, and Flutterwave must not retry)
 // → a failed row is routed to the reconcile (the buyer may have paid
 // after closing the checkout) → a 'processing' row is skipped (another
@@ -50,12 +54,23 @@
 //
 // Env: FLUTTERWAVE_WEBHOOK_SECRET (the secret hash from the Flutterwave
 // dashboard), SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY.
+//
+// Security fix pack 2026-12-11: restored the round-2 webhook order. The
+// secret is checked first and only bad requests are rate-limited, so a
+// forged flood cannot burn a shared budget and throttle Flutterwave's own
+// legitimate retries. Virtual-account charge events are now routed to the
+// virtual-account reconcile instead of falling through as no matching
+// checkout row.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
 const supabaseKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
 const supabase = createClient(supabaseUrl, supabaseKey);
+
+// Per-IP limit for BAD (unauthenticated) webhook requests, per hour.
+// Valid Flutterwave requests are never counted against this bucket.
+const BAD_REQUEST_RATE_LIMIT_PER_HOUR = 300;
 
 /** Constant-time string comparison (for secrets and hashes). Ordinary ===
  *  returns false on the first differing character, leaking timing
@@ -132,6 +147,67 @@ const ok = (message: string) =>
     headers: { 'Content-Type': 'application/json' },
     status: 200,
   });
+
+/** Rate-limit for BAD requests only. Returns a Response to send, or null
+ * when the bad request may proceed to its normal 401 or 403 answer. This
+ * is called only after the verif-hash check has failed, so a valid
+ * Flutterwave request is never throttled by a forged-request flood. The
+ * limiter stays fail-closed: if it errors, the bad request gets 503. */
+async function limitBadRequest(req: Request): Promise<Response | null> {
+  try {
+    const bucketId = await uuidFromString(`flutterwave-webhook:bad:${clientIp(req)}`);
+    const { data: rlData, error: rlError } = await supabase.rpc('check_rate_limit', {
+      p_user_id: bucketId,
+      p_fn: 'flutterwave-webhook-bad',
+      p_limit: BAD_REQUEST_RATE_LIMIT_PER_HOUR,
+      p_window_minutes: 60,
+    });
+    if (rlError) throw rlError;
+    if (rlData !== true) {
+      return new Response('Too many webhook attempts', { status: 429 });
+    }
+    return null;
+  } catch (e) {
+    console.error('[flutterwave-webhook] rate-limit check failed:', e);
+    return new Response('Webhook temporarily unavailable', { status: 503 });
+  }
+}
+
+/** Routes one permanent virtual-account top-up to its reconcile. The
+ * reconcile verifies the payment directly with Flutterwave and credits
+ * exactly once. A non-terminal answer throws so Flutterwave retries the
+ * event instead of the top-up being dropped. */
+async function handleVirtualAccountCharge(txRef: string, flutterwaveTransactionId: unknown): Promise<Response> {
+  const reconcileRes = await fetch(`${supabaseUrl}/functions/v1/flutterwave-virtual-account-reconcile`, {
+    method: 'POST',
+    headers: { 'Authorization': `Bearer ${supabaseKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      virtualAccountRef: txRef,
+      flutterwaveTransactionId: flutterwaveTransactionId ?? null,
+    }),
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!reconcileRes.ok) {
+    const text = await reconcileRes.text().catch(() => '');
+    throw new Error(`flutterwave-virtual-account-reconcile failed (${reconcileRes.status}): ${text.slice(0, 200)}`);
+  }
+  const reconcileBody = await reconcileRes.json().catch(() => ({}));
+  const terminal =
+    reconcileBody?.success === true &&
+    reconcileBody?.not_started !== true &&
+    (
+      reconcileBody?.credited === true ||
+      reconcileBody?.already === true ||
+      reconcileBody?.dead === true ||
+      reconcileBody?.paid === true
+    );
+  if (!terminal) {
+    console.error('Virtual account reconcile outcome not terminal for', txRef, ':', JSON.stringify(reconcileBody).slice(0, 300));
+    throw new Error(`flutterwave-virtual-account-reconcile outcome not terminal for ${txRef}: ${JSON.stringify(reconcileBody).slice(0, 200)}`);
+  }
+  console.log('flutterwave-virtual-account-reconcile processed for', txRef);
+  return ok('Virtual account top-up processed');
+}
 
 /** Settles one manual-payout transfer event. The reference is the VENDI-...
  *  withdrawal reference from the CSV export. SUCCESSFUL flips the row to
@@ -244,34 +320,13 @@ Deno.serve(async (req) => {
       return new Response('Method not allowed', { status: 405 });
     }
 
-    // M-21: fail-closed per-IP rate limit (60/hour). A webhook flood —
-    // each accepted event can trigger a Flutterwave verify call and an
-    // internal reconcile — is rejected 503 (Flutterwave retries later)
-    // when the limiter is down, and 429 when the IP is over the limit.
-    // Checked before the HMAC so floods are rejected cheaply; the bucket
-    // is per source IP, so Flutterwave's own retries are not affected by
-    // an attacker's floods from elsewhere.
-    try {
-      const bucketId = await uuidFromString(`flutterwave-webhook:${clientIp(req)}`);
-      const { data: rlData, error: rlError } = await supabase.rpc('check_rate_limit', {
-        p_user_id: bucketId,
-        p_fn: 'flutterwave-webhook',
-        p_limit: 60,
-        p_window_minutes: 60,
-      });
-      if (rlError) throw rlError;
-      if (rlData !== true) {
-        return new Response('Too many webhook attempts', { status: 429 });
-      }
-    } catch (e) {
-      console.error('[flutterwave-webhook] rate-limit check failed:', e);
-      return new Response('Webhook temporarily unavailable', { status: 503 });
-    }
-
-    // 1. Verify the request came from Flutterwave. The verif-hash header
-    // must equal the webhook secret set in the Flutterwave dashboard.
-    // Fail closed if the secret is missing: verification must never
-    // proceed with an unset secret.
+    // 1. Verify the request came from Flutterwave FIRST, before any rate
+    // limiting. The verif-hash header must equal the webhook secret set in
+    // the Flutterwave dashboard. Fail closed if the secret is missing.
+    // Only missing or wrong verif-hash requests are rate-limited, before
+    // their 401 or 403 answer. A valid request is Flutterwave itself and
+    // must never be turned away 429 because forged requests burned a
+    // shared per-IP budget.
     const webhookSecret = Deno.env.get('FLUTTERWAVE_WEBHOOK_SECRET');
     if (!webhookSecret) {
       console.error('FLUTTERWAVE_WEBHOOK_SECRET is not configured');
@@ -280,10 +335,14 @@ Deno.serve(async (req) => {
     const verifHash = req.headers.get('verif-hash');
     if (!verifHash) {
       console.warn('Webhook rejected: missing verif-hash header');
+      const limited = await limitBadRequest(req);
+      if (limited) return limited;
       return new Response('Unauthorized', { status: 401 });
     }
     if (!constantTimeEqual(verifHash.trim(), webhookSecret.trim())) {
       console.warn('Webhook rejected: invalid verif-hash');
+      const limited = await limitBadRequest(req);
+      if (limited) return limited;
       return new Response('Invalid Signature', { status: 403 });
     }
 
@@ -316,6 +375,14 @@ Deno.serve(async (req) => {
       return ok('No tx_ref — ignored');
     }
 
+    // Permanent virtual-account top-up: Flutterwave returns our FLW-VA-
+    // tx_ref on every transfer to the account. There is no checkout debit
+    // row before the payment, so this must route before the checkout
+    // lookup below. The reconcile verifies the payment and credits once.
+    if (txRef.startsWith('FLW-VA-')) {
+      return await handleVirtualAccountCharge(txRef, ev.id ?? null);
+    }
+
     // 2. Find the checkout row for this tx_ref. The lookup error MUST be
     // checked: if it fails, the row is unknown — not absent. Falling
     // through on a lookup error would silently drop a payment. A failed
@@ -337,10 +404,26 @@ Deno.serve(async (req) => {
       throw new Error('Checkout lookup failed');
     }
     if (!row) {
+      // Fallback for a virtual-account event whose tx_ref does not carry
+      // the FLW-VA- prefix: if a wallet owns this exact virtual_account_ref,
+      // it is a top-up, not a checkout. A lookup error throws so
+      // Flutterwave retries instead of the payment being dropped.
+      const { data: vaWallet, error: vaLookupError } = await supabase
+        .from('wallets')
+        .select('id')
+        .eq('virtual_account_ref', txRef)
+        .maybeSingle();
+      if (vaLookupError) {
+        console.error('Virtual account lookup failed:', vaLookupError);
+        throw new Error('Virtual account lookup failed');
+      }
+      if (vaWallet) {
+        return await handleVirtualAccountCharge(txRef, ev.id ?? null);
+      }
       // Not one of our payments (or a payment started elsewhere).
       // Acknowledge so Flutterwave stops retrying.
       console.warn('charge.completed matched no checkout row:', txRef);
-      return ok('No matching payment — ignored');
+      return ok('No matching payment - ignored');
     }
 
     // Already decided — the webhook is a duplicate. Acknowledge it; the
